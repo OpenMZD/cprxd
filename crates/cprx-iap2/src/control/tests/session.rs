@@ -1,0 +1,440 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! Tests for iAP2 CSM encoding, BT bootstrap, location control, and route guidance (`0x5200..0x5203`).
+
+use super::super::*;
+use cprx_mfi::MockMfiProvider;
+
+fn wifi_session_cfg(enable_call_state: bool) -> Iap2SessionConfig {
+    Iap2SessionConfig {
+        mode: Iap2TransportMode::WifiInSession,
+        name: "CarPlay".into(),
+        model: "cprxd-1".into(),
+        manufacturer: "cprxd".into(),
+        serial: "CP00112233".into(),
+        firmware_version: "0.1.0".into(),
+        hardware_version: "1.0".into(),
+        bt_mac: [0x02, 0x11, 0x22, 0x33, 0x44, 0x55],
+        wifi_bssid: [0x02, 0x11, 0x22, 0x33, 0x44, 0x56],
+        wifi_ssid: "CarPlay-AP".into(),
+        wifi_passphrase: "test-passphrase-123".into(),
+        wifi_channel: 11,
+        enable_location: true,
+        enable_route_guidance: true,
+        enable_call_state,
+    }
+}
+
+#[test]
+fn vector_3_location_information_exact_bytes() {
+    let frame =
+        Iap2ControlSession::encode_location_information(&["$GPHDT,180.5,T*39\r\n".to_string()]);
+    assert_eq!(frame.len(), 30);
+    assert_eq!(
+        &frame[0..10],
+        &[0x40, 0x40, 0x00, 0x1E, 0xFF, 0xFB, 0x00, 0x18, 0x00, 0x00]
+    );
+    assert_eq!(&frame[10..29], b"$GPHDT,180.5,T*39\r\n");
+    assert_eq!(frame[29], 0x00);
+}
+
+#[test]
+fn full_bt_bootstrap_auth_identify_and_wifi_handoff() {
+    let mfi = MockMfiProvider::new(vec![0x30; 128], vec![0xAA; 128]);
+    let cfg = Iap2SessionConfig {
+        mode: Iap2TransportMode::BluetoothBootstrap,
+        name: "CarPlay".into(),
+        model: "cprxd-1".into(),
+        manufacturer: "cprxd".into(),
+        serial: "CP00112233".into(),
+        firmware_version: "0.1.0".into(),
+        hardware_version: "1.0".into(),
+        bt_mac: [0x02, 0x11, 0x22, 0x33, 0x44, 0x55],
+        wifi_bssid: [0x02, 0x11, 0x22, 0x33, 0x44, 0x56],
+        wifi_ssid: "CarPlay-AP".into(),
+        wifi_passphrase: "test-passphrase-123".into(),
+        wifi_channel: 6,
+        enable_location: true,
+        enable_route_guidance: true,
+        enable_call_state: true,
+    };
+    let mut sess = Iap2ControlSession::new(cfg);
+
+    // 1. Cert request
+    let (out, _) = sess
+        .handle_message(&CsmMessage::new(MSG_REQUEST_AUTH_CERT).encode(), &mfi)
+        .unwrap();
+    let cert_msg = CsmMessage::decode(&out[0]).unwrap();
+    assert_eq!(cert_msg.msg_id, MSG_AUTH_CERT);
+    assert_eq!(cert_msg.find(0x0000).unwrap().len(), 128);
+
+    // 2. Challenge sign
+    let mut ch_req = CsmMessage::new(MSG_REQUEST_AUTH_CHALLENGE);
+    ch_req.push_raw(0x0000, &[0x55; 20]);
+    let (out, _) = sess.handle_message(&ch_req.encode(), &mfi).unwrap();
+    let resp = CsmMessage::decode(&out[0]).unwrap();
+    assert_eq!(resp.msg_id, MSG_AUTH_RESPONSE);
+    assert_eq!(resp.find(0x0000).unwrap(), &[0xAA; 128]);
+
+    // 3. StartIdentification -> IdentificationInformation with 0x0018 WirelessCarPlay + 0x0014 VehicleInfo
+    let (out, _) = sess
+        .handle_message(&CsmMessage::new(MSG_START_IDENTIFICATION).encode(), &mfi)
+        .unwrap();
+    let id_msg = CsmMessage::decode(&out[0]).unwrap();
+    assert_eq!(id_msg.msg_id, MSG_IDENTIFICATION_INFO);
+    assert!(id_msg.find(0x0011).is_some());
+    assert!(id_msg.find(0x0014).is_some());
+    assert!(id_msg.find(0x0018).is_some());
+    assert!(id_msg.find(0x001B).is_none());
+    assert!(
+        id_msg.find(0x0016).is_none(),
+        "BT bootstrap must not declare Wi-Fi Location"
+    );
+
+    // 4. RequestAccessoryWiFiConfigurationInformation -> 0x5703
+    let (out, evs) = sess
+        .handle_message(&CsmMessage::new(MSG_REQUEST_WIFI_CONFIG).encode(), &mfi)
+        .unwrap();
+    assert_eq!(evs, vec![Iap2Event::WifiCredentialsSent]);
+    let wifi = CsmMessage::decode(&out[0]).unwrap();
+    assert_eq!(wifi.msg_id, MSG_WIFI_CONFIG_INFO);
+    assert_eq!(
+        wifi.find(0x0000).unwrap(),
+        &[0x02, 0x11, 0x22, 0x33, 0x44, 0x56]
+    );
+    assert_eq!(wifi.find_str(0x0001).as_deref(), Some("CarPlay-AP"));
+    assert_eq!(wifi.find_u8(0x0003), Some(0x02));
+    assert_eq!(wifi.find_u8(0x0004), Some(6));
+
+    // 5. Duplicate 0x5702 within 5 s must be debounced
+    let (out2, evs2) = sess
+        .handle_message(&CsmMessage::new(MSG_REQUEST_WIFI_CONFIG).encode(), &mfi)
+        .unwrap();
+    assert!(out2.is_empty());
+    assert!(evs2.is_empty());
+}
+
+#[test]
+fn start_location_information_handles_min_interval_filter_params_and_component_id_fallback() {
+    let mfi = MockMfiProvider::new(vec![0x30; 128], vec![0xAA; 128]);
+    let mut sess = Iap2ControlSession::new(wifi_session_cfg(true));
+
+    // 1) ComponentID (0x0000) + min-interval filter params (0x8001/0x8002/0x8007)
+    let mut req1 = CsmMessage::new(MSG_START_LOCATION);
+    req1.push_u16(0x0000, 4001);
+    req1.push_u16(0x8001, 1000);
+    req1.push_u16(0x8002, 1000);
+    req1.push_u16(0x8007, 1000);
+    let (_, evs1) = sess.handle_message(&req1.encode(), &mfi).unwrap();
+    assert_eq!(
+        evs1,
+        vec![Iap2Event::LocationControl {
+            active: true,
+            mask: LocationMask {
+                gpgga: true,
+                gprmc: true,
+                gphdt: true,
+            },
+            raw_param_ids: vec![0x0000, 0x8001, 0x8002, 0x8007],
+        }]
+    );
+
+    // 2) Selective filter params (0x8001 + 0x8002 only) keeps gphdt=false
+    let mut req2 = CsmMessage::new(MSG_START_LOCATION);
+    req2.push_u16(0x0000, 4001);
+    req2.push_u16(0x8001, 1000);
+    req2.push_u16(0x8002, 1000);
+    let (_, evs2) = sess.handle_message(&req2.encode(), &mfi).unwrap();
+    assert_eq!(
+        evs2,
+        vec![Iap2Event::LocationControl {
+            active: true,
+            mask: LocationMask {
+                gpgga: true,
+                gprmc: true,
+                gphdt: false,
+            },
+            raw_param_ids: vec![0x0000, 0x8001, 0x8002],
+        }]
+    );
+
+    // 3) ComponentID-only 0xFFFA falls back to all advertised sentences
+    let mut req3 = CsmMessage::new(MSG_START_LOCATION);
+    req3.push_u16(0x0000, 4001);
+    let (_, evs3) = sess.handle_message(&req3.encode(), &mfi).unwrap();
+    assert_eq!(
+        evs3,
+        vec![Iap2Event::LocationControl {
+            active: true,
+            mask: LocationMask {
+                gpgga: true,
+                gprmc: true,
+                gphdt: true,
+            },
+            raw_param_ids: vec![0x0000],
+        }]
+    );
+
+    // 4) StopLocationInformation (0xFFFC) clears mask and deactivates
+    let (_, evs4) = sess
+        .handle_message(&CsmMessage::new(MSG_STOP_LOCATION).encode(), &mfi)
+        .unwrap();
+    assert_eq!(
+        evs4,
+        vec![Iap2Event::LocationControl {
+            active: false,
+            mask: LocationMask::default(),
+            raw_param_ids: Vec::new(),
+        }]
+    );
+}
+
+#[test]
+fn start_route_guidance_includes_component_id_5001_after_identification_accepted() {
+    let mfi = MockMfiProvider::new(vec![0x30; 128], vec![0xAA; 128]);
+    let mut sess = Iap2ControlSession::new(wifi_session_cfg(true));
+
+    // 1) IdentificationInformation declares 0x001E RouteGuidanceDisplayComponent with ID 5001
+    let (id_out, _) = sess
+        .handle_message(&CsmMessage::new(MSG_START_IDENTIFICATION).encode(), &mfi)
+        .unwrap();
+    let id_msg = CsmMessage::decode(&id_out[0]).unwrap();
+    let rg_group = id_msg
+        .find(0x001E)
+        .expect("0x001E RouteGuidanceDisplayComponent must be declared");
+    assert_eq!(&rg_group[0..6], &[0x00, 0x06, 0x00, 0x00, 0x13, 0x89]);
+
+    // 2) IdentificationAccepted sends 0x5200 WITH required ComponentID 0x0000 = 5001u16
+    let (acc_out, evs) = sess
+        .handle_message(&CsmMessage::new(MSG_IDENTIFICATION_ACCEPTED).encode(), &mfi)
+        .unwrap();
+    assert_eq!(evs, vec![Iap2Event::Identified]);
+    assert_eq!(acc_out.len(), 2);
+    let start_rg = CsmMessage::decode(&acc_out[0]).unwrap();
+    assert_eq!(start_rg.msg_id, MSG_START_ROUTE_GUIDANCE);
+    assert_eq!(start_rg.find_u16(0x0000), Some(ROUTE_GUIDANCE_COMPONENT_ID));
+    let start_call = CsmMessage::decode(&acc_out[1]).unwrap();
+    assert_eq!(start_call.msg_id, MSG_START_CALL_STATE);
+
+    // 3) Helper build_stop_route_guidance encodes 0x5203 with ComponentID 0x0000 = 5001u16
+    let stop_rg =
+        CsmMessage::decode(&Iap2ControlSession::build_stop_route_guidance().encode()).unwrap();
+    assert_eq!(stop_rg.msg_id, MSG_STOP_ROUTE_GUIDANCE);
+    assert_eq!(stop_rg.find_u16(0x0000), Some(ROUTE_GUIDANCE_COMPONENT_ID));
+}
+
+fn build_sample_route_update_0() -> CsmMessage {
+    let mut upd0 = CsmMessage::new(MSG_ROUTE_GUIDANCE_UPDATE);
+    upd0.push_u16(0x0000, ROUTE_GUIDANCE_COMPONENT_ID);
+    upd0.push_u8(0x0001, 1);
+    upd0.push_u8(0x0002, 2);
+    upd0.push_cstr(0x0003, "Oak Ave");
+    upd0.push_cstr(0x0004, "Airport");
+    upd0.push_u64(0x0005, 1_765_318_800);
+    upd0.push_u64(0x0006, 900);
+    upd0.push_u64(0x0007, 12_400);
+    upd0.push_cstr(0x0008, "12.4 km");
+    upd0.push_u8(0x0009, 0);
+    upd0.push_u64(0x000A, 350);
+    upd0.push_cstr(0x000B, "350 m");
+    upd0.push_u8(0x000C, 2);
+    upd0.push_u16(0x000D, 0);
+    upd0.push_u16(0x000D, 1);
+    upd0.push_u16(0x000E, 2);
+    upd0.push_cstr(0x0010, "Maps");
+    upd0.push_u8(0x0011, 1);
+    upd0
+}
+
+#[test]
+fn route_guidance_0x5201_full_field_decoding() {
+    let mfi = MockMfiProvider::new(vec![0x30; 128], vec![0xAA; 128]);
+    let mut sess = Iap2ControlSession::new(wifi_session_cfg(false));
+
+    let (_, evs0) = sess
+        .handle_message(&build_sample_route_update_0().encode(), &mfi)
+        .unwrap();
+    let Iap2Event::RouteGuidance(rg0) = &evs0[0] else {
+        panic!("expected RouteGuidance");
+    };
+    assert_eq!(rg0.route_state, 1);
+    assert_eq!(rg0.maneuver_state, Some(2));
+    assert_eq!(rg0.current_road.as_deref(), Some("Oak Ave"));
+    assert_eq!(rg0.destination.as_deref(), Some("Airport"));
+    assert_eq!(rg0.estimated_time_of_arrival, Some(1_765_318_800));
+    assert_eq!(rg0.eta_seconds, Some(900));
+    assert_eq!(rg0.distance_remaining_m, Some(12_400));
+    assert_eq!(rg0.distance_remaining_display.as_deref(), Some("12.4 km"));
+    assert_eq!(rg0.distance_remaining_units, Some(0));
+    assert_eq!(rg0.distance_m, Some(350));
+    assert_eq!(rg0.distance_display.as_deref(), Some("350 m"));
+    assert_eq!(rg0.distance_units, Some(2));
+    assert_eq!(rg0.active_maneuver_index, Some(0));
+    assert_eq!(rg0.maneuver_count, Some(2));
+    assert_eq!(rg0.source_name.as_deref(), Some("Maps"));
+    assert_eq!(rg0.source_supports_route_guidance, Some(true));
+    assert_eq!(rg0.raw_msg_id, MSG_ROUTE_GUIDANCE_UPDATE);
+    assert!(!rg0.raw_param_summary.is_empty());
+}
+
+#[test]
+fn route_guidance_indexed_0x5202_cache_roundtrip() {
+    let mfi = MockMfiProvider::new(vec![0x30; 128], vec![0xAA; 128]);
+    let mut sess = Iap2ControlSession::new(wifi_session_cfg(false));
+    let _ = sess
+        .handle_message(&build_sample_route_update_0().encode(), &mfi)
+        .unwrap();
+
+    // 0x5202 for active index 0 updates live guidance; 0x0007 units MUST NOT become exit_number.
+    let mut man0 = CsmMessage::new(MSG_ROUTE_GUIDANCE_MANEUVER);
+    man0.push_u16(0x0000, ROUTE_GUIDANCE_COMPONENT_ID);
+    man0.push_u16(0x0001, 0);
+    man0.push_cstr(0x0002, "Turn left onto Main St");
+    man0.push_u8(0x0003, 1);
+    man0.push_cstr(0x0004, "Main St");
+    man0.push_u32(0x0005, 500);
+    man0.push_cstr(0x0006, "500 ft");
+    man0.push_u8(0x0007, 4);
+    man0.push_u8(0x0008, 0);
+    man0.push_u8(0x0009, 0);
+    let (_, evs_m0) = sess.handle_message(&man0.encode(), &mfi).unwrap();
+    let Iap2Event::RouteGuidance(rg_m0) = &evs_m0[0] else {
+        panic!("expected RouteGuidance on active index 0");
+    };
+    assert_eq!(rg_m0.maneuver_type, Some(1));
+    assert_eq!(rg_m0.road_name.as_deref(), Some("Main St"));
+    assert_eq!(
+        rg_m0.maneuver_description.as_deref(),
+        Some("Turn left onto Main St")
+    );
+    assert_eq!(rg_m0.driving_side_left, Some(false));
+    assert_eq!(rg_m0.junction_type, Some(0));
+    assert_eq!(rg_m0.exit_number, None);
+    assert_eq!(rg_m0.distance_m, Some(350));
+
+    // Future non-active index 1 (roundabout, LHD, signed i16 angle -90, ExitInfo="Exit 2").
+    let mut man1 = CsmMessage::new(MSG_ROUTE_GUIDANCE_MANEUVER);
+    man1.push_u16(0x0000, ROUTE_GUIDANCE_COMPONENT_ID);
+    man1.push_u16(0x0001, 1);
+    man1.push_cstr(0x0002, "Take the 2nd exit onto Elm St");
+    man1.push_u16(0x0003, 29);
+    man1.push_cstr(0x0004, "Elm St");
+    man1.push_u8(0x0008, 1);
+    man1.push_u8(0x0009, 1);
+    man1.push_i16(0x000B, -90);
+    man1.push_cstr(0x000C, "Exit 2");
+    let (_, evs_m1) = sess.handle_message(&man1.encode(), &mfi).unwrap();
+    assert!(matches!(
+        &evs_m1[0],
+        Iap2Event::RouteGuidanceManeuverCached {
+            index: 1,
+            active_index: Some(0),
+            maneuver_type: Some(29),
+            ..
+        }
+    ));
+
+    // Packed 4-byte 0x000D selecting [1, 2] activates cached index 1.
+    let mut upd1 = CsmMessage::new(MSG_ROUTE_GUIDANCE_UPDATE);
+    upd1.push_u16(0x0000, ROUTE_GUIDANCE_COMPONENT_ID);
+    upd1.push_u8(0x0001, 1);
+    upd1.push_u8(0x0002, 3);
+    upd1.push_u32(0x000A, 120);
+    upd1.push_cstr(0x000B, "120 m");
+    upd1.push_u8(0x000C, 2);
+    upd1.push_u16_list(0x000D, &[1, 2]);
+    let (_, evs1) = sess.handle_message(&upd1.encode(), &mfi).unwrap();
+    let Iap2Event::RouteGuidance(rg1) = &evs1[0] else {
+        panic!("expected RouteGuidance selecting index 1");
+    };
+    assert_eq!(rg1.active_maneuver_index, Some(1));
+    assert_eq!(rg1.maneuver_state, Some(3));
+    assert_eq!(rg1.distance_m, Some(120));
+    assert_eq!(rg1.distance_display.as_deref(), Some("120 m"));
+    assert_eq!(rg1.maneuver_type, Some(29));
+    assert_eq!(rg1.road_name.as_deref(), Some("Elm St"));
+    assert_eq!(rg1.driving_side_left, Some(true));
+    assert_eq!(rg1.junction_type, Some(1));
+    assert_eq!(rg1.junction_exit_angle_deg, Some(-90));
+    assert_eq!(rg1.exit_info.as_deref(), Some("Exit 2"));
+    assert_eq!(rg1.exit_number, Some(2));
+}
+
+#[test]
+fn route_guidance_no_route_clear_flex_widths_and_unhandled_msg() {
+    let mfi = MockMfiProvider::new(vec![0x30; 128], vec![0xAA; 128]);
+    let mut sess = Iap2ControlSession::new(wifi_session_cfg(false));
+
+    // Seed index 1 with 1-byte signed angle (-45i8) and non-numeric ExitInfo.
+    let mut upd = CsmMessage::new(MSG_ROUTE_GUIDANCE_UPDATE);
+    upd.push_u8(0x0001, 1);
+    upd.push_u16(0x000D, 1);
+    let _ = sess.handle_message(&upd.encode(), &mfi).unwrap();
+
+    let mut man1_i8 = CsmMessage::new(MSG_ROUTE_GUIDANCE_MANEUVER);
+    man1_i8.push_u16(0x0001, 1);
+    man1_i8.push_u8(0x0003, 6);
+    man1_i8.push_u8(0x000B, (-45i8) as u8);
+    man1_i8.push_cstr(0x000C, "North");
+    let (_, evs_i8) = sess.handle_message(&man1_i8.encode(), &mfi).unwrap();
+    let Iap2Event::RouteGuidance(rg_i8) = &evs_i8[0] else {
+        panic!("expected RouteGuidance");
+    };
+    assert_eq!(rg_i8.junction_exit_angle_deg, Some(-45));
+    assert_eq!(rg_i8.exit_info.as_deref(), Some("North"));
+    assert_eq!(rg_i8.exit_number, None);
+
+    // NoRouteSet (0x0001 = 0) clears maneuver cache and all stale route/maneuver fields.
+    let mut clear_upd = CsmMessage::new(MSG_ROUTE_GUIDANCE_UPDATE);
+    clear_upd.push_u16(0x0000, ROUTE_GUIDANCE_COMPONENT_ID);
+    clear_upd.push_u8(0x0001, 0);
+    let (_, evs_clr) = sess.handle_message(&clear_upd.encode(), &mfi).unwrap();
+    let Iap2Event::RouteGuidance(rg_clr) = &evs_clr[0] else {
+        panic!("expected RouteGuidance on NoRouteSet");
+    };
+    assert_eq!(rg_clr.route_state, 0);
+    assert_eq!(rg_clr.active_maneuver_index, None);
+    assert_eq!(rg_clr.distance_m, None);
+    assert_eq!(rg_clr.maneuver_type, None);
+    assert_eq!(rg_clr.road_name, None);
+    assert_eq!(rg_clr.exit_number, None);
+    assert_eq!(rg_clr.junction_exit_angle_deg, None);
+
+    // Selecting index 1 on a new trip MUST NOT resurrect cleared prior-trip maneuver.
+    let mut new_trip = CsmMessage::new(MSG_ROUTE_GUIDANCE_UPDATE);
+    new_trip.push_u8(0x0001, 1);
+    new_trip.push_u16(0x000D, 1);
+    let (_, evs_new) = sess.handle_message(&new_trip.encode(), &mfi).unwrap();
+    let Iap2Event::RouteGuidance(rg_new) = &evs_new[0] else {
+        panic!("expected RouteGuidance");
+    };
+    assert_eq!(rg_new.maneuver_type, None);
+    assert_eq!(rg_new.road_name, None);
+
+    // Param 0x0011 accepts both 2-byte u16 and 1-byte u8 encodings cleanly via find_u16_flex.
+    for (bytes_u16, expected) in [
+        (vec![0x00u8, 0x01], Some(true)),
+        (vec![0x00u8, 0x00], Some(false)),
+        (vec![0x01u8], Some(true)),
+    ] {
+        let mut sup = CsmMessage::new(MSG_ROUTE_GUIDANCE_UPDATE);
+        sup.push_raw(0x0011, &bytes_u16);
+        let (_, evs_sup) = sess.handle_message(&sup.encode(), &mfi).unwrap();
+        let Iap2Event::RouteGuidance(rg_sup) = &evs_sup[0] else {
+            panic!("expected RouteGuidance");
+        };
+        assert_eq!(rg_sup.source_supports_route_guidance, expected);
+    }
+
+    // Unknown msg_id emits UnhandledMessage with bounded param summary.
+    let mut unk = CsmMessage::new(0x5999);
+    unk.push_u16(0x0000, 1234);
+    unk.push_u8(0x0005, 7);
+    let (_, evs_unk) = sess.handle_message(&unk.encode(), &mfi).unwrap();
+    assert_eq!(
+        evs_unk,
+        vec![Iap2Event::UnhandledMessage {
+            msg_id: 0x5999,
+            param_summary: vec![(0x0000, 2), (0x0005, 1)],
+        }]
+    );
+}

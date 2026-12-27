@@ -28,6 +28,11 @@ pub const TIMESYNC_DEFAULT_BOOST_DURATION_MS: u32 = 3_000;
 pub const TIMESYNC_DEFAULT_SPEECH_MS: u32 = 120;
 pub const TIMESYNC_DEFAULT_STEADY_MS: u32 = 500;
 pub const TIMESYNC_DEFAULT_STALLED_MS: u32 = 2_000;
+/// Backoff floor when 1 consecutive outbound `0xD2` TimeSync probe is still unacknowledged.
+pub const TIMESYNC_UNACKED_BACKOFF_1_MS: u32 = 250;
+/// Backoff floor when `>= 2` consecutive outbound `0xD2` TimeSync probes are unacknowledged,
+/// preventing `AC_VO` probes from piling up in AP power-save queues during 2–4 s peer pauses.
+pub const TIMESYNC_UNACKED_BACKOFF_MAX_MS: u32 = 500;
 
 /// Adaptive RTCP TimeSync cadence configuration keeping wireless peer STAs awake across
 /// session bring-up, Screen stream open/reopen, and duplex voice/speech transitions.
@@ -192,11 +197,17 @@ impl Default for TimeSyncBoostHandle {
 }
 
 /// Deterministic RTCP TimeSync probe cadence state machine.
+///
+/// Tracks consecutive unacknowledged outbound `0xD2` probes (`unacked_probes`) so fast
+/// `burst`/`startup`/`boost`/`speech` cadences back off cleanly (`250 ms` on 1 unacked, `500 ms`
+/// on `>= 2` unacked) while a wireless peer is briefly in power-save or off-channel scan, and
+/// resume full cadence immediately once a valid `0xD3` reply resets `unacked_probes` to `0`.
 #[derive(Debug, Clone)]
 pub struct TimeSyncCadence {
     cfg: TimeSyncConfig,
     started_at: Instant,
     probes_sent: u32,
+    unacked_probes: u32,
     last_probe_at: Option<Instant>,
 }
 
@@ -206,8 +217,13 @@ impl TimeSyncCadence {
             cfg: cfg.sanitized(),
             started_at,
             probes_sent: 0,
+            unacked_probes: 0,
             last_probe_at: None,
         }
+    }
+
+    pub fn unacked_probes(&self) -> u32 {
+        self.unacked_probes
     }
 
     fn in_startup(&self, now: Instant) -> bool {
@@ -225,26 +241,32 @@ impl TimeSyncCadence {
         if stalled {
             return Duration::from_millis(u64::from(self.cfg.stalled_interval_ms));
         }
-        if self.probes_sent < u32::from(self.cfg.lock_burst_probes) {
-            return Duration::from_millis(u64::from(self.cfg.lock_burst_interval_ms));
-        }
-        let in_startup = self.in_startup(now);
-        let ms = if in_startup && boosted {
-            self.cfg.startup_interval_ms.min(self.cfg.boost_interval_ms)
-        } else if in_startup {
-            self.cfg.startup_interval_ms
-        } else if boosted {
-            self.cfg.boost_interval_ms
-        } else if speech_active {
-            self.cfg.speech_interval_ms
+        let base_ms = if self.probes_sent < u32::from(self.cfg.lock_burst_probes) {
+            self.cfg.lock_burst_interval_ms
         } else {
-            self.cfg.steady_interval_ms
+            let in_startup = self.in_startup(now);
+            if in_startup && boosted {
+                self.cfg.startup_interval_ms.min(self.cfg.boost_interval_ms)
+            } else if in_startup {
+                self.cfg.startup_interval_ms
+            } else if boosted {
+                self.cfg.boost_interval_ms
+            } else if speech_active {
+                self.cfg.speech_interval_ms
+            } else {
+                self.cfg.steady_interval_ms
+            }
         };
-        Duration::from_millis(u64::from(ms))
+        let eff_ms = match self.unacked_probes {
+            0 => base_ms,
+            1 => base_ms.max(TIMESYNC_UNACKED_BACKOFF_1_MS),
+            _ => base_ms.max(TIMESYNC_UNACKED_BACKOFF_MAX_MS),
+        };
+        Duration::from_millis(u64::from(eff_ms))
     }
 
     /// Returns `true` when the next `0xD2` TimeSync probe should be transmitted immediately
-    /// (reacting immediately if a boost shortens the active interval mid-wait).
+    /// (reacting immediately if a boost or valid reply shortens the active interval mid-wait).
     pub fn is_probe_due(
         &self,
         now: Instant,
@@ -263,11 +285,19 @@ impl TimeSyncCadence {
 
     pub fn on_probe_sent(&mut self, now: Instant) {
         self.probes_sent = self.probes_sent.saturating_add(1);
+        self.unacked_probes = self.unacked_probes.saturating_add(1);
         self.last_probe_at = Some(now);
     }
 
+    /// Resets the consecutive unacknowledged probe counter on receipt of a valid `0xD3` reply so
+    /// active `burst`/`startup`/`boost`/`speech` pacing resumes immediately.
+    pub fn on_reply_received(&mut self) {
+        self.unacked_probes = 0;
+    }
+
     /// Socket `recv_from` timeout sized so fast burst/startup/boost/speech schedules (`40–120 ms`)
-    /// are never overshot (`25 ms` active vs `50 ms` steady/stalled).
+    /// are never overshot (`25 ms` active when peer is replying vs `50 ms` when unacked, steady, or
+    /// stalled; note `recv_from` still wakes immediately when a UDP reply arrives).
     pub fn recv_timeout(
         &self,
         now: Instant,
@@ -276,6 +306,7 @@ impl TimeSyncCadence {
         stalled: bool,
     ) -> Duration {
         if !stalled
+            && self.unacked_probes == 0
             && (self.probes_sent < u32::from(self.cfg.lock_burst_probes)
                 || self.in_startup(now)
                 || boosted
@@ -579,29 +610,31 @@ where
                                 if watchdog.on_rx(rx_at) == TimeSyncAction::RecoveredNow {
                                     on_log("TimeSync UDP recovered");
                                 }
-                                if let Some(sample) = parse_timesync_response(&buf[..n], t_now)
-                                    && sample.rtt_ns >= 0
-                                {
-                                    let rtt_us =
-                                        (sample.rtt_ns / 1_000).min(i64::from(u32::MAX)) as u32;
-                                    liveness.record_timesync_rtt_us(rtt_us);
-                                    let accept = match min_rtt_ns {
-                                        None => true,
-                                        Some(min_r) => {
-                                            sample.rtt_ns <= (min_r * 2).max(4_000_000)
-                                                && (!locked || sample.rtt_ns <= 25_000_000)
-                                        }
-                                    };
-                                    if accept {
-                                        min_rtt_ns = Some(match min_rtt_ns {
-                                            None => sample.rtt_ns,
-                                            Some(m) => m.min(sample.rtt_ns),
-                                        });
-                                        if !locked {
-                                            offset_ns = sample.offset_ns;
-                                            locked = true;
-                                        } else {
-                                            offset_ns += (sample.offset_ns - offset_ns) / 8;
+                                if let Some(sample) = parse_timesync_response(&buf[..n], t_now) {
+                                    cadence.on_reply_received();
+                                    if sample.rtt_ns >= 0 {
+                                        let rtt_us = (sample.rtt_ns / 1_000)
+                                            .min(i64::from(u32::MAX))
+                                            as u32;
+                                        liveness.record_timesync_rtt_us(rtt_us);
+                                        let accept = match min_rtt_ns {
+                                            None => true,
+                                            Some(min_r) => {
+                                                sample.rtt_ns <= (min_r * 2).max(4_000_000)
+                                                    && (!locked || sample.rtt_ns <= 25_000_000)
+                                            }
+                                        };
+                                        if accept {
+                                            min_rtt_ns = Some(match min_rtt_ns {
+                                                None => sample.rtt_ns,
+                                                Some(m) => m.min(sample.rtt_ns),
+                                            });
+                                            if !locked {
+                                                offset_ns = sample.offset_ns;
+                                                locked = true;
+                                            } else {
+                                                offset_ns += (sample.offset_ns - offset_ns) / 8;
+                                            }
                                         }
                                     }
                                 }
@@ -908,7 +941,7 @@ mod tests {
         let mut cad = TimeSyncCadence::new(cfg, t0);
         let boost = TimeSyncBoostHandle::new_at(t0);
 
-        // 1) Initial 5-probe lock burst at 40 ms intervals (0..200 ms) with 25 ms recv timeout
+        // 1) Initial 5-probe lock burst at 40 ms intervals (0..200 ms) with healthy peer replies
         for i in 0..5u64 {
             let ti = t0 + Duration::from_millis(i * 40);
             assert!(cad.is_probe_due(ti, false, false, false));
@@ -921,6 +954,7 @@ mod tests {
                 Duration::from_millis(25)
             );
             cad.on_probe_sent(ti);
+            cad.on_reply_received();
         }
 
         // 2) Startup keep-awake window (0..4000 ms) holds 80 ms cadence across SCREEN_SETUP
@@ -937,6 +971,7 @@ mod tests {
             Duration::from_millis(25)
         );
         cad.on_probe_sent(t_startup_due);
+        cad.on_reply_received();
 
         // 3) After 4 s startup window, relaxes to 500 ms steady cadence & 50 ms recv timeout
         let t5 = t0 + Duration::from_secs(5);
@@ -949,6 +984,7 @@ mod tests {
             Duration::from_millis(50)
         );
         cad.on_probe_sent(t5);
+        cad.on_reply_received();
         assert!(!cad.is_probe_due(t5 + Duration::from_millis(100), false, false, false));
 
         // 4) Triggering a 3 s boost mid-steady-wait immediately wakes probe at 80 ms & 25 ms timeout!
@@ -1017,5 +1053,106 @@ mod tests {
         assert!(summary.contains("startup=40ms/4000ms"));
         assert!(summary.contains("boost=1000ms/3000ms"));
         assert!(summary.contains("steady=100ms"));
+    }
+
+    #[test]
+    fn timesync_cadence_backs_off_while_unacked_and_resumes_immediately_on_reply() {
+        let t0 = Instant::now();
+        let cfg = TimeSyncConfig::default();
+        let mut cad = TimeSyncCadence::new(cfg, t0);
+
+        // (a) Healthy low-RTT peer (replies within 5 ms) holds exact 40 ms lock burst + 80 ms startup
+        for i in 0..5u64 {
+            let ti = t0 + Duration::from_millis(i * 40);
+            assert!(cad.is_probe_due(ti, false, false, false));
+            assert_eq!(
+                cad.current_interval(ti, false, false, false),
+                Duration::from_millis(40)
+            );
+            cad.on_probe_sent(ti);
+            assert_eq!(cad.unacked_probes(), 1);
+            cad.on_reply_received();
+            assert_eq!(cad.unacked_probes(), 0);
+        }
+        let t_ok = t0 + Duration::from_millis(240);
+        assert!(cad.is_probe_due(t_ok, false, false, false));
+        assert_eq!(
+            cad.current_interval(t_ok, false, false, false),
+            Duration::from_millis(80)
+        );
+        cad.on_probe_sent(t_ok);
+        cad.on_reply_received();
+
+        // (b) Peer enters 3.5 s wireless power-save / off-channel scan during startup + boost:
+        //     first unacked backs off to 250 ms, >= 2 unacked backs off to 500 ms (<= 8 probes
+        //     across 3,500 ms instead of ~44!), and recv_timeout relaxes to 50 ms.
+        let t_pause_start = t_ok + Duration::from_millis(80);
+        let mut pause_probes = 0u32;
+        for step_ms in (0u64..=3_500).step_by(10) {
+            let now = t_pause_start + Duration::from_millis(step_ms);
+            let boosted = step_ms >= 500;
+            if cad.is_probe_due(now, boosted, false, false) {
+                cad.on_probe_sent(now);
+                pause_probes += 1;
+                if pause_probes == 1 {
+                    assert_eq!(cad.unacked_probes(), 1);
+                    assert_eq!(
+                        cad.current_interval(now, boosted, false, false),
+                        Duration::from_millis(u64::from(TIMESYNC_UNACKED_BACKOFF_1_MS))
+                    );
+                    assert_eq!(
+                        cad.recv_timeout(now, boosted, false, false),
+                        Duration::from_millis(50)
+                    );
+                } else {
+                    assert!(cad.unacked_probes() >= 2);
+                    assert_eq!(
+                        cad.current_interval(now, boosted, false, false),
+                        Duration::from_millis(u64::from(TIMESYNC_UNACKED_BACKOFF_MAX_MS))
+                    );
+                }
+            }
+        }
+        assert_eq!(
+            pause_probes, 8,
+            "3.5 s unacked pause should emit exactly 8 backed-off probes (0,250,750..3250 ms), not ~44"
+        );
+        // Watchdog stalled still takes precedence at 2,000 ms even when unacked
+        let t_pause_end = t_pause_start + Duration::from_millis(3_500);
+        assert_eq!(
+            cad.current_interval(t_pause_end, true, true, true),
+            Duration::from_millis(2_000)
+        );
+        // Steady interval longer than 500 ms is never shortened by unacked backoff
+        let slow_cfg = TimeSyncConfig {
+            steady_interval_ms: 1_500,
+            ..Default::default()
+        };
+        let mut slow_cad = TimeSyncCadence::new(slow_cfg, t0);
+        for _ in 0..5 {
+            slow_cad.on_probe_sent(t0);
+        }
+        assert_eq!(
+            slow_cad.current_interval(t0 + Duration::from_secs(10), false, false, false),
+            Duration::from_millis(1_500)
+        );
+
+        // (c) Peer wakes and sends a valid 0xD3 reply -> unacked resets to 0 and immediately
+        //     restores 80 ms boost cadence (even mid-wait since 250 ms elapsed since last probe!)
+        cad.on_reply_received();
+        assert_eq!(cad.unacked_probes(), 0);
+        assert_eq!(
+            cad.current_interval(t_pause_end, true, false, false),
+            Duration::from_millis(80)
+        );
+        assert_eq!(
+            cad.recv_timeout(t_pause_end, true, false, false),
+            Duration::from_millis(25)
+        );
+        assert!(cad.is_probe_due(t_pause_end, true, false, false));
+        cad.on_probe_sent(t_pause_end);
+        cad.on_reply_received();
+        assert!(!cad.is_probe_due(t_pause_end + Duration::from_millis(79), true, false, false));
+        assert!(cad.is_probe_due(t_pause_end + Duration::from_millis(80), true, false, false));
     }
 }

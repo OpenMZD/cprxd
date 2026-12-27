@@ -18,12 +18,14 @@ pub const BT_DISCONNECT_DBUS_TIMEOUT_MAX: Duration = Duration::from_millis(3_500
 /// Maximum wait for the pre-BlueZ cold-boot direct `AF_BLUETOOTH` `BTPROTO_RFCOMM` fast path
 /// before falling back to BlueZ `ConnectProfile`.
 ///
-/// Real-world Bluetooth BR/EDR `1.28–2.56 s` page-scan windows plus link-key encryption setup
-/// routinely take `2.1–3.4 s` on cold boot (within standard `5,120 ms` HCI `Page_Timeout`);
-/// `4,500 ms` lets the in-flight cold-boot page complete without sitting idle waiting for
-/// `bluez_profiles_ready`, while staying immediately abortable (`<= 50 ms` poll) via
-/// `is_suppressed()` on Wi-Fi connect, disconnect, pairing mode, or daemon stop.
-pub const DIRECT_RFCOMM_BOOT_TIMEOUT: Duration = Duration::from_millis(4_500);
+/// Standard Bluetooth BR/EDR HCI `Page_Timeout` is `5,120 ms` (`0x2000` slots), after which
+/// late-answering `R2` (`2.56 s`) page-scan peers still need `~1,000 ms` to complete ACL
+/// authentication, role switch, L2CAP, and RFCOMM `SABM`/`UA`. `6,200 ms` covers the full
+/// `5,120 ms` page window plus `~1,000 ms` L2CAP/RFCOMM completion margin so an established ACL
+/// is never killed mid-handshake, while absent peers still fail fast via kernel `EHOSTDOWN` at
+/// `5.12 s` and `is_suppressed()` still aborts in `<= 50 ms` on Wi-Fi connect, disconnect,
+/// pairing mode, or daemon stop.
+pub const DIRECT_RFCOMM_BOOT_TIMEOUT: Duration = Duration::from_millis(6_200);
 
 /// Clamps the D-Bus `Device1.Disconnect()` reply timeout to `[3,000 ms, 3,500 ms]` so
 /// `LMP_DETACH` never hits a premature D-Bus reply timeout while remaining tightly bounded.
@@ -4064,11 +4066,12 @@ mod tests {
     }
 
     #[test]
-    fn direct_rfcomm_boot_timeout_covers_bredr_page_scan_within_hci_page_timeout() {
+    fn direct_rfcomm_boot_timeout_covers_hci_page_timeout_plus_rfcomm_handshake_margin() {
         const HCI_STANDARD_PAGE_TIMEOUT: Duration = Duration::from_millis(5_120);
-        assert_eq!(DIRECT_RFCOMM_BOOT_TIMEOUT, Duration::from_millis(4_500));
-        assert!(DIRECT_RFCOMM_BOOT_TIMEOUT >= Duration::from_millis(4_000));
-        assert!(DIRECT_RFCOMM_BOOT_TIMEOUT <= HCI_STANDARD_PAGE_TIMEOUT);
+        const RFCOMM_HANDSHAKE_MARGIN: Duration = Duration::from_millis(1_000);
+        assert_eq!(DIRECT_RFCOMM_BOOT_TIMEOUT, Duration::from_millis(6_200));
+        assert!(DIRECT_RFCOMM_BOOT_TIMEOUT >= HCI_STANDARD_PAGE_TIMEOUT + RFCOMM_HANDSHAKE_MARGIN);
+        assert!(DIRECT_RFCOMM_BOOT_TIMEOUT <= Duration::from_millis(7_500));
     }
 
     #[test]

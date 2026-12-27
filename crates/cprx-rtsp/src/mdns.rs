@@ -967,12 +967,12 @@ impl NetlinkRouteWake {
     }
 }
 
-/// Bounded cold-boot / post-handoff mDNS announce+query burst offsets after `t = 0` (`[150, 500]` ms).
+/// Bounded peer-triggered / post-handoff mDNS announce+query burst offsets after `t = 0` (`[150, 500]` ms).
 /// Combined with `t = 0`, emits at most 3 bursts (`<= 12` dual-stack packets) in the first 500 ms.
 pub const MDNS_BURST_SCHEDULE_MS: [u64; 2] = [150, 500];
-/// Discovery boost window armed at startup and on explicit `boost_discovery()` calls.
+/// Discovery boost window armed on explicit `boost_discovery()` triggers (e.g. BT handoff / reconnect).
 pub const MDNS_BOOST_WINDOW: Duration = Duration::from_secs(12);
-/// Shorter boost window armed by an idle `NUD_REACHABLE` Netlink neighbor event prior to discovery.
+/// Shorter boost window armed by an idle `NUD_REACHABLE` Netlink neighbor event or peer mDNS query prior to discovery.
 pub const MDNS_NEIGH_BOOST_WINDOW: Duration = Duration::from_secs(4);
 /// Query/announce cadence while boosted (before `_carplay-ctrl._tcp` has been discovered).
 pub const MDNS_BOOSTED_QUERY_INTERVAL: Duration = Duration::from_millis(400);
@@ -1074,10 +1074,13 @@ pub fn format_mdns_trace_rx_ctrl_peer(
 
 /// Deterministic mDNS discovery burst/throttle state machine for `cprx-mdns`.
 ///
-/// Prevents multicast TX-queue saturation on constrained embedded SoftAPs while preserving
-/// immediate cold-boot discovery:
-/// - limits initial/handoff bursts to `[150, 500]` ms and boosted queries to `400 ms`,
-/// - throttles Netlink `NUD_REACHABLE` bursts to `>= 3 s`,
+/// Prevents multicast TX-queue saturation and empty-AP 2.4 GHz radio contention during Bluetooth
+/// paging while preserving immediate peer discovery:
+/// - starts calm on interface bring-up (`burst_idx == MDNS_BURST_SCHEDULE_MS.len()`, no unsolicited
+///   `400 ms` boosted storm until an actual peer signal arrives via `trigger`, Netlink
+///   `NUD_REACHABLE`, or incoming peer mDNS query),
+/// - limits peer-triggered / handoff bursts to `[150, 500]` ms and boosted queries to `400 ms`,
+/// - throttles Netlink `NUD_REACHABLE` and incoming peer-query bursts to `>= 3 s`,
 /// - immediately cancels active bursts and clears `boost_until` once a `_carplay-ctrl._tcp`
 ///   peer is discovered (`ctrl_peer_discovered = true`), suppressing further Netlink re-bursts
 ///   until reset by cache clear, explicit trigger, or goodbye, and
@@ -1088,6 +1091,7 @@ pub struct MdnsDiscoveryState {
     pub burst_idx: usize,
     pub ctrl_peer_discovered: bool,
     pub last_neigh_burst: Option<Instant>,
+    pub last_peer_query_boost: Option<Instant>,
     pub last_ctrl_announce: Option<Instant>,
     pub last_stale_refresh: Option<Instant>,
     pub last_ctrl_query: Instant,
@@ -1098,9 +1102,12 @@ impl MdnsDiscoveryState {
     pub fn new(now: Instant) -> Self {
         Self {
             burst_origin: now,
-            burst_idx: 0,
+            // Start calm on an empty AP (zero unsolicited `[150, 500]` ms burst); fast bursts arm
+            // immediately on `on_trigger`, `on_neighbor_active`, or `on_peer_query`.
+            burst_idx: MDNS_BURST_SCHEDULE_MS.len(),
             ctrl_peer_discovered: false,
             last_neigh_burst: None,
+            last_peer_query_boost: None,
             last_ctrl_announce: None,
             last_stale_refresh: None,
             last_ctrl_query: now,
@@ -1214,6 +1221,42 @@ impl MdnsDiscoveryState {
     ) -> bool {
         self.on_neighbor_active_outcome(now, idle, boost_until)
             .fired()
+    }
+
+    /// Handles an incoming relevant mDNS query (`rx_query`) from a peer on the subnet (supporting
+    /// direct Wi-Fi-without-BT and wired USB/Ethernet discovery even before Netlink `NUD_REACHABLE`).
+    ///
+    /// Suppressed whenever `!idle`, a `_carplay-ctrl._tcp` peer is already discovered, a boost
+    /// window is already active, or the `3 s` peer-query cooldown has not elapsed. When armed,
+    /// engages the bounded `[150, 500]` ms burst and `MDNS_NEIGH_BOOST_WINDOW` (`4 s`) boost
+    /// window, returning `true` iff caller should emit an immediate `_carplay-ctrl._tcp` query.
+    pub fn on_peer_query(
+        &mut self,
+        now: Instant,
+        idle: bool,
+        boost_until: &mut Option<Instant>,
+    ) -> bool {
+        if !idle || self.ctrl_peer_discovered {
+            return false;
+        }
+        if boost_until.is_some_and(|u| now < u) {
+            return false;
+        }
+        if self
+            .last_peer_query_boost
+            .is_some_and(|t| now.saturating_duration_since(t) < MDNS_NEIGH_BURST_COOLDOWN)
+        {
+            return false;
+        }
+        self.last_peer_query_boost = Some(now);
+        self.burst_origin = now;
+        self.burst_idx = 0;
+        let min_until = now + MDNS_NEIGH_BOOST_WINDOW;
+        if boost_until.is_none_or(|u| u < min_until) {
+            *boost_until = Some(min_until);
+        }
+        self.last_ctrl_query = now;
+        true
     }
 
     /// Records that `peer_cache.ingest()` resolved a `_carplay-ctrl._tcp` peer.
@@ -1407,7 +1450,10 @@ where
     FIdle: Fn() -> bool + Send + 'static,
     FTrace: Fn(&str) + Send + 'static,
 {
-    let boost_until = Arc::new(Mutex::new(Some(Instant::now() + MDNS_BOOST_WINDOW)));
+    // Start calm with zero unsolicited boosted multicast storm on an empty AP during BT paging;
+    // `boost_until` arms immediately upon `boost_discovery()` trigger, Netlink `NUD_REACHABLE`,
+    // or an incoming peer mDNS query.
+    let boost_until: Arc<Mutex<Option<Instant>>> = Arc::new(Mutex::new(None));
     let trigger_now = Arc::new(AtomicBool::new(false));
     let goodbye_now = Arc::new(AtomicBool::new(false));
     let clear_cache = Arc::new(AtomicBool::new(false));
@@ -1666,8 +1712,25 @@ where
                                 let resp = build_airplay_response(&cfg, cur_ipv4, cur_ipv6, false);
                                 let dst = if want_uc { peer } else { mcast_v6 };
                                 let _ = s.send_to(&resp, dst);
+                                let arm_query_boost = {
+                                    let mut g =
+                                        boost_until.lock().unwrap_or_else(|e| e.into_inner());
+                                    sched.on_peer_query(Instant::now(), true, &mut g)
+                                };
+                                if arm_query_boost {
+                                    send_ctrl_query(&sock_v4, &sock_v6, mcast_v6);
+                                }
                                 if sched.allow_trace(true) {
                                     on_trace(&format_mdns_trace_rx_query("v6", want_uc));
+                                }
+                                if arm_query_boost && sched.allow_trace(true) {
+                                    on_trace(&format_mdns_trace_tx(
+                                        "query_boost",
+                                        false,
+                                        true,
+                                        sock_v4.is_some(),
+                                        sock_v6.is_some(),
+                                    ));
                                 }
                             }
                         } else if let Some(ctrl) = peer_cache.ingest(pkt, Some(peer.ip())) {
@@ -1706,8 +1769,25 @@ where
                                 let resp = build_airplay_response(&cfg, cur_ipv4, cur_ipv6, false);
                                 let dst = if want_uc { peer } else { mcast_v4 };
                                 let _ = s.send_to(&resp, dst);
+                                let arm_query_boost = {
+                                    let mut g =
+                                        boost_until.lock().unwrap_or_else(|e| e.into_inner());
+                                    sched.on_peer_query(Instant::now(), true, &mut g)
+                                };
+                                if arm_query_boost {
+                                    send_ctrl_query(&sock_v4, &sock_v6, mcast_v6);
+                                }
                                 if sched.allow_trace(true) {
                                     on_trace(&format_mdns_trace_rx_query("v4", want_uc));
+                                }
+                                if arm_query_boost && sched.allow_trace(true) {
+                                    on_trace(&format_mdns_trace_tx(
+                                        "query_boost",
+                                        false,
+                                        true,
+                                        sock_v4.is_some(),
+                                        sock_v6.is_some(),
+                                    ));
                                 }
                             }
                         } else if let Some(ctrl) = peer_cache.ingest(pkt, Some(peer.ip())) {
@@ -2203,10 +2283,26 @@ mod tests {
         assert_eq!(MDNS_CTRL_ANNOUNCE_THROTTLE, Duration::from_secs(1));
 
         let t0 = Instant::now();
-        let mut boost_until = Some(t0 + MDNS_BOOST_WINDOW);
         let mut sched = MdnsDiscoveryState::new(t0);
 
-        // 1) Bounded cold-boot burst fires strictly at +150 ms and +500 ms (NOT 50/120/250 ms)
+        // 0) Empty-AP startup MUST stay calm (no unsolicited `[150, 500]` ms or `400 ms` boosted storm)
+        assert_eq!(sched.burst_idx, MDNS_BURST_SCHEDULE_MS.len());
+        assert_eq!(
+            sched.poll_periodic(t0 + Duration::from_millis(150), true, false),
+            MdnsPeriodicAction::default()
+        );
+        assert_eq!(
+            sched.poll_periodic(t0 + Duration::from_millis(500), true, false),
+            MdnsPeriodicAction::default()
+        );
+        assert_eq!(
+            sched.poll_periodic(t0 + Duration::from_millis(1499), true, false),
+            MdnsPeriodicAction::default()
+        );
+
+        // 1) Explicit trigger arms bounded `[150, 500]` ms burst + `400 ms` boosted cadence
+        let mut boost_until = Some(t0 + MDNS_BOOST_WINDOW);
+        assert!(sched.on_trigger(t0, true));
         assert_eq!(
             sched.poll_periodic(t0 + Duration::from_millis(149), true, true),
             MdnsPeriodicAction::default()
@@ -2461,5 +2557,103 @@ mod tests {
         assert_eq!(MdnsPeriodicKind::Boosted.as_trace_kind(), Some("boosted"));
         assert_eq!(MdnsPeriodicKind::Steady.as_trace_kind(), None);
         assert_eq!(MdnsPeriodicKind::None.as_trace_kind(), None);
+    }
+
+    #[test]
+    fn mdns_empty_ap_startup_stays_calm_until_trigger_neighbor_or_peer_query() {
+        let t0 = Instant::now();
+        let mut sched = MdnsDiscoveryState::new(t0);
+        let mut boost_until: Option<Instant> = None;
+
+        // 1) Over 5 seconds on an empty AP (0 stations / no trigger / no peer query), `poll_periodic`
+        //    emits ZERO Burst150, ZERO Burst500, ZERO 400 ms Boosted, and ZERO announcements —
+        //    only low-rate 1500 ms steady PTR browse maintenance.
+        let mut steady_count = 0u32;
+        for step_ms in (50u64..=5_000).step_by(50) {
+            let now = t0 + Duration::from_millis(step_ms);
+            let boosted = boost_until.is_some_and(|u| now < u);
+            assert!(!boosted);
+            let act = sched.poll_periodic(now, true, boosted);
+            assert!(
+                !act.send_announce,
+                "empty-AP startup must not emit boosted multicast announcements at +{step_ms}ms"
+            );
+            assert!(
+                matches!(act.kind, MdnsPeriodicKind::None | MdnsPeriodicKind::Steady),
+                "unexpected fast burst {:?} on empty AP at +{step_ms}ms",
+                act.kind
+            );
+            if act.kind == MdnsPeriodicKind::Steady {
+                steady_count += 1;
+            }
+        }
+        assert_eq!(steady_count, 3, "5 s at 1500 ms steady cadence = 3 queries");
+
+        // 2) Incoming peer mDNS query (`rx_query`) on direct Wi-Fi / wired link immediately engages
+        //    [150, 500] ms burst + 4 s boosted window, while throttling duplicate queries inside 3 s!
+        let t_q = t0 + Duration::from_secs(6);
+        assert!(!sched.on_peer_query(t_q, false, &mut boost_until));
+        assert_eq!(boost_until, None);
+
+        assert!(sched.on_peer_query(t_q, true, &mut boost_until));
+        assert_eq!(boost_until, Some(t_q + MDNS_NEIGH_BOOST_WINDOW));
+        assert_eq!(sched.burst_idx, 0);
+        assert_eq!(
+            sched.poll_periodic(t_q + Duration::from_millis(150), true, true),
+            MdnsPeriodicAction {
+                send_announce: true,
+                send_ctrl_query: true,
+                kind: MdnsPeriodicKind::Burst150,
+            }
+        );
+        assert_eq!(
+            sched.poll_periodic(t_q + Duration::from_millis(500), true, true),
+            MdnsPeriodicAction {
+                send_announce: true,
+                send_ctrl_query: true,
+                kind: MdnsPeriodicKind::Burst500,
+            }
+        );
+        assert_eq!(
+            sched.poll_periodic(t_q + Duration::from_millis(900), true, true),
+            MdnsPeriodicAction {
+                send_announce: true,
+                send_ctrl_query: true,
+                kind: MdnsPeriodicKind::Boosted,
+            }
+        );
+        // Duplicate peer query while already boosted does not re-trigger burst
+        assert!(!sched.on_peer_query(t_q + Duration::from_secs(1), true, &mut boost_until));
+
+        // Peer discovery immediately halts query-armed boost and suppresses further query boosts
+        let t_disc = t_q + Duration::from_millis(950);
+        assert!(sched.on_ctrl_peer_discovered(t_disc, true, &mut boost_until));
+        assert_eq!(boost_until, None);
+        assert_eq!(sched.burst_idx, MDNS_BURST_SCHEDULE_MS.len());
+        assert!(!sched.on_peer_query(t_q + Duration::from_secs(10), true, &mut boost_until));
+        assert_eq!(boost_until, None);
+
+        // After cache clear, once 3 s cooldown has passed, a new peer query re-arms cleanly
+        sched.on_clear_cache();
+        assert!(!sched.on_peer_query(t_q + Duration::from_millis(2_999), true, &mut boost_until));
+        assert!(sched.on_peer_query(t_q + Duration::from_secs(3), true, &mut boost_until));
+        assert!(boost_until.is_some());
+        assert_eq!(sched.burst_idx, 0);
+
+        // 3) Netlink `NUD_REACHABLE` on a fresh calm state immediately arms [150, 500] ms + boost
+        let mut sched_nl = MdnsDiscoveryState::new(t0);
+        let mut boost_nl: Option<Instant> = None;
+        let t_nl = t0 + Duration::from_secs(2);
+        assert!(sched_nl.on_neighbor_active(t_nl, true, &mut boost_nl));
+        assert_eq!(boost_nl, Some(t_nl + MDNS_NEIGH_BOOST_WINDOW));
+        assert_eq!(sched_nl.burst_idx, 0);
+        assert_eq!(
+            sched_nl.poll_periodic(t_nl + Duration::from_millis(150), true, true),
+            MdnsPeriodicAction {
+                send_announce: true,
+                send_ctrl_query: true,
+                kind: MdnsPeriodicKind::Burst150,
+            }
+        );
     }
 }

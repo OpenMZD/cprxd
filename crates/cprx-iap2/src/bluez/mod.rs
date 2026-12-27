@@ -1,0 +1,135 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! BlueZ D-Bus iAP2 RFCOMM profile, CarPlay EIR UUID, SSP Agent, and fast-reconnect manager
+//! (`docs/WIRE_SPEC.md` §5.1).
+
+#[cfg(feature = "bluez-dbus")]
+mod control;
+mod dbus_ops;
+mod disconnect;
+#[cfg(feature = "bluez-dbus")]
+mod event_loop;
+#[cfg(feature = "bluez-dbus")]
+mod handlers;
+mod hold;
+mod pager;
+mod policy;
+#[cfg(feature = "bluez-dbus")]
+mod rfcomm;
+#[cfg(feature = "bluez-dbus")]
+mod shared;
+#[cfg(test)]
+mod tests;
+
+use crate::bt_cache::parse_mac;
+use std::time::Duration;
+
+pub use dbus_ops::{BluezOwnerAction, BluezOwnerTracker, is_bluez_already_exists_err};
+pub use disconnect::{
+    AclDisconnectTracker, BtAclDisconnectResult, is_already_disconnected_dbus_err,
+    resolve_bt_disconnect_with, system_dbus_socket_ready, wait_for_bt_disconnect,
+};
+pub use hold::{BtHoldPolicy, DisconnectHoldState};
+pub use pager::{
+    BtPagerState, PageAttemptOutcome, RefusedRfcommCache, classify_page_error,
+    collect_paging_candidates,
+};
+pub use policy::{AdapterPairingState, AdapterPairingTracker, PagingPause, PagingPauseState};
+
+/// Maximum synchronous wait for BlueZ `Device1.Connected=false` after `WifiCredentialsSent`
+/// so `LMP_DETACH` completes over the air while `bt_coex_state=1` is still enabled.
+/// Real dual-radio `Device1.Disconnect()` teardown can take 380–2,450 ms under 2.4 GHz
+/// contention; `3,000 ms` gives comfortable headroom against premature D-Bus reply timeouts
+/// while still returning immediately once `Connected=false`.
+pub const POST_WIFI_DISCONNECT_WAIT: Duration = Duration::from_millis(3_000);
+/// Floor for BlueZ `Device1.Disconnect()` D-Bus reply timeouts in `disconnect_peer_sync`.
+pub const BT_DISCONNECT_DBUS_TIMEOUT_MIN: Duration = Duration::from_millis(3_000);
+/// Hard upper cap for BlueZ `Device1.Disconnect()` D-Bus reply timeouts in `disconnect_peer_sync`.
+pub const BT_DISCONNECT_DBUS_TIMEOUT_MAX: Duration = Duration::from_millis(3_500);
+/// Maximum wait for the pre-BlueZ cold-boot direct `AF_BLUETOOTH` `BTPROTO_RFCOMM` fast path
+/// before falling back to BlueZ `ConnectProfile`.
+///
+/// Standard Bluetooth BR/EDR HCI `Page_Timeout` is `5,120 ms` (`0x2000` slots), after which
+/// late-answering `R2` (`2.56 s`) page-scan peers still need `~1,000 ms` to complete ACL
+/// authentication, role switch, L2CAP, and RFCOMM `SABM`/`UA`. `6,200 ms` covers the full
+/// `5,120 ms` page window plus `~1,000 ms` L2CAP/RFCOMM completion margin so an established ACL
+/// is never killed mid-handshake, while absent peers still fail fast via kernel `EHOSTDOWN` at
+/// `5.12 s` and `is_suppressed()` still aborts in `<= 50 ms` on Wi-Fi connect, disconnect,
+/// pairing mode, or daemon stop.
+pub const DIRECT_RFCOMM_BOOT_TIMEOUT: Duration = Duration::from_millis(6_200);
+/// Bounded target-pinning window for an explicit `ConnectSession { bt_mac: Some(mac) }` so
+/// outbound BT paging and inbound `Device1` / `Profile1.NewConnection` signals never fall back
+/// to a displaced phone during a multi-phone hot-swap or first-time `"Use CarPlay?"` consent dwell.
+pub const BT_CONNECT_TARGET_WINDOW: Duration = Duration::from_secs(120);
+pub const BT_DISCONNECT_POLL_INTERVAL: Duration = Duration::from_millis(20);
+/// Settle window after `Device1.Connected=true` before firing an outbound `ConnectProfile` page,
+/// letting SSP/SDP and iPhone's inbound RFCOMM ch 19 connection win without RFCOMM glare.
+pub const CONNECTED_SETTLE_DELAY: Duration = Duration::from_millis(300);
+/// Bounded exponential backoff steps (`1 s -> 2 s -> 4 s -> 8 s -> 15 s`) for outbound BT paging.
+pub const PAGER_BACKOFF_SECS: [u64; 5] = [1, 2, 4, 8, 15];
+/// Maximum consecutive outbound BT page attempts before entering calm passive listen until
+/// `ConnectSession`, Wi-Fi session end, or an inbound phone event wakes the pager.
+pub const PAGER_MAX_ATTEMPTS: u8 = 6;
+/// Maximum transient `InProgress`/`busy` retries that do not consume a bounded attempt slot.
+pub const PAGE_IN_PROGRESS_MAX_BURST: u8 = 2;
+/// Startup delay before emitting the first `BT_WAITING_HCI` fail-loudly warning.
+pub const HCI_WAIT_WARN_INITIAL: Duration = Duration::from_secs(5);
+/// Repeat cadence for `BT_WAITING_HCI` warnings while `hci0` remains absent.
+pub const HCI_WAIT_WARN_INTERVAL: Duration = Duration::from_secs(15);
+/// Steady-state retry interval when polling for `/run/dbus/system_bus_socket` or `org.bluez`
+/// after the initial startup fast-poll window (calm backoff when BlueZ is absent).
+pub const DBUS_CONNECT_RETRY_INTERVAL: Duration = Duration::from_millis(200);
+/// Fast startup poll interval used during the first `DBUS_CONNECT_FAST_WINDOW` so asynchronously
+/// launched `dbus-daemon` and `bluetoothd` are detected within `<= 25 ms`.
+pub const DBUS_CONNECT_FAST_RETRY_INTERVAL: Duration = Duration::from_millis(25);
+/// Initial window during which startup D-Bus / BlueZ readiness polls at `25 ms` before stepping
+/// down to `DBUS_CONNECT_RETRY_INTERVAL` (`200 ms`).
+pub const DBUS_CONNECT_FAST_WINDOW: Duration = Duration::from_secs(10);
+
+/// Clamps the D-Bus `Device1.Disconnect()` reply timeout to `[3,000 ms, 3,500 ms]` so
+/// `LMP_DETACH` never hits a premature D-Bus reply timeout while remaining tightly bounded.
+pub fn disconnect_dbus_timeout(timeout: Duration) -> Duration {
+    timeout
+        .max(BT_DISCONNECT_DBUS_TIMEOUT_MIN)
+        .min(BT_DISCONNECT_DBUS_TIMEOUT_MAX)
+}
+
+/// Returns `true` when `spawn_rfcomm_worker` should persist `peer_mac` to `bt-last.txt` after
+/// spawning the `cprx-iap2-bt` thread. Skipped on the direct-RFCOMM cold-boot fast path (which
+/// just read `peer_mac` verbatim from `bt-last.txt`) and for invalid or all-zero MACs.
+#[inline]
+pub fn should_persist_bt_last(persist_bt_last: bool, peer_mac: &str) -> bool {
+    persist_bt_last && parse_mac(peer_mac).is_some_and(|m| m != [0u8; 6])
+}
+
+/// Returns the startup retry sleep interval for D-Bus / BlueZ readiness polling: `25 ms` while
+/// `elapsed < DBUS_CONNECT_FAST_WINDOW` (`10 s`), then `DBUS_CONNECT_RETRY_INTERVAL` (`200 ms`).
+#[inline]
+pub fn dbus_connect_retry_interval(elapsed: Duration) -> Duration {
+    if elapsed < DBUS_CONNECT_FAST_WINDOW {
+        DBUS_CONNECT_FAST_RETRY_INTERVAL
+    } else {
+        DBUS_CONNECT_RETRY_INTERVAL
+    }
+}
+
+/// Returns `true` when late-starting BlueZ (`cprx-bluez` connecting after direct-RFCOMM
+/// already brought up CarPlay or entered handoff) MUST NOT emit a spurious `BT_WAITING_HCI`
+/// warning or initiate an unsolicited reconnect page.
+pub fn late_bluez_suppress_wait_or_page(wifi_carplay_active: bool, paging_paused: bool) -> bool {
+    wifi_carplay_active || paging_paused
+}
+
+#[cfg(feature = "bluez-dbus")]
+pub mod dbus_impl {
+    pub use super::control::BluezControl;
+    pub use super::dbus_ops::{
+        CARPLAY_ACCESSORY_EIR_UUID, IAP2_ACCESSORY_UUID, IAP2_PHONE_UUID, IAP2_RFCOMM_CHANNEL,
+    };
+    pub use super::event_loop::spawn_bluez_manager;
+    pub use super::shared::{BluezConfig, BtStatusEvent};
+
+    #[cfg(all(test, target_os = "linux"))]
+    pub(super) use super::rfcomm::spawn_rfcomm_worker;
+    #[cfg(all(test, target_os = "linux"))]
+    pub(super) use super::shared::BluezShared;
+}

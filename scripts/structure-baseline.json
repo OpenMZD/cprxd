@@ -29,10 +29,6 @@
       "max_prod_loc": 586,
       "max_test_loc": 608
     },
-    "crates/cprx-iap2/src/bluez.rs": {
-      "max_prod_loc": 3356,
-      "max_test_loc": 972
-    },
     "crates/cprx-iap2/src/bt_mgmt.rs": {
       "max_prod_loc": 812
     },
@@ -164,13 +160,6 @@
     },
     "crates/cprx-hid/src/wake.rs": {
       "undocumented_unsafe_blocks": 5
-    },
-    "crates/cprx-iap2/src/bluez.rs": {
-      "cognitive_complexity": 2,
-      "expect_used": 1,
-      "too_many_arguments": 3,
-      "too_many_lines": 2,
-      "undocumented_unsafe_blocks": 3
     },
     "crates/cprx-iap2/src/bt_mgmt.rs": {
       "struct_excessive_bools": 1,

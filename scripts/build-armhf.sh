@@ -41,6 +41,43 @@ sha256_file() {
     fi
 }
 
+verify_sha256_sums() {
+    local sums_file="$1"
+    if command -v sha256sum >/dev/null 2>&1; then
+        sha256sum -c "$sums_file"
+    else
+        shasum -a 256 -c "$sums_file"
+    fi
+}
+
+reject_darwin_tmp_path() {
+    local flag="$1"
+    local p="$2"
+    if [ "$(uname -s)" = "Darwin" ]; then
+        case "$p" in
+            /tmp|/tmp/*|/private/tmp|/private/tmp/*)
+                echo "ERROR: ${flag} ('${p}') resolves under macOS /tmp (/private/tmp), which Colima/Docker VMs cannot bind-mount from the host. Use --out-dir dist/... or a path under \$HOME instead." >&2
+                exit 1
+                ;;
+        esac
+        # Also resolve nearest existing ancestor before mkdir -p so symlinks into /private/tmp fail closed early
+        local probe="$p"
+        while [ ! -e "$probe" ] && [ "$probe" != "/" ] && [ "$probe" != "." ]; do
+            probe="$(dirname "$probe")"
+        done
+        if [ -d "$probe" ]; then
+            local resolved
+            resolved="$(cd "$probe" && pwd -P)"
+            case "$resolved" in
+                /tmp|/tmp/*|/private/tmp|/private/tmp/*)
+                    echo "ERROR: ${flag} ('${p}' -> '${resolved}') resolves under macOS /tmp (/private/tmp), which Colima/Docker VMs cannot bind-mount from the host. Use --out-dir dist/... or a path under \$HOME instead." >&2
+                    exit 1
+                    ;;
+            esac
+        fi
+    fi
+}
+
 parse_workspace_version() {
     sed -n '/^\[workspace\.package\]/,/^\[/s/^version[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' \
         "$ROOT_DIR/Cargo.toml" | head -n 1
@@ -149,6 +186,9 @@ for req_feat in bluez-dbus arm-neon; do
     esac
 done
 
+# Fail closed early on macOS/Colima if --out-dir targets host /tmp before touching the filesystem
+reject_darwin_tmp_path "--out-dir" "$OUT_DIR"
+
 # Resolve and verify optional service hook when --layer is requested without --no-hook
 HOOK_ABS=""
 if [ "$DO_LAYER" -eq 1 ] && [ "$NO_HOOK" -eq 0 ]; then
@@ -158,6 +198,7 @@ if [ "$DO_LAYER" -eq 1 ] && [ "$NO_HOOK" -eq 0 ]; then
             exit 1
         fi
         HOOK_ABS="$(cd "$(dirname "$HOOK_ARG")" && pwd -P)/$(basename "$HOOK_ARG")"
+        reject_darwin_tmp_path "--hook" "$HOOK_ABS"
         ACTUAL_HOOK_SHA="$(sha256_file "$HOOK_ABS")"
         if [ "$ACTUAL_HOOK_SHA" != "$CPRXD_HOOK_SHA256" ]; then
             if [ "$CI_MODE" -eq 1 ]; then
@@ -169,8 +210,11 @@ if [ "$DO_LAYER" -eq 1 ] && [ "$NO_HOOK" -eq 0 ]; then
         sh -n "$HOOK_ABS"
     else
         CACHE_ROOT="${XDG_CACHE_HOME:-$HOME/.cache}/cprxd-build/hooks"
+        reject_darwin_tmp_path "XDG_CACHE_HOME" "$CACHE_ROOT"
         mkdir -p "$CACHE_ROOT"
-        HOOK_CACHED="${CACHE_ROOT}/${CPRXD_HOOK_SHA256}-cprxd.sh"
+        CACHE_ROOT_ABS="$(cd "$CACHE_ROOT" && pwd -P)"
+        reject_darwin_tmp_path "XDG_CACHE_HOME" "$CACHE_ROOT_ABS"
+        HOOK_CACHED="${CACHE_ROOT_ABS}/${CPRXD_HOOK_SHA256}-cprxd.sh"
         if [ -f "$HOOK_CACHED" ] && [ ! -L "$HOOK_CACHED" ] \
             && [ "$(sha256_file "$HOOK_CACHED")" = "$CPRXD_HOOK_SHA256" ]; then
             HOOK_ABS="$HOOK_CACHED"
@@ -209,6 +253,7 @@ fi
 
 mkdir -p "$OUT_DIR"
 OUT_ABS="$(cd "$OUT_DIR" && pwd -P)"
+reject_darwin_tmp_path "--out-dir" "$OUT_ABS"
 
 # Exclude --out-dir from /src tar copies if nested inside $ROOT_DIR
 OUT_EXCLUDE_REL=""
@@ -386,3 +431,19 @@ if [ -n "${HOST_UID:-}" ] && [ -n "${HOST_GID:-}" ] && [ "$(id -u)" -eq 0 ]; the
     chown "${HOST_UID}:${HOST_GID}" "${CHOWN_PATHS[@]}" 2>/dev/null || true
 fi
 '
+
+# Host-side fail-closed verification that Docker VM bind mount actually delivered all expected outputs
+HOST_EXPECTED=("$OUT_ABS/cprxd-armhf" "$OUT_ABS/SHA256SUMS.armhf")
+if [ "$DO_LAYER" -eq 1 ]; then
+    HOST_EXPECTED+=("$OUT_ABS/cprxd-layer-${VERSION}.tar.zst")
+fi
+for host_f in "${HOST_EXPECTED[@]}"; do
+    if [ ! -f "$host_f" ] || [ -L "$host_f" ] || [ ! -s "$host_f" ]; then
+        echo "ERROR: expected host build output missing or empty after Docker build: $host_f (check Docker VM bind mount visibility)" >&2
+        exit 1
+    fi
+done
+(
+    cd "$OUT_ABS"
+    verify_sha256_sums SHA256SUMS.armhf
+)

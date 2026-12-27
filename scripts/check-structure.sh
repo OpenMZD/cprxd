@@ -66,11 +66,89 @@ TRACKED_CLIPPY_ALLOWS = (
     "unwrap_used",
 )
 TRACKED_SET = set(TRACKED_CLIPPY_ALLOWS)
+FORBIDDEN_BROAD_ALLOWS = frozenset(
+    {
+        "warnings",
+        "clippy::all",
+        "clippy::pedantic",
+        "clippy::restriction",
+        "clippy::complexity",
+        "clippy::perf",
+        "clippy::nursery",
+    }
+)
 
 CFG_TEST_RE = re.compile(r"#\[\s*cfg\s*\(\s*test\s*\)\s*\]")
-INNER_ALLOW_RE = re.compile(r"#!\[\s*(?:cfg_attr\s*\([^)]*,\s*)?(?:allow|expect)\s*\(([^)]*)\)\s*\]", re.DOTALL)
-OUTER_ALLOW_RE = re.compile(r"#\[\s*(?:cfg_attr\s*\([^)]*,\s*)?(?:allow|expect)\s*\(([^)]*)\)\s*\]", re.DOTALL)
-CLIPPY_TOKEN_RE = re.compile(r"\bclippy::([a-z0-9_]+)\b")
+ALLOW_CALL_RE = re.compile(r"(?<![A-Za-z0-9_])(?:allow|expect)\s*\(")
+IDENT_PATH_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*(?:\s*::\s*[A-Za-z_][A-Za-z0-9_]*)*")
+
+
+def iter_attributes(stripped_code: str):
+    """Yield (is_inner, attr_body) for every #[...] and #![...] attribute using balanced brackets."""
+    n = len(stripped_code)
+    i = 0
+    while i < n:
+        if stripped_code[i] != "#":
+            i += 1
+            continue
+        j = i + 1
+        while j < n and stripped_code[j].isspace():
+            j += 1
+        is_inner = False
+        if j < n and stripped_code[j] == "!":
+            is_inner = True
+            j += 1
+            while j < n and stripped_code[j].isspace():
+                j += 1
+        if j >= n or stripped_code[j] != "[":
+            i += 1
+            continue
+        body_start = j + 1
+        depth = 1
+        k = body_start
+        while k < n and depth > 0:
+            ch = stripped_code[k]
+            if ch == "[":
+                depth += 1
+            elif ch == "]":
+                depth -= 1
+            k += 1
+        if depth == 0:
+            yield is_inner, stripped_code[body_start : k - 1]
+            i = k
+        else:
+            i += 1
+
+
+def iter_allow_expect_lints(attr_body: str):
+    """Yield normalized lint paths from every balanced allow(...)/expect(...) call inside attr_body."""
+    n = len(attr_body)
+    pos = 0
+    while True:
+        m = ALLOW_CALL_RE.search(attr_body, pos)
+        if not m:
+            break
+        start = m.end()
+        depth = 1
+        k = start
+        while k < n and depth > 0:
+            ch = attr_body[k]
+            if ch == "(":
+                depth += 1
+            elif ch == ")":
+                depth -= 1
+            k += 1
+        if depth != 0:
+            break
+        inner = attr_body[start : k - 1]
+        for raw_entry in inner.split(","):
+            entry = raw_entry.strip()
+            if not entry or "=" in entry:
+                continue
+            m_path = IDENT_PATH_RE.fullmatch(entry)
+            if m_path:
+                yield re.sub(r"\s*::\s*", "::", entry)
+        pos = k
 
 
 def strip_comments_and_strings(raw_text: str):
@@ -107,7 +185,7 @@ def strip_comments_and_strings(raw_text: str):
             continue
         # Raw strings: r"...", r#"..."#, br#"..."#, cr#"..."#
         if ch in ("r", "b", "c") and (i == 0 or not (raw_text[i - 1].isalnum() or raw_text[i - 1] == "_")):
-            m_raw = re.match(r'(?:b|c)?r(#*)"', raw_text[i : i + 16])
+            m_raw = re.match(r'(?:b|c)?r(#*)"', raw_text[i : i + 64])
             if m_raw:
                 end_pat = '"' + m_raw.group(1)
                 i += len(m_raw.group(0))
@@ -153,7 +231,7 @@ def strip_comments_and_strings(raw_text: str):
             j = i + (2 if ch == "b" else 1)
             if j < n and raw_text[j] == "\\":
                 k = j + 2
-                while k < n and raw_text[k] != "'" and raw_text[k] != "\n" and k - j <= 12:
+                while k < n and raw_text[k] != "'" and raw_text[k] != "\n" and k - j <= 32:
                     k += 1
                 if k < n and raw_text[k] == "'":
                     i = k + 1
@@ -230,16 +308,20 @@ def analyze_rs_file(path: pathlib.Path, rel: str):
         prod_loc = total_loc - test_loc
 
     inner_allows = []
-    for m in INNER_ALLOW_RE.finditer(stripped_code):
-        for tok in CLIPPY_TOKEN_RE.findall(m.group(1)):
-            if tok in TRACKED_SET:
-                inner_allows.append(tok)
-
+    broad_allows = []
     outer_counts = collections.Counter()
-    for m in OUTER_ALLOW_RE.finditer(stripped_code):
-        for tok in CLIPPY_TOKEN_RE.findall(m.group(1)):
-            if tok in TRACKED_SET:
-                outer_counts[tok] += 1
+    for is_inner, attr_body in iter_attributes(stripped_code):
+        for lint_path in iter_allow_expect_lints(attr_body):
+            if lint_path in FORBIDDEN_BROAD_ALLOWS:
+                broad_allows.append(lint_path)
+                continue
+            if lint_path.startswith("clippy::"):
+                short = lint_path[len("clippy::") :]
+                if short in TRACKED_SET:
+                    if is_inner:
+                        inner_allows.append(short)
+                    else:
+                        outer_counts[short] += 1
 
     return {
         "is_test_file": is_test_file,
@@ -247,6 +329,7 @@ def analyze_rs_file(path: pathlib.Path, rel: str):
         "prod_loc": prod_loc,
         "test_loc": test_loc,
         "inner_allows": inner_allows,
+        "broad_allows": broad_allows,
         "outer_allows": dict(sorted(outer_counts.items())),
     }
 
@@ -310,6 +393,12 @@ if (
 ):
     print("FAIL: scripts/structure-baseline.json limits drifted from scripts/check-structure.sh", file=sys.stderr)
     sys.exit(1)
+if baseline.get("tracked_clippy_allows") != list(TRACKED_CLIPPY_ALLOWS):
+    print(
+        "FAIL: scripts/structure-baseline.json tracked_clippy_allows drifted from scripts/check-structure.sh",
+        file=sys.stderr,
+    )
+    sys.exit(1)
 
 b_files = baseline.get("files", {})
 b_allows = baseline.get("clippy_allows", {})
@@ -318,9 +407,14 @@ failures = []
 
 # 1. Check every active Rust file against hard caps or monotonic ratchet ceilings
 for rel, m in sorted(metrics.items()):
+    if m["broad_allows"]:
+        failures.append(
+            f"{rel}: broad lint-group suppression forbidden ({sorted(set(m['broad_allows']))}). "
+            "Never silence structural lints with warnings / clippy::all / pedantic / restriction / complexity / perf / nursery."
+        )
     if m["inner_allows"]:
         failures.append(
-            f"{rel}: crate/module-wide #![allow(clippy::...)] forbidden for tracked structural lints: {m['inner_allows']}. "
+            f"{rel}: crate/module-wide #![allow/expect(clippy::...)] forbidden for tracked structural lints: {m['inner_allows']}. "
             "Use clean domain splits or typed enums instead of module-wide suppressions."
         )
 

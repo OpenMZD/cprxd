@@ -485,3 +485,57 @@ fn screen_listener_sets_ac_vi_qos_and_nodelay_before_listen_and_early_cadence_wi
         Some(false)
     );
 }
+
+#[test]
+fn screen_cadence_tracker_emits_early_window_when_started_post_accept() {
+    // Simulate a peer that connected 30 s after listener bind: constructing the cadence tracker
+    // strictly post-accept must still emit SCREEN_CADENCE_EARLY (`is_early == true`) at +5 s
+    // rather than tripping the 30 s steady window on the first frames.
+    let accept_us = 30_000_000u64;
+    let mut tracker = super::cadence::ScreenCadenceTracker::new(accept_us);
+    tracker.note_first_idr(accept_us + 20_000);
+    for i in 0..12u64 {
+        let t = accept_us + 20_000 + i * 16_667;
+        tracker.observe_frame(t, t << 12, 8_000);
+        assert!(
+            tracker.maybe_flush(t, || None).is_none(),
+            "must not flush before +5 s early cadence window"
+        );
+    }
+    let early_t = accept_us + 5_020_000;
+    tracker.observe_frame(early_t, early_t << 12, 8_000);
+    let (is_early, summary) = tracker
+        .maybe_flush(early_t, || None)
+        .expect("early cadence window must fire at +5 s post-IDR");
+    assert!(is_early, "first cadence flush must be SCREEN_CADENCE_EARLY");
+    assert!(summary.contains("frames=11 "));
+}
+
+#[test]
+fn screen_receiver_stop_before_accept_exits_cleanly_without_callbacks() {
+    let accepted: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let closed: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let errors: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let (_port, handle) = spawn_screen_receiver(
+        ScreenStreamConfig {
+            shared_secret: [0x33u8; 32],
+            stream_connection_id: 9,
+            vpu_stream_sock: std::env::temp_dir()
+                .join(format!("cprx-scr-no-vpu-{}.sock", std::process::id())),
+            screen_rcvbuf: 0,
+        },
+        Arc::new(VideoFramePll::new()),
+        RecordingScreenCb {
+            accepted: Arc::clone(&accepted),
+            closed: Arc::clone(&closed),
+            errors: Arc::clone(&errors),
+        },
+    )
+    .unwrap();
+
+    handle.stop();
+    thread::sleep(Duration::from_millis(80));
+    assert!(accepted.lock().unwrap().is_empty());
+    assert!(closed.lock().unwrap().is_empty());
+    assert!(errors.lock().unwrap().is_empty());
+}

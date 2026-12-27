@@ -77,6 +77,16 @@ enum LoopStep {
     Error,
 }
 
+struct ScreenWorkerSetup<C: ScreenCallbacks> {
+    cfg: ScreenStreamConfig,
+    pll: Arc<VideoFramePll>,
+    cb: C,
+    stop: Arc<AtomicBool>,
+    expect_teardown: Arc<AtomicBool>,
+    frames_decoded: Arc<AtomicU32>,
+    force_sps_pps: Arc<AtomicBool>,
+}
+
 struct ScreenWorker<C: ScreenCallbacks> {
     cfg: ScreenStreamConfig,
     pll: Arc<VideoFramePll>,
@@ -97,6 +107,30 @@ struct ScreenWorker<C: ScreenCallbacks> {
 }
 
 impl<C: ScreenCallbacks> ScreenWorker<C> {
+    fn from_accepted(setup: ScreenWorkerSetup<C>, vpu_sink: Option<VpuSink>) -> Self {
+        let keys =
+            derive_data_stream_keys(&setup.cfg.shared_secret, setup.cfg.stream_connection_id);
+        Self {
+            cfg: setup.cfg,
+            pll: setup.pll,
+            cb: setup.cb,
+            stop: setup.stop,
+            expect_teardown: setup.expect_teardown,
+            frames_decoded: setup.frames_decoded,
+            force_sps_pps: setup.force_sps_pps,
+            decrypt_key: keys.server_read_key,
+            vpu_sink,
+            // Pre-allocated reusable buffers -> ZERO per-frame heap allocations!
+            rx_buf: Vec::with_capacity(256 * 1024),
+            vpu_buf: Vec::with_capacity(256 * 1024),
+            cadence: ScreenCadenceTracker::new(mono_us()),
+            avcc_cfg: None,
+            frame_counter: 0,
+            first_idr_seen: false,
+            last_activity_us: 0,
+        }
+    }
+
     fn maybe_report_activity(&mut self, now_us: u64) {
         if now_us.saturating_sub(self.last_activity_us) >= 500_000 {
             self.last_activity_us = now_us;
@@ -282,30 +316,7 @@ impl<C: ScreenCallbacks> ScreenWorker<C> {
         }
     }
 
-    fn run(mut self, listener: TcpListener, bind_at: Instant) {
-        elevate_screen_thread_priority();
-
-        // Pre-open the VPU Unix stream socket BEFORE waiting on iPhone's Screen TCP SYN-ACK
-        // so VPU attach overlaps completely with the TCP handshake (`-10 to -25 ms`).
-        if let Ok(s) = VpuSink::open(&self.cfg.vpu_stream_sock) {
-            self.cb.on_vpu_attached("direct");
-            self.vpu_sink = Some(s);
-        }
-
-        let Some(mut stream) = accept_stoppable(&listener, &self.stop, &self.cb) else {
-            return;
-        };
-
-        let _ = stream.set_nonblocking(false);
-        let _ = stream.set_nodelay(true);
-        let _ = stream.set_read_timeout(Some(Duration::from_millis(250)));
-        tune_screen_socket(stream.as_raw_fd(), self.cfg.screen_rcvbuf);
-        let accept_ms = bind_at.elapsed().as_millis().min(u128::from(u32::MAX)) as u32;
-        self.cb.on_accepted(format_screen_accepted(
-            accept_ms,
-            query_screen_tcp_metrics(stream.as_raw_fd()),
-        ));
-
+    fn run_stream(mut self, stream: &mut TcpStream) {
         if self.vpu_sink.is_none() {
             match VpuSink::open(&self.cfg.vpu_stream_sock) {
                 Ok(s) => {
@@ -321,7 +332,7 @@ impl<C: ScreenCallbacks> ScreenWorker<C> {
         let mut saw_error = false;
 
         while !self.stop.load(Ordering::Relaxed) {
-            match read_exact_stoppable(&mut stream, &mut hdr, &self.stop) {
+            match read_exact_stoppable(stream, &mut hdr, &self.stop) {
                 Ok(ReadExactOutcome::Complete) => {}
                 Ok(ReadExactOutcome::Stopped) => {
                     clean_close_reason = Some("teardown");
@@ -347,7 +358,7 @@ impl<C: ScreenCallbacks> ScreenWorker<C> {
                 break;
             }
 
-            match self.dispatch_opcode(&mut stream, &hdr, opcode, body_size) {
+            match self.dispatch_opcode(stream, &hdr, opcode, body_size) {
                 LoopStep::Continue => {}
                 LoopStep::CleanClose(reason) => {
                     clean_close_reason = Some(reason);
@@ -368,6 +379,43 @@ impl<C: ScreenCallbacks> ScreenWorker<C> {
             self.cb.on_closed(reason);
         }
     }
+}
+
+fn run_screen_thread<C: ScreenCallbacks>(
+    setup: ScreenWorkerSetup<C>,
+    listener: TcpListener,
+    bind_at: Instant,
+) {
+    elevate_screen_thread_priority();
+
+    // Pre-open the VPU Unix stream socket BEFORE waiting on the peer's Screen TCP SYN-ACK
+    // so VPU attach overlaps completely with the TCP handshake (`-10 to -25 ms`).
+    let vpu_sink = match VpuSink::open(&setup.cfg.vpu_stream_sock) {
+        Ok(s) => {
+            setup.cb.on_vpu_attached("direct");
+            Some(s)
+        }
+        Err(_) => None,
+    };
+
+    let Some(mut stream) = accept_stoppable(&listener, &setup.stop, &setup.cb) else {
+        return;
+    };
+
+    let _ = stream.set_nonblocking(false);
+    let _ = stream.set_nodelay(true);
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(250)));
+    tune_screen_socket(stream.as_raw_fd(), setup.cfg.screen_rcvbuf);
+    let accept_ms = bind_at.elapsed().as_millis().min(u128::from(u32::MAX)) as u32;
+    setup.cb.on_accepted(format_screen_accepted(
+        accept_ms,
+        query_screen_tcp_metrics(stream.as_raw_fd()),
+    ));
+
+    // Derive stream keys, allocate frame buffers, and start the cadence window strictly AFTER
+    // accept() returns so accept wait time never shortens or suppresses SCREEN_CADENCE_EARLY.
+    let worker = ScreenWorker::from_accepted(setup, vpu_sink);
+    worker.run_stream(&mut stream);
 }
 
 fn elevate_screen_thread_priority() {
@@ -431,8 +479,7 @@ pub fn spawn_screen_receiver<C: ScreenCallbacks>(
         force_sps_pps: Arc::clone(&force_sps_pps),
     };
 
-    let keys = derive_data_stream_keys(&cfg.shared_secret, cfg.stream_connection_id);
-    let worker = ScreenWorker {
+    let setup = ScreenWorkerSetup {
         cfg,
         pll,
         cb,
@@ -440,20 +487,11 @@ pub fn spawn_screen_receiver<C: ScreenCallbacks>(
         expect_teardown,
         frames_decoded,
         force_sps_pps,
-        decrypt_key: keys.server_read_key,
-        vpu_sink: None,
-        rx_buf: Vec::with_capacity(256 * 1024),
-        vpu_buf: Vec::with_capacity(256 * 1024),
-        cadence: ScreenCadenceTracker::new(mono_us()),
-        avcc_cfg: None,
-        frame_counter: 0,
-        first_idr_seen: false,
-        last_activity_us: 0,
     };
 
     thread::Builder::new()
         .name("cprx-screen".into())
-        .spawn(move || worker.run(listener, bind_at))?;
+        .spawn(move || run_screen_thread(setup, listener, bind_at))?;
 
     Ok((port, handle))
 }

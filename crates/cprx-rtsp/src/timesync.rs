@@ -407,6 +407,7 @@ pub fn ntp_to_ns(ntp: u64) -> u64 {
         .saturating_add(rem_ns as u64)
 }
 
+#[allow(clippy::undocumented_unsafe_blocks)]
 pub fn now_mono_ns() -> u64 {
     unsafe {
         let mut ts = libc::timespec {
@@ -469,6 +470,7 @@ pub fn parse_timesync_response(pkt: &[u8], t4_ntp: u64) -> Option<TimeSyncSample
     Some(TimeSyncSample { rtt_ns, offset_ns })
 }
 
+#[allow(clippy::undocumented_unsafe_blocks)]
 fn bind_dual_stack_udp() -> io::Result<UdpSocket> {
     #[cfg(target_os = "linux")]
     let fd = unsafe { libc::socket(libc::AF_INET6, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC, 0) };
@@ -540,7 +542,12 @@ where
 }
 
 /// Spawns the RTCP TimeSync UDP loop with adaptive radio keep-awake cadence and returns `timingPort`.
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    clippy::too_many_lines,
+    clippy::undocumented_unsafe_blocks,
+    clippy::unwrap_used
+)]
 pub fn spawn_timesync_with_config<FLog>(
     peer_ip: IpAddr,
     peer_scope_id: u32,
@@ -905,6 +912,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::undocumented_unsafe_blocks)]
     fn timesync_udp_socket_sets_ac_vo_qos() {
         use std::os::unix::io::AsRawFd;
         let sock = bind_dual_stack_udp().expect("bind dual-stack UDP");
@@ -1065,6 +1073,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::cognitive_complexity, clippy::too_many_lines)]
     fn timesync_cadence_backs_off_while_unacked_and_resumes_immediately_on_reply() {
         let t0 = Instant::now();
         let cfg = TimeSyncConfig::default();

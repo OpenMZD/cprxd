@@ -122,6 +122,7 @@ pub struct ModeChangeRequest {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[cfg_attr(test, derive(Deserialize))]
+#[allow(clippy::struct_excessive_bools)]
 pub struct ModeStateSnapshot {
     pub carplay_connected: bool,
     pub screen_owner: Entity,
@@ -186,6 +187,7 @@ pub struct GnssFix {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize)]
 #[cfg_attr(test, derive(Deserialize))]
+#[allow(clippy::struct_excessive_bools)]
 pub struct NmeaSentenceMask {
     pub gpgga: bool,
     pub gprmc: bool,
@@ -805,6 +807,7 @@ enum PeerReadOutcome {
 }
 
 impl ControlPeer {
+    #[allow(clippy::undocumented_unsafe_blocks)]
     fn new(stream: UnixStream) -> io::Result<Self> {
         stream.set_read_timeout(Some(Duration::from_millis(50)))?;
         stream.set_write_timeout(Some(Duration::from_millis(250)))?;
@@ -1387,6 +1390,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn golden_ipc_v1_events_fixture_matches_exact_wire_json() {
         let fixture = include_str!("../../../fixtures/ipc_v1_events.ndjson");
         let golden_lines: Vec<&str> = fixture
@@ -1760,6 +1764,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::cognitive_complexity, clippy::too_many_lines)]
     fn ipc_v1_doc_matches_live_serde_schemas_and_golden_fixtures() {
         use std::collections::BTreeSet;
 

@@ -123,6 +123,7 @@ impl AudioFormatSpec {
 
 /// Converts raw RFC 3551 Big-Endian signed 16-bit PCM bytes into native little-endian `i16`
 /// samples, using ARMv7 NEON `vrev16.8` (8 samples/cycle) when compiled with `arm-neon`.
+#[allow(clippy::undocumented_unsafe_blocks)]
 pub fn decode_l16_be_to_i16(src: &[u8], out: &mut Vec<i16>) {
     let n_samples = src.len() / 2;
     out.clear();
@@ -164,6 +165,7 @@ pub fn decode_l16_be_to_i16(src: &[u8], out: &mut Vec<i16>) {
 }
 
 /// Encodes native `i16` PCM samples into RFC 3551 Big-Endian bytes (ARMv7 NEON `vrev16.8` fast path).
+#[allow(clippy::undocumented_unsafe_blocks)]
 pub fn encode_i16_to_l16_be(src: &[i16], out: &mut Vec<u8>) {
     out.clear();
     if src.is_empty() {
@@ -752,6 +754,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::cognitive_complexity, clippy::too_many_lines)]
     fn aac_lc_decodes_44k1_and_48k_raw_and_rfc3640_frames_through_resampler() {
         // Valid ISO/IEC 14496-3 raw AAC-LC stereo CPE (`max_sfb=0`) + `ID_END` access unit (1024 spf).
         const RAW_AAC_LC_STEREO_SILENT: [u8; 6] = [0x21, 0x00, 0x00, 0x00, 0x00, 0x1C];

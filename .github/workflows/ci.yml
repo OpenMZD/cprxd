@@ -32,6 +32,9 @@ jobs:
       - name: Run Clean-Room & Privacy Hygiene Gate
         run: ./scripts/check-hygiene.sh
 
+      - name: Run Structural Complexity & Monotonic Ratchet Gate
+        run: ./scripts/check-structure.sh
+
   workspace:
     name: Rust Format, Clippy & Test Suite (Linux)
     runs-on: ubuntu-latest
@@ -87,29 +90,10 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Build Pinned Debian 12 Bookworm ARMv7 Cross Image
-        run: docker build -f scripts/Dockerfile.armhf -t cprxd-rust-armhf:ci scripts
-
       - name: Run ARMv7 Clippy, Reproducible Build, ABI Gate (<3.0 MiB, GLIBC<=2.34, 0 libatomic) & Layer Check
         run: |
           OUT_DIR="$(mktemp -d "${RUNNER_TEMP:-/tmp}/cprxd-ci-armhf.XXXXXX")"
           trap 'rm -rf "$OUT_DIR"' EXIT
-          docker run --rm \
-            -v "${GITHUB_WORKSPACE}:/work:ro" \
-            -v "${OUT_DIR}:/out" \
-            -e HOST_UID="$(id -u)" \
-            -e HOST_GID="$(id -g)" \
-            -e CARGO_TARGET_DIR=/tmp/cprxd-target \
-            cprxd-rust-armhf:ci \
-            bash -euo pipefail -c '
-              cd /work
-              cargo clippy --locked --target armv7-unknown-linux-gnueabihf \
-                -p cprxd --all-targets --features bluez-dbus,arm-neon -- -D warnings
-              cargo clippy --locked --target armv7-unknown-linux-gnueabihf \
-                -p cprxd --no-default-features --all-targets --features bluez-dbus,arm-neon -- -D warnings
-              /work/scripts/build-armhf-repro.sh /out/cprxd-armhf
-              /work/scripts/package-layer.sh \
-                --bin /out/cprxd-armhf \
-                --out /out/cprxd-layer-ci.tar.zst
-              chown "${HOST_UID}:${HOST_GID}" /out/cprxd-armhf /out/cprxd-layer-ci.tar.zst
-            '
+          ./scripts/build-armhf.sh \
+            --ci --clean --clippy --layer --no-hook \
+            --out-dir "$OUT_DIR"

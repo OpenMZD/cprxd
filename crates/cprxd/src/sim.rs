@@ -488,6 +488,7 @@ impl Drop for SimHidDgram {
     }
 }
 
+#[allow(clippy::struct_excessive_bools)]
 struct SimState {
     run_dir: PathBuf,
     vpu_sock_path: PathBuf,
@@ -911,6 +912,7 @@ impl SimState {
         self.emit_modes(server);
     }
 
+    #[allow(clippy::too_many_lines)]
     fn handle_ipc_command(&mut self, server: &mut ControlServer, cmd: ContinuityCommand) {
         match cmd {
             ContinuityCommand::SetNightMode { enabled } => {
@@ -1037,6 +1039,7 @@ impl SimState {
         }
     }
 
+    #[allow(clippy::too_many_lines)]
     fn execute_action(&mut self, server: &mut ControlServer, action: SimAction) -> bool {
         match action {
             SimAction::WaitClient { .. } | SimAction::Sleep { .. } => false,
@@ -1295,6 +1298,7 @@ impl SimDriver {
         }
     }
 
+    #[allow(clippy::undocumented_unsafe_blocks)]
     fn read_interactive_if_ready(&mut self, revents: libc::c_short) {
         let SimDriver::InteractiveFd {
             fd,
@@ -1391,6 +1395,11 @@ fn format_sim_bind_error(label: &str, path: &Path, err: &io::Error) -> String {
     format!("{label} bind failed on {}: {err}{hint}", path.display())
 }
 
+#[allow(
+    clippy::cognitive_complexity,
+    clippy::too_many_lines,
+    clippy::undocumented_unsafe_blocks
+)]
 pub(crate) fn run_sim_loop(
     cfg: &EnvConfig,
     mut driver: SimDriver,
@@ -1726,6 +1735,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::cognitive_complexity, clippy::too_many_lines)]
     fn dsl_parser_supports_quotes_comments_maneuvers_and_rejects_bad_lines() {
         let script = r#"
             # Comment line
@@ -1886,6 +1896,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::cognitive_complexity, clippy::too_many_lines)]
     fn sim_script_full_lifecycle_control_hid_vpu_and_cleanup() {
         let dir = temp_sim_dir("full");
         let cfg = sim_cfg(&dir);
@@ -2108,6 +2119,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::undocumented_unsafe_blocks)]
     fn sim_auto_attach_interactive_eof_stays_alive_and_handles_pairing_and_disconnect_cmds() {
         let dir = temp_sim_dir("auto");
         let mut cfg = sim_cfg(&dir);
@@ -2240,6 +2252,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::undocumented_unsafe_blocks)]
     fn sim_interactive_pipe_handles_live_triggers_and_ignores_bad_lines() {
         let dir = temp_sim_dir("interactive");
         let cfg = sim_cfg(&dir);
@@ -2314,6 +2327,11 @@ mod tests {
     }
 
     #[test]
+    #[allow(
+        clippy::cognitive_complexity,
+        clippy::too_many_lines,
+        clippy::undocumented_unsafe_blocks
+    )]
     fn sim_audit_regressions_disconnected_change_modes_reattach_outgoing_call_and_oversized_line() {
         let dir = temp_sim_dir("regressions");
         let cfg = sim_cfg(&dir);
@@ -2636,6 +2654,11 @@ mod tests {
     }
 
     #[test]
+    #[allow(
+        clippy::cognitive_complexity,
+        clippy::too_many_lines,
+        clippy::undocumented_unsafe_blocks
+    )]
     fn sim_location_real_sockets_ipc_gps_sock_replay_and_disconnect_reset() {
         let dir = temp_sim_dir("loc-sockets");
         let cfg = sim_cfg(&dir);

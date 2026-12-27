@@ -14,6 +14,7 @@ pub struct WakeNotifier {
 }
 
 impl WakeNotifier {
+    #[allow(clippy::undocumented_unsafe_blocks)]
     pub fn new() -> io::Result<Self> {
         #[cfg(target_os = "linux")]
         {
@@ -66,6 +67,7 @@ impl WakeNotifier {
 
     /// Wakes any thread currently blocked in `poll`/`ppoll` on `read_raw_fd()`.
     /// Lock-free, non-blocking, and idempotent (coalesces repeated signals cleanly).
+    #[allow(clippy::undocumented_unsafe_blocks)]
     pub fn signal(&self) {
         #[cfg(target_os = "linux")]
         {
@@ -103,6 +105,7 @@ impl WakeNotifier {
 
     /// Drains all pending wakeup signals so the next `poll`/`ppoll` blocks until a fresh `signal()`.
     /// Call strictly BEFORE re-checking shared atomic/queue state to prevent lost wakeups.
+    #[allow(clippy::undocumented_unsafe_blocks)]
     pub fn drain(&self) {
         #[cfg(target_os = "linux")]
         {
@@ -146,6 +149,7 @@ impl WakeNotifier {
 }
 
 impl Drop for WakeNotifier {
+    #[allow(clippy::undocumented_unsafe_blocks)]
     fn drop(&mut self) {
         unsafe {
             libc::close(self.read_fd);
@@ -163,6 +167,7 @@ mod tests {
     use std::time::{Duration, Instant};
 
     #[test]
+    #[allow(clippy::undocumented_unsafe_blocks)]
     fn wake_notifier_signals_poll_immediately_and_drains_cleanly() {
         let wake = Arc::new(WakeNotifier::new().expect("create WakeNotifier"));
         let mut pfd = libc::pollfd {

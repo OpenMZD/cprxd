@@ -204,6 +204,7 @@ impl PairingStore {
     }
 
     /// Parses exact `102 + 49 * N`-byte binary `homekit.bin` (`docs/IPC_V1.md` §7.3).
+    #[allow(clippy::unwrap_used)]
     fn parse_homekit_bin(path: &Path, raw: &[u8]) -> Result<Self, HapError> {
         if raw.len() < 102 {
             return Err(HapError::InvalidFormat(format!(

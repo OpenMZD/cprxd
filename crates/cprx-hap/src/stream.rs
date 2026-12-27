@@ -106,6 +106,7 @@ impl HapStreamCipher {
 
     /// Reads and decrypts exactly one HAP encrypted record into `out`, appending plaintext bytes.
     /// Returns `Ok(0)` on clean EOF at record boundary.
+    #[allow(clippy::unwrap_used)]
     pub fn read_frame_into<R: Read>(
         &mut self,
         r: &mut R,

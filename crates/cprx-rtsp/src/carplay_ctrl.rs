@@ -197,6 +197,7 @@ struct PendingConnect {
 }
 
 impl Drop for PendingConnect {
+    #[allow(clippy::undocumented_unsafe_blocks)]
     fn drop(&mut self) {
         if self.fd >= 0 {
             unsafe {
@@ -206,6 +207,7 @@ impl Drop for PendingConnect {
     }
 }
 
+#[allow(clippy::undocumented_unsafe_blocks)]
 fn start_nonblocking_tcp_connect(addr: SocketAddr) -> Result<(RawFd, bool), InviteErr> {
     let (domain, storage, salen): (libc::c_int, libc::sockaddr_storage, libc::socklen_t) =
         match addr {
@@ -295,6 +297,7 @@ fn start_nonblocking_tcp_connect(addr: SocketAddr) -> Result<(RawFd, bool), Invi
     })
 }
 
+#[allow(clippy::undocumented_unsafe_blocks)]
 fn finalize_connected_stream(fd: RawFd) -> TcpStream {
     unsafe {
         let flags = libc::fcntl(fd, libc::F_GETFL);
@@ -322,6 +325,7 @@ enum RaceConnectOutcome {
 /// True `0 ms` parallel Happy-Eyeballs TCP connect race over up to 2 addresses in a single
 /// `libc::poll()` loop (zero extra threads!). The first `POLLOUT` with `SO_ERROR == 0` wins and
 /// immediately closes the losing socket.
+#[allow(clippy::too_many_lines, clippy::undocumented_unsafe_blocks)]
 fn connect_parallel_race<F>(
     batch: &[SocketAddr],
     timeout: Duration,
@@ -773,6 +777,7 @@ pub struct CarPlayCtrlInviter {
 }
 
 impl CarPlayCtrlInviter {
+    #[allow(clippy::too_many_lines, clippy::unwrap_used)]
     pub fn spawn<FSup, FLog>(
         receiver_mac: [u8; 6],
         if_index: u32,

@@ -90,6 +90,7 @@ pub fn should_close_after_wifi_creds(elapsed: Duration, unacked_count: usize) ->
     post_wifi_creds_close_reason(elapsed, unacked_count).is_some()
 }
 
+#[allow(clippy::undocumented_unsafe_blocks)]
 fn write_all_fd(fd: RawFd, mut data: &[u8], stop: &AtomicBool) -> io::Result<()> {
     let deadline = Instant::now() + RFCOMM_WRITE_TIMEOUT;
     while !data.is_empty() {
@@ -172,6 +173,7 @@ where
 /// `fd` on return) with live `audio_output_ready` gating so active phone calls during pre-wake
 /// defer `0x5703` until either `audio_output_ready` becomes `true` or `0x4155` transitions to
 /// `Disconnected`.
+#[allow(clippy::too_many_lines, clippy::undocumented_unsafe_blocks)]
 pub fn run_rfcomm_session_with_readiness<F>(
     fd: RawFd,
     cfg: Iap2SessionConfig,
@@ -185,6 +187,7 @@ where
 {
     struct FdGuard(RawFd);
     impl Drop for FdGuard {
+        #[allow(clippy::undocumented_unsafe_blocks)]
         fn drop(&mut self) {
             unsafe {
                 libc::close(self.0);
@@ -515,6 +518,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn rfcomm_session_reports_acked_timeout_and_peer_eof_outcomes_end_to_end() {
         use crate::control::{CsmMessage, Iap2TransportMode, MSG_REQUEST_WIFI_CONFIG};
         use crate::link::{
@@ -712,6 +716,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn rfcomm_session_defers_wifi_creds_on_active_call_until_ready_or_hangup() {
         use crate::control::{
             CsmMessage, Iap2TransportMode, MSG_CALL_STATE_UPDATE, MSG_IDENTIFICATION_ACCEPTED,

@@ -23,12 +23,6 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
   RUST_TOOLCHAIN_VERSION: "1.100.1"
-  # Pinned sidecar service hook sourced from public aeharding/mzd-kit (single source of truth;
-  # keeps aeharding/cprxd crates and tree 100% head-unit-agnostic).
-  MZD_KIT_REPO: "aeharding/mzd-kit"
-  MZD_KIT_REF: "874d8564c5f7e040bcd3627e37c186e0165a1388f5c56f9bf406a8563ace8e7f"
-  MZD_KIT_HOOK_PATH: "bsp/mazda-gen1/layers/cprxd/etc/mzd/services.d/cprxd.sh"
-  MZD_KIT_HOOK_SHA256: "39ba8c331c1df4dac1fe1077dbf6667123029b29fba08ad042a32b58d282c4ce"
 
 jobs:
   verify-workspace:
@@ -43,6 +37,9 @@ jobs:
 
       - name: Run Clean-Room & Privacy Hygiene Gate
         run: ./scripts/check-hygiene.sh
+
+      - name: Run Structural Complexity & Monotonic Ratchet Gate
+        run: ./scripts/check-structure.sh
 
       - name: Install Pinned Rust Toolchain (rustfmt, clippy)
         uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
@@ -76,19 +73,23 @@ jobs:
     outputs:
       release_tag: ${{ steps.meta.outputs.release_tag }}
       release_version: ${{ steps.meta.outputs.release_version }}
+      hook_repo: ${{ steps.meta.outputs.hook_repo }}
+      hook_ref: ${{ steps.meta.outputs.hook_ref }}
+      hook_sha256: ${{ steps.meta.outputs.hook_sha256 }}
     steps:
       - name: Checkout cprxd
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
-      - name: Validate Release Tag / Version
+      - name: Validate Release Tag / Version & Load Service Hook Pin
         id: meta
         env:
           EVENT_NAME: ${{ github.event_name }}
           REF_NAME: ${{ github.ref_name }}
           INPUT_VERSION: ${{ inputs.version }}
         run: |
+          source scripts/cprxd-hook.env
           if [ "$EVENT_NAME" = "push" ]; then
             if ! printf '%s' "$REF_NAME" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$'; then
               echo "ERROR: release tag '$REF_NAME' does not match vX.Y.Z[-prerelease] format" >&2
@@ -111,28 +112,35 @@ jobs:
           fi
           printf 'release_tag=%s\n' "$REL_TAG" >> "$GITHUB_OUTPUT"
           printf 'release_version=%s\n' "$REL_VER" >> "$GITHUB_OUTPUT"
-          echo "Resolved release_tag=$REL_TAG release_version=$REL_VER"
+          printf 'hook_repo=%s\n' "$CPRXD_HOOK_REPO" >> "$GITHUB_OUTPUT"
+          printf 'hook_ref=%s\n' "$CPRXD_HOOK_REF" >> "$GITHUB_OUTPUT"
+          printf 'hook_path=%s\n' "$CPRXD_HOOK_PATH" >> "$GITHUB_OUTPUT"
+          printf 'hook_sha256=%s\n' "$CPRXD_HOOK_SHA256" >> "$GITHUB_OUTPUT"
+          echo "Resolved release_tag=$REL_TAG release_version=$REL_VER hook=${CPRXD_HOOK_REPO}@${CPRXD_HOOK_REF:0:12}"
 
-      - name: Sparse-Checkout Pinned mzd-pack Service Hook from aeharding/mzd-kit
+      - name: Sparse-Checkout Pinned mzd-pack Service Hook from scripts/cprxd-hook.env
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          repository: ${{ env.MZD_KIT_REPO }}
-          ref: ${{ env.MZD_KIT_REF }}
+          repository: ${{ steps.meta.outputs.hook_repo }}
+          ref: ${{ steps.meta.outputs.hook_ref }}
           path: _mzd_hook
-          sparse-checkout: ${{ env.MZD_KIT_HOOK_PATH }}
+          sparse-checkout: ${{ steps.meta.outputs.hook_path }}
           sparse-checkout-cone-mode: false
           persist-credentials: false
 
       - name: Verify Pinned Service Hook Integrity (SHA-256 + BusyBox ash Syntax)
+        env:
+          HOOK_PATH: ${{ steps.meta.outputs.hook_path }}
+          HOOK_SHA256: ${{ steps.meta.outputs.hook_sha256 }}
         run: |
-          HOOK_FILE="_mzd_hook/${MZD_KIT_HOOK_PATH}"
+          HOOK_FILE="_mzd_hook/${HOOK_PATH}"
           if [ ! -f "$HOOK_FILE" ] || [ -L "$HOOK_FILE" ]; then
             echo "ERROR: pinned service hook missing or symlink: $HOOK_FILE" >&2
             exit 1
           fi
           ACTUAL_SHA="$(sha256sum "$HOOK_FILE" | awk '{print $1}')"
-          if [ "$ACTUAL_SHA" != "$MZD_KIT_HOOK_SHA256" ]; then
-            echo "ERROR: service hook SHA-256 mismatch: expected $MZD_KIT_HOOK_SHA256, got $ACTUAL_SHA" >&2
+          if [ "$ACTUAL_SHA" != "$HOOK_SHA256" ]; then
+            echo "ERROR: service hook SHA-256 mismatch: expected $HOOK_SHA256, got $ACTUAL_SHA" >&2
             exit 1
           fi
           sudo apt-get update
@@ -140,83 +148,16 @@ jobs:
           busybox sh -n "$HOOK_FILE"
           echo "Pinned service hook verified: sha256=$ACTUAL_SHA"
 
-      - name: Build Pinned Debian 12 Bookworm ARMv7 Cross Image
-        run: docker build -f scripts/Dockerfile.armhf -t cprxd-rust-armhf:release scripts
-
       - name: Run Two Independent Clean Builds & Verify Byte-for-Byte Reproducibility
         env:
           RELEASE_VERSION: ${{ steps.meta.outputs.release_version }}
+          HOOK_PATH: ${{ steps.meta.outputs.hook_path }}
         run: |
-          mkdir -p release-assets
-          docker run --rm \
-            -v "${GITHUB_WORKSPACE}:/src:ro" \
-            -v "${GITHUB_WORKSPACE}/_mzd_hook/${MZD_KIT_HOOK_PATH}:/hook/cprxd.sh:ro" \
-            -v "${GITHUB_WORKSPACE}/release-assets:/out" \
-            -e HOST_UID="$(id -u)" \
-            -e HOST_GID="$(id -g)" \
-            -e RELEASE_VERSION="$RELEASE_VERSION" \
-            cprxd-rust-armhf:release \
-            bash -euo pipefail -c '
-              export TZ=UTC LC_ALL=C SOURCE_DATE_EPOCH=0
-              export CARGO_HOME=/tmp/cargo-cache
-              mkdir -p "$CARGO_HOME"
-
-              # Fetch all locked crates once so both reproducibility builds run 100% --offline
-              mkdir -p /tmp/fetch-src
-              tar -C /src --exclude=./.git --exclude=./target --exclude=./_mzd_hook --exclude=./release-assets -cf - . \
-                | tar -C /tmp/fetch-src -xf -
-              (cd /tmp/fetch-src && cargo fetch --locked)
-              rm -rf /tmp/fetch-src
-
-              build_and_pack() {
-                local label="$1"
-                local src_dir="$2"
-                local tgt_dir="$3"
-                local dist_dir="$4"
-                echo "=== Reproducible Build Pass: ${label} (src=${src_dir}) ==="
-                mkdir -p "$src_dir" "$tgt_dir" "$dist_dir"
-                tar -C /src --exclude=./.git --exclude=./target --exclude=./_mzd_hook --exclude=./release-assets -cf - . \
-                  | tar -C "$src_dir" -xf -
-                CARGO_TARGET_DIR="$tgt_dir" CPRXD_OFFLINE=1 \
-                  "${src_dir}/scripts/build-armhf-repro.sh" "${dist_dir}/cprxd-armhf"
-                "${src_dir}/scripts/package-layer.sh" \
-                  --bin "${dist_dir}/cprxd-armhf" \
-                  --out "${dist_dir}/cprxd-layer-${RELEASE_VERSION}.tar.zst" \
-                  --extra "etc/mzd/services.d/cprxd.sh:0755=/hook/cprxd.sh"
-              }
-
-              # Two independent clean builds from distinct directory paths and fresh target dirs
-              build_and_pack "build-1" /tmp/repro-alpha/cprxd /tmp/tgt-alpha /tmp/dist-1
-              build_and_pack "build-2" /tmp/repro-beta-independent-verify/cprxd /tmp/tgt-beta /tmp/dist-2
-
-              echo "=== Reproducibility Verification (Build 1 vs Build 2) ==="
-              sha256sum \
-                /tmp/dist-1/cprxd-armhf \
-                /tmp/dist-2/cprxd-armhf \
-                "/tmp/dist-1/cprxd-layer-${RELEASE_VERSION}.tar.zst" \
-                "/tmp/dist-2/cprxd-layer-${RELEASE_VERSION}.tar.zst"
-
-              cmp /tmp/dist-1/cprxd-armhf /tmp/dist-2/cprxd-armhf
-              cmp "/tmp/dist-1/cprxd-layer-${RELEASE_VERSION}.tar.zst" "/tmp/dist-2/cprxd-layer-${RELEASE_VERSION}.tar.zst"
-              echo "REPRODUCIBILITY GATE: PASS (byte-for-byte identical binary and layer archive)"
-
-              cp /tmp/dist-1/cprxd-armhf /out/cprxd-armhf
-              chmod 0755 /out/cprxd-armhf
-              cp "/tmp/dist-1/cprxd-layer-${RELEASE_VERSION}.tar.zst" "/out/cprxd-layer-${RELEASE_VERSION}.tar.zst"
-              chmod 0644 "/out/cprxd-layer-${RELEASE_VERSION}.tar.zst"
-
-              (
-                cd /out
-                LC_ALL=C sha256sum cprxd-armhf "cprxd-layer-${RELEASE_VERSION}.tar.zst" > SHA256SUMS.armhf
-                sha256sum -c SHA256SUMS.armhf
-              )
-              chmod 0644 /out/SHA256SUMS.armhf
-              chown "${HOST_UID}:${HOST_GID}" \
-                /out/cprxd-armhf \
-                "/out/cprxd-layer-${RELEASE_VERSION}.tar.zst" \
-                /out/SHA256SUMS.armhf
-            '
-
+          ./scripts/build-armhf.sh \
+            --ci --repro --layer \
+            --version "$RELEASE_VERSION" \
+            --hook "_mzd_hook/${HOOK_PATH}" \
+            --out-dir release-assets
           ls -lh release-assets/
           cat release-assets/SHA256SUMS.armhf
 
@@ -394,8 +335,9 @@ jobs:
           GH_REPO: ${{ github.repository }}
           RELEASE_TAG: ${{ needs.build-reproducible.outputs.release_tag }}
           RELEASE_VERSION: ${{ needs.build-reproducible.outputs.release_version }}
-          MZD_KIT_REF: ${{ env.MZD_KIT_REF }}
-          MZD_KIT_HOOK_SHA256: ${{ env.MZD_KIT_HOOK_SHA256 }}
+          HOOK_REPO: ${{ needs.build-reproducible.outputs.hook_repo }}
+          HOOK_REF: ${{ needs.build-reproducible.outputs.hook_ref }}
+          HOOK_SHA256: ${{ needs.build-reproducible.outputs.hook_sha256 }}
         run: |
           cd release-assets
           sha256sum -c SHA256SUMS.armhf
@@ -432,7 +374,7 @@ jobs:
 
           ### Reproducibility Attestation
           - \`cprxd-armhf\` and \`${LAYER_NAME}\` were built twice from independent clean directory paths inside the pinned Debian 12 bookworm cross-build container (\`scripts/Dockerfile.armhf\`, Rust \`${RUST_TOOLCHAIN_VERSION}\`, \`--locked --offline\`, \`--remap-path-prefix\`, \`--format=ustar --sort=name --mtime=@0 --owner=0 --group=0 --numeric-owner\`, \`zstd -19 -T1\`) and verified byte-for-byte identical.
-          - Service hook pinned to \`aeharding/mzd-kit@${MZD_KIT_REF}\` (SHA-256: \`${MZD_KIT_HOOK_SHA256}\`).
+          - Service hook pinned to \`${HOOK_REPO}@${HOOK_REF}\` (SHA-256: \`${HOOK_SHA256}\`).
 
           \`\`\`text
           $(cat SHA256SUMS)

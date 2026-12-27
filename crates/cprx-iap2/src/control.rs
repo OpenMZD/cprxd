@@ -445,6 +445,7 @@ enum DeferredWifiHandoff {
 }
 
 /// Stateful iAP2 Control Session handler for both BT bootstrap and Wi-Fi CarPlay sessions.
+#[allow(clippy::struct_excessive_bools)]
 pub struct Iap2ControlSession {
     cfg: Iap2SessionConfig,
     last_guidance: RouteGuidanceUpdateData,
@@ -599,6 +600,7 @@ impl Iap2ControlSession {
 
     /// Processes an incoming Control Session payload with explicit host `audio_output_ready`
     /// state and monotonic clock `now`, returning `(outbound_csm_frames, events)`.
+    #[allow(clippy::cognitive_complexity, clippy::too_many_lines)]
     pub fn handle_message_with_readiness(
         &mut self,
         csm_bytes: &[u8],
@@ -1310,6 +1312,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::cognitive_complexity, clippy::too_many_lines)]
     fn route_guidance_0x5201_and_indexed_0x5202_cache_roundtrip_and_no_route_clear() {
         let mfi = MockMfiProvider::new(vec![0x30; 128], vec![0xAA; 128]);
         let cfg = Iap2SessionConfig {
@@ -1541,6 +1544,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::cognitive_complexity, clippy::too_many_lines)]
     fn bt_call_state_deferral_covers_ready_active_call_release_hangup_and_probe_timeout() {
         let mfi = MockMfiProvider::new(vec![0x30; 64], vec![0xAA; 64]);
         let make_bt_cfg = |enable_call_state: bool| Iap2SessionConfig {

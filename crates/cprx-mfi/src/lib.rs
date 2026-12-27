@@ -1014,6 +1014,7 @@ pub mod linux {
     }
 
     impl LinuxRawI2c {
+        #[allow(clippy::undocumented_unsafe_blocks)]
         fn xfer_one(&self, flags: u16, buf: &mut [u8]) -> io::Result<()> {
             let mut msg = I2cMsg {
                 addr: self.addr,
@@ -1772,6 +1773,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::cognitive_complexity)]
     fn cert_disk_cache_skips_i2c_pages_on_hit_and_rejects_mismatch_or_corrupt() {
         let dir = std::env::temp_dir().join(format!("cprx-mfi-cert-cache-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);

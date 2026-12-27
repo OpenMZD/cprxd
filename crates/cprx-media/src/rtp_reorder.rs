@@ -247,6 +247,7 @@ impl RtpReorderBuffer {
 
     /// Processes an out-of-order, gap-creating, or buffered-window packet and appends ordered
     /// [`ReorderAction`]s into `actions`.
+    #[allow(clippy::too_many_lines)]
     pub fn push_packet(
         &mut self,
         seq: u16,
@@ -598,6 +599,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::cognitive_complexity, clippy::too_many_lines)]
     fn rtp_reorder_buffer_recovers_ooo_and_emits_0xd5_rtx_with_bounded_retry_and_wraparound() {
         // 1) Exact AirPlay 8-byte RTCP Retransmit Request (PT=0xD5) wire vector
         assert_eq!(
@@ -874,6 +876,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn main_high_102_half_percent_udp_loss_and_ooo_soak_has_zero_mixer_underruns() {
         // Deterministic 180-second (18,000 × 10 ms periods) real-car Wi-Fi soak driving:
         //   420 ms burst volleys -> 0.5% combined UDP loss + OOO -> RtpReorderBuffer

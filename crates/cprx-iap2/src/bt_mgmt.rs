@@ -191,6 +191,7 @@ pub fn parse_read_info_reply(params: &[u8]) -> Option<MgmtControllerInfo> {
 /// Computes the ordered MGMT settings actions needed to power on a cold `hci` controller
 /// (strictly BEFORE `bluetoothd` starts) while never touching an already-powered adapter.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(clippy::struct_excessive_bools)]
 pub struct ColdPowerPlan {
     pub set_bredr: bool,
     pub set_ssp: bool,
@@ -294,6 +295,7 @@ pub mod linux {
 
     struct OwnedFdGuard(RawFd);
     impl Drop for OwnedFdGuard {
+        #[allow(clippy::undocumented_unsafe_blocks)]
         fn drop(&mut self) {
             if self.0 >= 0 {
                 unsafe {
@@ -303,6 +305,7 @@ pub mod linux {
         }
     }
 
+    #[allow(clippy::undocumented_unsafe_blocks)]
     fn open_mgmt_socket() -> io::Result<OwnedFdGuard> {
         let fd = unsafe {
             libc::socket(
@@ -333,6 +336,7 @@ pub mod linux {
         Ok(guard)
     }
 
+    #[allow(clippy::undocumented_unsafe_blocks)]
     fn mgmt_transact(
         fd: RawFd,
         hci_index: u16,
@@ -443,6 +447,7 @@ pub mod linux {
     /// Queries the remote RFCOMM server channel (`1..=30`) on a connected `AF_BLUETOOTH` socket
     /// (used inside BlueZ `Profile1.NewConnection` on `IAP2_CLIENT_PROFILE_PATH` to learn iPhone's
     /// dynamically assigned `IAP2_PHONE_UUID` RFCOMM channel).
+    #[allow(clippy::undocumented_unsafe_blocks)]
     pub fn get_rfcomm_peer_channel(fd: RawFd) -> Option<u8> {
         let mut sa = SockAddrRc {
             rc_family: 0,
@@ -475,6 +480,7 @@ pub mod linux {
     /// Non-fatal best-effort MGMT warnings (`SET_SECURE_CONN`, `SET_CONNECTABLE`,
     /// `SET_FAST_CONNECTABLE`) are returned alongside [`MgmtControllerInfo`] so callers can log
     /// them loudly instead of swallowing.
+    #[allow(clippy::too_many_lines)]
     pub fn ensure_hci_ready_for_direct_rfcomm(
         hci: &str,
         bt_lib_dir: &Path,
@@ -644,6 +650,7 @@ pub mod linux {
 
     /// Opens a direct `AF_BLUETOOTH` `BTPROTO_RFCOMM` connection with `BT_SECURITY_MEDIUM`
     /// straight to `(peer_mac, channel)`, completely skipping BlueZ `psm=1` SDP lookup.
+    #[allow(clippy::too_many_lines, clippy::undocumented_unsafe_blocks)]
     pub fn connect_direct_rfcomm<F>(
         local_adapter_mac: Option<[u8; 6]>,
         peer_mac: [u8; 6],

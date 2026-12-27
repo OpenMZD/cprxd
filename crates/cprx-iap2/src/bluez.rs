@@ -1999,7 +1999,7 @@ pub mod dbus_impl {
         all_ok
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments, clippy::undocumented_unsafe_blocks)]
     pub(super) fn spawn_rfcomm_worker(
         fd: RawFd,
         peer_mac: String,
@@ -2130,7 +2130,11 @@ pub mod dbus_impl {
     /// `SET_SSP`, `LOAD_LINK_KEYS`, `SET_POWERED`) if cold and dialing `(bt_last, cached_rc_channel)`
     /// directly over `AF_BLUETOOTH` `BTPROTO_RFCOMM` (`BT_SECURITY_MEDIUM`).
     #[cfg(target_os = "linux")]
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        clippy::too_many_lines,
+        clippy::undocumented_unsafe_blocks
+    )]
     fn run_direct_rfcomm_boot_fast_path(
         cfg: BluezConfig,
         mfi: Arc<dyn MfiProvider>,
@@ -2315,6 +2319,7 @@ pub mod dbus_impl {
 
     /// Starts the Direct-RFCOMM cold-boot fast path AND the BlueZ D-Bus manager thread
     /// (profile + EIR + SSP agent + bounded reconnect pager, tolerant of deferred D-Bus startup).
+    #[allow(clippy::expect_used)]
     pub fn spawn_bluez_manager<F>(
         cfg: BluezConfig,
         mfi: Arc<dyn MfiProvider>,
@@ -2452,7 +2457,12 @@ pub mod dbus_impl {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        clippy::cognitive_complexity,
+        clippy::too_many_lines,
+        clippy::undocumented_unsafe_blocks
+    )]
     fn run_bluez_loop(
         cfg: BluezConfig,
         mfi: Arc<dyn MfiProvider>,
@@ -3399,6 +3409,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::cognitive_complexity)]
     fn disconnect_hold_distinguishes_bounded_pairing_from_indefinite_user_disconnect() {
         let mut hold = DisconnectHoldState::default();
         let t0 = std::time::Instant::now();

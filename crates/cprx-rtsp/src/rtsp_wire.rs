@@ -615,6 +615,7 @@ pub struct EventTcpInfo {
 /// Queries Linux `TCP_INFO` metrics (`rtt`, `rttvar`, `retrans`, `total_retrans`, `unacked`,
 /// `snd_cwnd`) from a live TCP socket fd with `offset_of!`-guarded length validation.
 #[cfg(target_os = "linux")]
+#[allow(clippy::undocumented_unsafe_blocks)]
 pub fn query_event_tcp_info(fd: RawFd) -> Option<EventTcpInfo> {
     let mut info: libc::tcp_info = unsafe { std::mem::zeroed() };
     let mut len = std::mem::size_of::<libc::tcp_info>() as libc::socklen_t;
@@ -655,6 +656,7 @@ pub fn query_event_tcp_info(_fd: RawFd) -> Option<EventTcpInfo> {
 
 // ── Socket QoS & Dual-Stack Helpers ───────────────────────────────────────────
 
+#[allow(clippy::undocumented_unsafe_blocks)]
 fn create_cloexec_stream_v6() -> io::Result<RawFd> {
     #[cfg(target_os = "linux")]
     let fd = unsafe { libc::socket(libc::AF_INET6, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0) };
@@ -676,6 +678,7 @@ fn create_cloexec_stream_v6() -> io::Result<RawFd> {
 /// Binds a dual-stack IPv6+IPv4 TCP listener (`[::]:port` with `IPV6_V6ONLY = 0`), setting
 /// `TCP_NODELAY = 1` and optional WMM QoS (`IP_TOS` / `IPV6_TCLASS` / Linux `SO_PRIORITY`)
 /// strictly BEFORE `listen()` so kernel-generated `SYN-ACK` packets inherit QoS on frame 0.
+#[allow(clippy::undocumented_unsafe_blocks)]
 pub fn bind_dual_stack_tcp_qos(port: u16, tos: Option<i32>) -> io::Result<TcpListener> {
     let fd = create_cloexec_stream_v6()?;
     let one: libc::c_int = 1;
@@ -738,6 +741,7 @@ pub fn bind_dual_stack_tcp(port: u16) -> io::Result<TcpListener> {
 /// Applies `IP_TOS` and/or `IPV6_TCLASS` WMM DSCP marking (`0xC0` AC_VO, `0x80` AC_VI, `0x00` AC_BE),
 /// plus best-effort Linux `SO_PRIORITY` (`6` for `AC_VO` `0xC0`, `5` for `AC_VI` `0x80`) so wireless
 /// qdisc/driver queues classify IPv4 and IPv6 sockets reliably even if DSCP mapping varies.
+#[allow(clippy::undocumented_unsafe_blocks)]
 pub fn set_socket_qos(fd: RawFd, tos: i32) {
     let val: libc::c_int = tos;
     unsafe {
@@ -774,6 +778,7 @@ pub fn set_socket_qos(fd: RawFd, tos: i32) {
 }
 
 /// Re-arms Linux one-shot `TCP_QUICKACK` to avoid 40 ms delayed-ACK stalls.
+#[allow(clippy::undocumented_unsafe_blocks)]
 pub fn set_tcp_quickack(fd: RawFd) {
     #[cfg(target_os = "linux")]
     unsafe {
@@ -793,6 +798,7 @@ pub fn set_tcp_quickack(fd: RawFd) {
 /// Enables kernel TCP keepalive (`10 s` idle + `5 x 3 s` probes = `25 s`) and Linux
 /// `TCP_USER_TIMEOUT = 20 s` so transient 2.4 GHz Wi-Fi congestion bursts never drop live
 /// sessions while genuinely dead half-open Wi-Fi blackholes still tear down cleanly.
+#[allow(clippy::undocumented_unsafe_blocks)]
 pub fn set_tcp_keepalive(fd: RawFd) {
     unsafe {
         let one: libc::c_int = 1;
@@ -947,6 +953,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::undocumented_unsafe_blocks)]
     fn bind_dual_stack_tcp_qos_sets_nodelay_and_wmm_before_listen() {
         for (tos, expected_prio) in [(0xC0, 6), (0x80, 5)] {
             let listener = bind_dual_stack_tcp_qos(0, Some(tos)).unwrap();

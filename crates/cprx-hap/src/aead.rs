@@ -85,6 +85,7 @@ pub fn seal_vec(
 }
 
 /// Convenience helper verifying and decrypting `ciphertext || tag`.
+#[allow(clippy::unwrap_used)]
 pub fn open_vec(
     key: &[u8; KEY_LEN],
     nonce: &[u8; NONCE_LEN],
@@ -210,6 +211,7 @@ mod neon {
     static NEON_HWCAP_CACHE: AtomicU8 = AtomicU8::new(0);
 
     #[inline]
+    #[allow(clippy::undocumented_unsafe_blocks)]
     pub fn runtime_neon_available() -> bool {
         match NEON_HWCAP_CACHE.load(Ordering::Relaxed) {
             2 => true,
@@ -223,6 +225,7 @@ mod neon {
         }
     }
 
+    #[allow(clippy::undocumented_unsafe_blocks)]
     pub fn chacha20_block_neon(
         key: &[u8; KEY_LEN],
         counter: u32,
@@ -308,6 +311,7 @@ mod neon {
 
     /// 2-block-interleaved ARMv7 NEON ChaCha20 XOR (all 16 Q-registers, 0 stack spills).
     #[inline(never)]
+    #[allow(clippy::too_many_lines, clippy::undocumented_unsafe_blocks)]
     unsafe fn chacha20_xor_128_loop(init: &[u32; 16], data_ptr: *mut u8, n128: usize) {
         let one: [u32; 4] = [1, 0, 0, 0];
         unsafe {
@@ -462,6 +466,7 @@ mod neon {
         }
     }
 
+    #[allow(clippy::undocumented_unsafe_blocks)]
     pub fn chacha20_xor_neon(
         key: &[u8; KEY_LEN],
         mut counter: u32,

@@ -95,6 +95,7 @@ extern "C" fn handle_sigusr1(_sig: libc::c_int) {
     DUMP_DIAG.store(true, Ordering::SeqCst);
 }
 
+#[allow(clippy::undocumented_unsafe_blocks)]
 fn install_signal_handlers() {
     unsafe {
         libc::signal(
@@ -259,6 +260,7 @@ fn init_mfi_provider_async(cfg: &EnvConfig) -> Option<Arc<dyn MfiProvider>> {
     }
 }
 
+#[allow(clippy::too_many_lines)]
 fn main() -> ExitCode {
     install_signal_handlers();
 

@@ -608,6 +608,7 @@ impl Default for ReverseEventSender {
 
 /// Binds the Reverse Event TCP listener and spawns the encrypted event writer/reader workers.
 /// Returns `(bound_event_port, ReverseEventSender)`.
+#[allow(clippy::too_many_lines, clippy::undocumented_unsafe_blocks)]
 pub fn spawn_reverse_event_channel(
     shared_secret: [u8; 32],
     ac_vo_enabled: bool,
@@ -1082,6 +1083,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::undocumented_unsafe_blocks)]
     fn event_channel_signals_wake_notifier_immediately_on_hid_ack() {
         use cprx_hap::hkdf::ChannelKeys;
         use std::net::TcpStream;

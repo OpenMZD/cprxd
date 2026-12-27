@@ -211,6 +211,7 @@ impl LaneRing {
         }
     }
 
+    #[allow(clippy::unwrap_used)]
     fn pop_frame(&mut self) -> Option<(i16, i16)> {
         if !self.primed && self.samples.len() < self.prefill_frames * 2 {
             return None;
@@ -272,6 +273,7 @@ impl MediaDriftResampler {
         self.next.is_some()
     }
 
+    #[allow(clippy::unwrap_used)]
     fn pop_frame(&mut self, ring: &mut LaneRing, ratio: f64) -> Option<(i16, i16)> {
         if !self.initialized {
             let first = ring.pop_frame()?;
@@ -361,6 +363,7 @@ fn frames_to_ms(frames: usize) -> u32 {
 }
 
 /// Core mixer state machine (pure deterministic logic, testable without threads or ALSA).
+#[allow(clippy::struct_excessive_bools)]
 pub struct MixerCore {
     media: LaneRing,
     alt: LaneRing,
@@ -1034,6 +1037,7 @@ impl MixerCore {
 
     /// Mixes one period (`out_lr.len() / 2` stereo frames) at 48 kHz.
     /// Returns `(had_any_audio, edge_events)`.
+    #[allow(clippy::too_many_lines)]
     pub fn mix_period(&mut self, out_lr: &mut [i16], now_ms: u64) -> (bool, MixerEdgeEvents) {
         let frames = out_lr.len() / 2;
         let mut had_audio = false;
@@ -1216,6 +1220,7 @@ pub struct AudioMixerHandle {
 }
 
 impl AudioMixerHandle {
+    #[allow(clippy::too_many_lines, clippy::undocumented_unsafe_blocks)]
     pub fn spawn<S: StereoPlaybackSink + 'static>(
         bose_nav_split: bool,
         mut sink: S,
@@ -1599,6 +1604,7 @@ fn dispatch_edges(cb: &dyn MixerCallbacks, edges: MixerEdgeEvents) {
     }
 }
 
+#[allow(clippy::undocumented_unsafe_blocks)]
 fn mono_ms() -> u64 {
     unsafe {
         let mut ts = libc::timespec {
@@ -1661,6 +1667,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::cognitive_complexity)]
     fn nav_split_pre_splits_media_before_alt_audio_state_and_supports_dynamic_hold() {
         let mut out = [0i16; PERIOD_FRAMES * 2];
 
@@ -2456,6 +2463,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::cognitive_complexity)]
     fn alt_prompt_80ms_prefill_short_chime_flush_and_underrun_telemetry() {
         let mut out = [0i16; PERIOD_FRAMES * 2];
 
@@ -2742,6 +2750,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::cognitive_complexity)]
     fn track_switch_close_then_50ms_reopen_rearms_prefill_click_free_with_zero_underruns() {
         let mut m = MixerCore::new(false);
         let mut out = [0i16; PERIOD_FRAMES * 2];

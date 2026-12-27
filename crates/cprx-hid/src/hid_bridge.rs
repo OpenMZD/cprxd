@@ -143,6 +143,7 @@ pub trait HidOutputSink: Send + 'static {
     }
 }
 
+#[allow(clippy::undocumented_unsafe_blocks)]
 fn mono_us() -> u64 {
     unsafe {
         let mut ts = libc::timespec {
@@ -211,6 +212,11 @@ pub fn bind_unix_dgram_safe(path: &Path) -> io::Result<UnixDatagram> {
 
 /// Spawns the Unix `SOCK_DGRAM` HID bridge (`unix_path`, mode `0660`, symlink-safe) with the
 /// 50->60 Hz PLL-locked PWL-EMA touch resampler and rotary knob coalescer.
+#[allow(
+    clippy::cognitive_complexity,
+    clippy::too_many_lines,
+    clippy::undocumented_unsafe_blocks
+)]
 pub fn spawn_hid_bridge<S: HidOutputSink>(
     unix_path: &Path,
     rs_cfg: TouchResamplerConfig,

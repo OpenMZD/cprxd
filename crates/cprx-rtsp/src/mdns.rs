@@ -483,6 +483,7 @@ impl MdnsPeerCache {
         out
     }
 
+    #[allow(clippy::cognitive_complexity, clippy::too_many_lines)]
     pub fn ingest(&mut self, pkt: &[u8], sender_ip: Option<IpAddr>) -> Option<CarPlayCtrlPeer> {
         if pkt.len() < 12 {
             return None;
@@ -724,6 +725,7 @@ impl MdnsPeerCache {
 // ── Live Multicast UDP Responder Thread ───────────────────────────────────────
 
 #[cfg(target_os = "linux")]
+#[allow(clippy::undocumented_unsafe_blocks)]
 fn bind_socket_to_device(fd: RawFd, iface: &str) {
     if let Ok(c_iface) = CString::new(iface) {
         let _ = unsafe {
@@ -739,6 +741,7 @@ fn bind_socket_to_device(fd: RawFd, iface: &str) {
 }
 
 #[cfg(target_os = "linux")]
+#[allow(clippy::undocumented_unsafe_blocks)]
 fn bind_mdns_v4(iface: &str, if_index: u32, ipv4: Ipv4Addr) -> io::Result<UdpSocket> {
     let fd = unsafe { libc::socket(libc::AF_INET, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC, 0) };
     if fd < 0 {
@@ -819,6 +822,7 @@ fn bind_mdns_v4(iface: &str, if_index: u32, ipv4: Ipv4Addr) -> io::Result<UdpSoc
 }
 
 #[cfg(target_os = "linux")]
+#[allow(clippy::undocumented_unsafe_blocks)]
 fn bind_mdns_v6(iface: &str, if_index: u32) -> io::Result<UdpSocket> {
     let fd = unsafe { libc::socket(libc::AF_INET6, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC, 0) };
     if fd < 0 {
@@ -1055,6 +1059,7 @@ pub fn format_mdns_trace_neigh_active(outcome: MdnsNeighborOutcome) -> String {
     )
 }
 
+#[allow(clippy::fn_params_excessive_bools)]
 pub fn format_mdns_trace_tx(kind: &str, announce: bool, query: bool, v4: bool, v6: bool) -> String {
     format!("ev=tx kind={kind} announce={announce} query={query} v4={v4} v6={v6}")
 }
@@ -1396,6 +1401,7 @@ struct OwnedNlFd(std::os::unix::io::RawFd);
 
 #[cfg(target_os = "linux")]
 impl Drop for OwnedNlFd {
+    #[allow(clippy::undocumented_unsafe_blocks)]
     fn drop(&mut self) {
         if self.0 >= 0 {
             unsafe {
@@ -1406,6 +1412,7 @@ impl Drop for OwnedNlFd {
 }
 
 #[cfg(target_os = "linux")]
+#[allow(clippy::undocumented_unsafe_blocks)]
 fn open_netlink_route_monitor() -> Option<OwnedNlFd> {
     let fd = unsafe {
         libc::socket(
@@ -1436,6 +1443,12 @@ fn open_netlink_route_monitor() -> Option<OwnedNlFd> {
 }
 
 #[cfg(target_os = "linux")]
+#[allow(
+    clippy::cognitive_complexity,
+    clippy::expect_used,
+    clippy::too_many_lines,
+    clippy::undocumented_unsafe_blocks
+)]
 pub fn spawn_mdns_responder<FAnn, FPeer, FIdle, FTrace>(
     mut cfg: MdnsServiceConfig,
     stop: Arc<AtomicBool>,
@@ -2275,6 +2288,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::cognitive_complexity, clippy::too_many_lines)]
     fn mdns_discovery_state_bounds_bursts_throttles_neighbor_and_stops_on_peer_discovery() {
         assert_eq!(MDNS_BURST_SCHEDULE_MS, [150, 500]);
         assert_eq!(MDNS_BOOSTED_QUERY_INTERVAL, Duration::from_millis(400));
@@ -2462,6 +2476,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::cognitive_complexity)]
     fn mdns_trace_is_strictly_idle_only_capped_at_24_and_resets_per_cycle() {
         let t0 = Instant::now();
         let mut sched = MdnsDiscoveryState::new(t0);
@@ -2560,6 +2575,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::cognitive_complexity)]
     fn mdns_empty_ap_startup_stays_calm_until_trigger_neighbor_or_peer_query() {
         let t0 = Instant::now();
         let mut sched = MdnsDiscoveryState::new(t0);

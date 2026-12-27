@@ -1,5 +1,6 @@
 /target
 /target-armhf
+/dist
 .cprxd-armhf.tmp
 *.tmp
 *.corrupt

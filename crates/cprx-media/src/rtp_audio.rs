@@ -440,6 +440,7 @@ pub fn encrypt_rtp_packet(
     out.extend_from_slice(&nonce_counter.to_le_bytes());
 }
 
+#[allow(clippy::undocumented_unsafe_blocks)]
 fn bind_dual_stack_udp() -> io::Result<UdpSocket> {
     #[cfg(target_os = "linux")]
     let fd = unsafe { libc::socket(libc::AF_INET6, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC, 0) };
@@ -491,6 +492,7 @@ fn bind_dual_stack_udp() -> io::Result<UdpSocket> {
     UdpSocket::bind("0.0.0.0:0")
 }
 
+#[allow(clippy::struct_excessive_bools)]
 struct RtpRxWorker<FLog: Fn(&str)> {
     stype: u8,
     spec: AudioFormatSpec,
@@ -759,6 +761,7 @@ impl<FLog: Fn(&str)> RtpRxWorker<FLog> {
 /// Spawns an AirPlay RTP Audio UDP receiver (+ optional RTCP `controlPort` multiplexed in the
 /// same RX thread + duplex uplink mic transmitter when `cfg.input`).
 /// Returns `(RtpAudioPorts, RtpAudioStreamHandle)`.
+#[allow(clippy::too_many_lines, clippy::undocumented_unsafe_blocks)]
 pub fn spawn_rtp_audio_stream<FLog>(
     cfg: RtpAudioStreamConfig,
     mixer: AudioMixerHandle,
@@ -1069,7 +1072,11 @@ where
     ))
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    clippy::too_many_lines,
+    clippy::undocumented_unsafe_blocks
+)]
 fn run_uplink_mic_tx(
     cloned_sock: Option<UdpSocket>,
     spec: AudioFormatSpec,
@@ -1317,6 +1324,7 @@ fn run_uplink_mic_tx(
     }
 }
 
+#[allow(clippy::undocumented_unsafe_blocks)]
 fn mono_ms() -> u64 {
     unsafe {
         let mut ts = libc::timespec {
@@ -1960,6 +1968,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn alt_audio_101_supports_fullband_opus_48k_and_pcm_48k_stereo_end_to_end() {
         use crate::alsa::StereoPlaybackSink;
         use crate::codecs::encode_i16_to_l16_be;
@@ -2148,6 +2157,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn main_high_102_udp_rtx_0xd5_roundtrip_and_ooo_recovery_end_to_end() {
         use crate::alsa::StereoPlaybackSink;
         use crate::mixer::{AudioMixerHandle, MixerCallbacks};
@@ -2296,6 +2306,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn main_high_102_learns_peer_ctrl_addr_from_0xd4_sync_when_setup_omits_control_port() {
         use crate::alsa::StereoPlaybackSink;
         use crate::mixer::{AudioMixerHandle, MixerCallbacks};
@@ -2547,6 +2558,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn telephony_aec_handover_reclaims_ring_across_async_prior_guard_drop() {
         use crate::alsa::StereoPlaybackSink;
         use crate::mixer::{AudioMixerHandle, MixerCallbacks};

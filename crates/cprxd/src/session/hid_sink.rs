@@ -190,6 +190,7 @@ pub(crate) fn format_send_hid_detail(action: CarPlayHidAction, sent: bool) -> St
     }
 }
 
+#[allow(clippy::too_many_lines)]
 pub(super) fn dispatch_continuity_hid(
     tx: Option<ReverseEventSender>,
     action: CarPlayHidAction,

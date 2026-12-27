@@ -656,6 +656,7 @@ impl TelephonyAec {
     }
 
     #[inline(never)]
+    #[allow(clippy::cognitive_complexity, clippy::too_many_lines)]
     fn process_block_16k(&mut self) {
         // 1. Build 256-sample overlap-save reference frame `[prev_ref_128, cur_ref_128]`
         self.scratch_time[..AEC_BLOCK_SIZE].copy_from_slice(&self.prev_ref_128);

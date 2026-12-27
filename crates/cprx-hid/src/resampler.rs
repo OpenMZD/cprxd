@@ -76,6 +76,7 @@ struct Sample {
 }
 
 #[derive(Debug, Clone, Default)]
+#[allow(clippy::struct_excessive_bools)]
 struct FingerSlot {
     hist: [Sample; HIST_CAP],
     count: usize,
@@ -255,6 +256,7 @@ impl TouchResampler {
     /// Feeds one or more contacts from an incoming `T` or `MT` UDP datagram at `now_us`.
     /// Returns any immediate edge report(s) (`Down`, first move, optional pre-`Up` `Move` flush,
     /// and `Up`) that MUST be dispatched in order.
+    #[allow(clippy::cognitive_complexity, clippy::too_many_lines)]
     pub fn feed(&mut self, contacts: &[TouchContact], now_us: u64) -> TouchFeedReports {
         let mut emit_now = false;
         let mut pending_lifts: [Option<(u16, u16)>; MAX_SLOTS] = [None; MAX_SLOTS];
@@ -770,6 +772,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn single_10ms_stationary_repeat_preserves_fling_while_25ms_hold_zeros_velocity() {
         // Part A: Single 10 ms lift-debounce repeat right before Up preserves fling velocity.
         let mut rs = TouchResampler::new(TouchResamplerConfig::default());

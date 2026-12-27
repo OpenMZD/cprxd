@@ -113,6 +113,7 @@ pub fn read_iface_mac_sysfs(iface: &str) -> Option<[u8; 6]> {
 
 /// Lock-free read of an interface's numeric index from `/sys/class/net/<iface>/ifindex`,
 /// falling back to POSIX `if_nametoindex()` only when sysfs is unavailable.
+#[allow(clippy::undocumented_unsafe_blocks)]
 pub fn read_iface_index_sysfs(iface: &str) -> u32 {
     if !is_safe_iface_name(iface) {
         return 0;
@@ -151,6 +152,7 @@ pub fn query_iface(iface: &str) -> IfaceNetInfo {
 }
 
 #[cfg(target_os = "linux")]
+#[allow(clippy::undocumented_unsafe_blocks)]
 fn query_iface_ipv4(iface: &str) -> (Option<Ipv4Addr>, Option<Ipv4Addr>) {
     if iface.len() >= libc::IFNAMSIZ {
         return (None, None);

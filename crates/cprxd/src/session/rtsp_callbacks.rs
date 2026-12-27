@@ -778,6 +778,7 @@ impl RtspCallbacks for DaemonRtspCallbacks {
             });
     }
 
+    #[allow(clippy::too_many_lines)]
     fn on_wifi_iap2_event(&self, event: Iap2Event) {
         match event {
             Iap2Event::Identified => {

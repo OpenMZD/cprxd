@@ -366,6 +366,7 @@ mod tests {
     use super::*;
 
     #[test]
+    #[allow(clippy::cognitive_complexity)]
     fn bt_coex_controller_prevents_orphaned_watchdog_toctou_and_shutdown_races() {
         let dir = std::env::temp_dir().join(format!("cprx-coex-test-{}", std::process::id()));
         let _ = std::fs::create_dir_all(&dir);

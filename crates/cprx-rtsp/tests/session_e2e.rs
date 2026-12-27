@@ -92,11 +92,13 @@ impl RtspCallbacks for MockCallbacks {
     fn on_pair_verify_failed(&self, _reason: &str) {}
     fn on_rtsp_setup_start(&self, _device_name: Option<&str>) {}
 
+    #[allow(clippy::unwrap_used)]
     fn on_session_live(&self, _device_name: Option<String>, event_tx: ReverseEventSender) {
         *self.event_tx.lock().unwrap() = Some(event_tx);
         self.session_live.store(true, Ordering::SeqCst);
     }
 
+    #[allow(clippy::unwrap_used)]
     fn on_session_ended(&self, reason: &str) {
         *self.last_end_reason.lock().unwrap() = Some(reason.to_string());
         self.session_ended.store(true, Ordering::SeqCst);
@@ -123,20 +125,24 @@ impl RtspCallbacks for MockCallbacks {
         self.flush_events.fetch_add(1, Ordering::SeqCst);
     }
 
+    #[allow(clippy::unwrap_used)]
     fn on_duck_audio(&self, volume_db: f64, _duration_ms: f64) {
         *self.last_duck_db.lock().unwrap() = Some(volume_db);
         self.duck_events.fetch_add(1, Ordering::SeqCst);
     }
 
+    #[allow(clippy::unwrap_used)]
     fn on_unduck_audio(&self, volume_db: f64, _duration_ms: f64) {
         *self.last_unduck_db.lock().unwrap() = Some(volume_db);
         self.unduck_events.fetch_add(1, Ordering::SeqCst);
     }
 
+    #[allow(clippy::unwrap_used)]
     fn on_modes_changed(&self, modes: &WireModesState) {
         *self.last_modes.lock().unwrap() = Some(modes.clone());
     }
 
+    #[allow(clippy::unwrap_used)]
     fn on_oem_return_icon(&self, modes: &WireModesState) {
         *self.last_oem_modes.lock().unwrap() = Some(modes.clone());
         self.oem_return_taps.fetch_add(1, Ordering::SeqCst);
@@ -148,6 +154,7 @@ impl RtspCallbacks for MockCallbacks {
     fn on_log_info(&self, _msg: &str) {}
 }
 
+#[allow(clippy::unwrap_used)]
 fn free_tcp_port() -> u16 {
     let l = TcpListener::bind("127.0.0.1:0").unwrap();
     l.local_addr().unwrap().port()
@@ -161,6 +168,7 @@ fn invert_keys(k: ChannelKeys) -> ChannelKeys {
 }
 
 #[test]
+#[allow(clippy::cognitive_complexity, clippy::too_many_lines)]
 fn full_airplay_carplay_rtsp_pair_verify_setup_events_and_teardown_e2e() {
     // 1. Provision PairingStore with a paired mock iPhone controller
     let tmp = std::env::temp_dir().join(format!("cprxd-e2e-{}.json", std::process::id()));
@@ -761,6 +769,7 @@ fn disconnect_active_triggers_full_screen_audio_and_session_teardown() {
 }
 
 #[test]
+#[allow(clippy::too_many_lines)]
 fn ios_18_26_wire_fixture_txt_airplay_pause_flushbuffered_volume_and_duck_db_e2e() {
     let fixture = include_str!("../../../fixtures/ios_wire_15_18_26.json");
     assert!(fixture.contains("\"txtAirPlay\""));
@@ -1086,6 +1095,7 @@ impl RtspCallbacks for SuppressibleCallbacks {
     }
 }
 
+#[allow(clippy::unwrap_used)]
 fn pair_verify_and_record(
     port: u16,
     ctrl_id: &str,
@@ -1387,6 +1397,7 @@ fn session_replacement_evicts_stale_streams_without_tearing_down_new_session() {
 }
 
 #[test]
+#[allow(clippy::too_many_lines)]
 fn rtsp_setup_102_returns_control_port_and_malformed_setup_and_501_log_warnings() {
     struct WarnRecorderCallbacks {
         inner: Arc<MockCallbacks>,

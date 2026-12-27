@@ -544,6 +544,7 @@ impl ActiveSessionControl {
 }
 
 /// Spawns the AirPlay CarPlay RTSP/1.0 TCP server on `[::]:port` (dual-stack IPv6+IPv4).
+#[allow(clippy::undocumented_unsafe_blocks)]
 pub fn spawn_rtsp_server(
     port: u16,
     iface_index: u32,
@@ -620,7 +621,12 @@ pub fn spawn_rtsp_server(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    clippy::cognitive_complexity,
+    clippy::too_many_lines,
+    clippy::undocumented_unsafe_blocks
+)]
 fn handle_rtsp_connection(
     stream: TcpStream,
     peer_addr: SocketAddr,
@@ -1271,7 +1277,7 @@ fn extract_sanitized_plist_keys(pl: &Plist) -> Vec<String> {
     keys
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn handle_setup(
     req_pl: &Plist,
     peer_ip: IpAddr,
@@ -1492,7 +1498,7 @@ fn apply_modes_update(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn handle_command(
     req: &RtspRequest,
     modes: &mut WireModesState,
@@ -1778,6 +1784,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn handle_setup_screen_and_audio_extract_diagnostic_keys_and_buffer_metadata() {
         use std::net::Ipv4Addr;
 
@@ -2003,6 +2010,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn handle_setup_logs_audio_failure_and_unknown_stream_type_via_warn_callback() {
         use std::net::Ipv4Addr;
 
@@ -2132,6 +2140,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn handle_command_and_speech_setup_drive_timesync_boost_and_speech_state() {
         use std::net::Ipv4Addr;
 

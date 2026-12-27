@@ -13,6 +13,7 @@ use zeroize::Zeroize;
 type Aes128Ctr = ctr::Ctr128BE<Aes128>;
 
 /// Handles a 33-byte `POST /auth-setup` body `[version: u8][client_x25519_pub: 32 B]`.
+#[allow(clippy::unwrap_used)]
 pub fn handle_auth_setup(body: &[u8], mfi: &dyn MfiProvider) -> Result<Vec<u8>, HapError> {
     if body.len() != 33 {
         return Err(HapError::InvalidFormat(format!(

@@ -220,6 +220,7 @@ pub mod linux {
     const SNDRV_PCM_IOCTL_READI_FRAMES: libc::c_ulong =
         ioc(IOC_READ, b'A', 0x51, size_of::<SndXferi>());
 
+    #[allow(clippy::undocumented_unsafe_blocks)]
     fn init_hw_params_any() -> SndPcmHwParams {
         let mut p: SndPcmHwParams = unsafe { zeroed() };
         for m in &mut p.masks {
@@ -414,6 +415,7 @@ pub mod linux {
             )
         }
 
+        #[allow(clippy::undocumented_unsafe_blocks)]
         fn open_path(
             path: &str,
             is_playback: bool,
@@ -528,6 +530,7 @@ pub mod linux {
             std::mem::take(&mut self.xrun_recoveries)
         }
 
+        #[allow(clippy::undocumented_unsafe_blocks)]
         pub fn prepare(&self) -> io::Result<()> {
             if unsafe { libc::ioctl(self.file.as_raw_fd(), SNDRV_PCM_IOCTL_PREPARE as _) < 0 } {
                 Err(io::Error::last_os_error())
@@ -536,12 +539,14 @@ pub mod linux {
             }
         }
 
+        #[allow(clippy::undocumented_unsafe_blocks)]
         pub fn drop_stream(&self) {
             unsafe {
                 let _ = libc::ioctl(self.file.as_raw_fd(), SNDRV_PCM_IOCTL_DROP as _);
             }
         }
 
+        #[allow(clippy::undocumented_unsafe_blocks)]
         pub fn delay_frames(&self) -> Option<isize> {
             let mut delay: libc::c_long = 0;
             let rc = unsafe {
@@ -555,6 +560,7 @@ pub mod linux {
         }
 
         /// Writes interleaved `S16_LE` frames to ALSA playback, auto-recovering XRUN (`EPIPE`).
+        #[allow(clippy::undocumented_unsafe_blocks)]
         pub fn write_interleaved(&mut self, samples: &[i16]) -> io::Result<usize> {
             const MAX_XRUN_RETRIES: u32 = 3;
             let ch = usize::from(self.channels);
@@ -615,6 +621,7 @@ pub mod linux {
         }
 
         /// Reads interleaved `S16_LE` frames from ALSA capture, auto-recovering overrun (`EPIPE`).
+        #[allow(clippy::undocumented_unsafe_blocks)]
         pub fn read_interleaved(&mut self, samples: &mut [i16]) -> io::Result<usize> {
             const MAX_XRUN_RETRIES: u32 = 3;
             let ch = usize::from(self.channels);

@@ -57,3 +57,14 @@ strip = true
 # ChaCha20 & L16 swap are hand-tuned ARMv7 NEON asm!.
 [profile.release.package.poly1305]
 opt-level = 3
+
+[workspace.lints.clippy]
+too_many_lines = "warn"
+too_many_arguments = "warn"
+cognitive_complexity = "warn"
+struct_excessive_bools = "warn"
+fn_params_excessive_bools = "warn"
+unwrap_used = "warn"
+expect_used = "warn"
+undocumented_unsafe_blocks = "warn"
+large_enum_variant = "warn"

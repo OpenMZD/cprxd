@@ -206,6 +206,7 @@ fn read_be_nal_len(slice: &[u8]) -> usize {
 struct VpuSink(UnixStream);
 
 impl VpuSink {
+    #[allow(clippy::undocumented_unsafe_blocks)]
     fn open(sock_path: &Path) -> io::Result<Self> {
         let sock = UnixStream::connect(sock_path)?;
         let _ = sock.set_write_timeout(Some(Duration::from_millis(500)));
@@ -279,6 +280,7 @@ pub struct ScreenTcpMetrics {
 }
 
 #[cfg(target_os = "linux")]
+#[allow(clippy::undocumented_unsafe_blocks)]
 fn query_screen_tcp_metrics(fd: RawFd) -> Option<ScreenTcpMetrics> {
     let mut info: libc::tcp_info = unsafe { std::mem::zeroed() };
     let mut len = std::mem::size_of::<libc::tcp_info>() as libc::socklen_t;
@@ -323,6 +325,7 @@ fn query_screen_tcp_metrics(_fd: RawFd) -> Option<ScreenTcpMetrics> {
     None
 }
 
+#[allow(clippy::undocumented_unsafe_blocks)]
 fn create_cloexec_stream_v6() -> io::Result<RawFd> {
     #[cfg(target_os = "linux")]
     let fd = unsafe { libc::socket(libc::AF_INET6, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0) };
@@ -341,6 +344,7 @@ fn create_cloexec_stream_v6() -> io::Result<RawFd> {
     Ok(fd)
 }
 
+#[allow(clippy::undocumented_unsafe_blocks)]
 fn set_ac_vi_qos(fd: RawFd) {
     let tos_vi: libc::c_int = 0x80; // WMM AC_VI (DSCP CS4)
     unsafe {
@@ -374,6 +378,7 @@ fn set_ac_vi_qos(fd: RawFd) {
     }
 }
 
+#[allow(clippy::undocumented_unsafe_blocks)]
 fn bind_screen_listener() -> io::Result<TcpListener> {
     let fd = create_cloexec_stream_v6()?;
     let one: libc::c_int = 1;
@@ -427,6 +432,7 @@ fn bind_screen_listener() -> io::Result<TcpListener> {
     Ok(unsafe { TcpListener::from_raw_fd(fd) })
 }
 
+#[allow(clippy::undocumented_unsafe_blocks)]
 fn tune_screen_socket(fd: RawFd, rcvbuf: u32) {
     set_ac_vi_qos(fd);
     let one: libc::c_int = 1;
@@ -492,6 +498,7 @@ fn tune_screen_socket(fd: RawFd, rcvbuf: u32) {
 /// Re-arms Linux one-shot `TCP_QUICKACK` (`val = 1`) once per completed video frame / control
 /// message so 128 B Screen headers and small P-frames never hit Linux's 40 ms pingpong delayed-ACK
 /// timer (`TCP_DELACK_MIN`) and inflate iOS AirPlay video RTT / congestion throttling.
+#[allow(clippy::undocumented_unsafe_blocks)]
 fn quickack(fd: RawFd) {
     #[cfg(target_os = "linux")]
     unsafe {
@@ -508,6 +515,7 @@ fn quickack(fd: RawFd) {
     let _ = fd;
 }
 
+#[allow(clippy::undocumented_unsafe_blocks)]
 fn mono_us() -> u64 {
     unsafe {
         let mut ts = libc::timespec {
@@ -740,7 +748,13 @@ pub fn should_flush_cadence_window(
 }
 
 /// Binds the Screen H.264 TCP listener and spawns the zero-alloc NEON decrypt -> VPU worker.
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    clippy::cognitive_complexity,
+    clippy::too_many_lines,
+    clippy::undocumented_unsafe_blocks,
+    clippy::unwrap_used
+)]
 pub fn spawn_screen_receiver<FAttach, FAccept, FIdr, FCad, FKf, FAct, FClose, FErr>(
     cfg: ScreenStreamConfig,
     pll: Arc<VideoFramePll>,
@@ -1560,6 +1574,7 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
+    #[allow(clippy::undocumented_unsafe_blocks)]
     fn screen_socket_tuning_sets_ac_vi_priority_and_reads_live_tcp_info() {
         let listener = bind_screen_listener().expect("bind dual-stack screen listener");
         let port = listener.local_addr().unwrap().port();
@@ -1608,6 +1623,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::undocumented_unsafe_blocks)]
     fn screen_listener_sets_ac_vi_qos_and_nodelay_before_listen_and_early_cadence_window_rules() {
         let listener = bind_screen_listener().expect("bind screen listener");
         let fd = listener.as_raw_fd();

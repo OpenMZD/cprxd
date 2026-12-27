@@ -39,6 +39,7 @@ pub struct OemIconInfo {
 }
 
 #[derive(Debug, Clone)]
+#[allow(clippy::struct_excessive_bools)]
 pub struct AccessoryInfoConfig {
     pub device_id_mac: String,
     pub bt_mac: String,
@@ -65,6 +66,7 @@ pub struct AccessoryInfoConfig {
     pub advertise_opus: bool,
 }
 
+#[allow(clippy::too_many_lines)]
 pub fn build_info_plist(cfg: &AccessoryInfoConfig) -> Plist {
     let pcm_stereo = FMT_PCM_48000_STEREO | FMT_PCM_44100_STEREO; // 0x8800
     let pcm_compat_in = FMT_PCM_8000_MONO | FMT_PCM_16000_MONO | FMT_PCM_24000_MONO; // 0x54
@@ -434,6 +436,7 @@ mod tests {
     use crate::bplist;
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn info_bplist_encodes_all_required_carplay_keys_and_decodes_cleanly() {
         let cfg = AccessoryInfoConfig {
             device_id_mac: "02:11:22:33:44:56".into(),

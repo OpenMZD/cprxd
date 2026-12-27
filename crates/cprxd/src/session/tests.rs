@@ -112,6 +112,7 @@ fn explicit_disconnect_suppresses_indefinitely_until_connect_session_while_pairi
 }
 
 #[test]
+#[allow(clippy::cognitive_complexity, clippy::too_many_lines)]
 fn ios_wire_15_18_26_fixture_verifies_duck_db_opus_48k_radio_priority_and_pairing_rpcs() {
     use cprx_media::codecs::{AudioFormatSpec, DownlinkDecoder, UplinkEncoder};
     use cprx_media::mixer::{MixerCore, MixerLane, db_to_linear};
@@ -432,6 +433,7 @@ fn set_pairing_mode_suppresses_rtsp_tcp_reconnect_expires_on_timeout_and_logs() 
 }
 
 #[test]
+#[allow(clippy::too_many_lines)]
 fn phone_time_tracks_sources_independently_replays_when_live_and_invalidates_on_teardown() {
     let dir = std::env::temp_dir().join(format!("cprxd-phone-time-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
@@ -582,6 +584,7 @@ fn phone_time_tracks_sources_independently_replays_when_live_and_invalidates_on_
 }
 
 #[test]
+#[allow(clippy::too_many_lines)]
 fn explicit_disconnect_refuses_rtsp_and_clears_ctrl_inviter_until_connect_session() {
     use cprx_rtsp::mdns::CarPlayCtrlPeer;
     use std::io::{Read, Write};
@@ -824,6 +827,7 @@ fn hid_bridge_sink_returns_false_when_idle_and_logs_drops_and_parse_errors_rate_
 }
 
 #[test]
+#[allow(clippy::too_many_lines)]
 fn oem_icons_monotonic_gen_invalidates_info_cache_and_logs_empty_ready_err() {
     use crate::oem_icons::png_crc32;
 
@@ -1192,6 +1196,7 @@ fn post_creds_rfcomm_waiter_wakes_immediately_and_isolates_generations() {
 }
 
 #[test]
+#[allow(clippy::cognitive_complexity)]
 fn forget_device_prunes_hap_controller_via_bt_map_and_single_controller_fallback() {
     use super::bt_map::{BtControllerMap, map_path_for_homekit};
 
@@ -1454,6 +1459,7 @@ fn bt_controller_map_cache_serves_lookups_without_disk_io_and_syncs_mutations() 
 }
 
 #[test]
+#[allow(clippy::too_many_lines)]
 fn forget_device_zero_controllers_blocks_mdns_invite_and_rtsp_pair_setup_until_bt_handoff() {
     use cprx_rtsp::mdns::CarPlayCtrlPeer;
     use std::io::{Read, Write};
@@ -1607,6 +1613,7 @@ fn forget_device_zero_controllers_blocks_mdns_invite_and_rtsp_pair_setup_until_b
 }
 
 #[test]
+#[allow(clippy::too_many_lines)]
 fn disconnect_phone_a_then_connect_phone_b_blocks_phone_a_mdns_and_pair_verify_hijack() {
     use cprx_rtsp::mdns::CarPlayCtrlPeer;
     use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
@@ -2089,6 +2096,7 @@ fn post_creds_handoff_completes_after_deferred_mdns_and_rtsp_and_session_live_ov
 }
 
 #[test]
+#[allow(clippy::too_many_lines)]
 fn gps_sock_and_send_location_end_to_end_normalizes_filters_rate_limits_and_replays_location_control()
  {
     use cprx_iap2::control::{CsmMessage, Iap2Event, LocationMask, MSG_LOCATION_INFO};
@@ -2803,6 +2811,7 @@ fn wave14_post_creds_pause_durations_120s_target_affinity_and_session_state_peer
 }
 
 #[test]
+#[allow(clippy::too_many_lines)]
 fn modes_transition_and_audio_diagnostics_log_loudly_without_spam() {
     use crate::ipc::{
         Entity, ModeChangeRequest, ModeTransferType, ResourceConstraint, ResourceTransfer,
@@ -3132,6 +3141,7 @@ fn modes_transition_and_audio_diagnostics_log_loudly_without_spam() {
 }
 
 #[test]
+#[allow(clippy::too_many_lines)]
 fn send_hid_and_disconnect_session_emit_always_on_life_logs() {
     use super::hid_sink::{dispatch_continuity_hid, format_send_hid_detail};
     use crate::config::AcHomeMode;
@@ -3361,6 +3371,7 @@ fn post_creds_coex_off_reboosts_mdns_when_idle_and_respects_active_or_suppressed
 }
 
 #[test]
+#[allow(clippy::cognitive_complexity, clippy::too_many_lines)]
 fn route_guidance_maps_all_maneuvers_0_to_53_route_states_and_backward_compat_json_and_logs() {
     use super::rtsp_callbacks::{map_iap2_maneuver, map_iap2_route_state};
     use crate::ipc::{
@@ -3707,6 +3718,7 @@ fn route_guidance_maps_all_maneuvers_0_to_53_route_states_and_backward_compat_js
 }
 
 #[test]
+#[allow(clippy::cognitive_complexity)]
 fn active_call_mid_wifi_handoff_defers_ctrl_invite_and_mdns_until_ready_or_call_end() {
     use cprx_rtsp::server::RtspCallbacks;
 

@@ -377,6 +377,7 @@ fn read_length(buf: &[u8], off: usize, low_nibble: u8) -> Result<(usize, usize),
     Ok((v, next_off))
 }
 
+#[allow(clippy::too_many_lines, clippy::unwrap_used)]
 fn decode_object(
     buf: &[u8],
     offsets: &[usize],
@@ -588,6 +589,7 @@ fn decode_object(
     }
 }
 
+#[allow(clippy::unwrap_used)]
 pub fn decode(buf: &[u8]) -> Result<Plist, PlistError> {
     if buf.len() < 40 || &buf[..8] != BPLIST_MAGIC {
         return Err(PlistError("missing bplist00 magic".into()));

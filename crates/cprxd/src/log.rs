@@ -175,6 +175,7 @@ pub fn dump_flight_recorder_to_stderr(live_audio_trims: u32, live_alsa_xruns: u3
 }
 
 /// Returns current `CLOCK_MONOTONIC` uptime in nanoseconds.
+#[allow(clippy::undocumented_unsafe_blocks)]
 pub fn mono_ns() -> u64 {
     #[cfg(unix)]
     unsafe {

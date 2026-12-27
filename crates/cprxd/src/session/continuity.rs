@@ -85,6 +85,7 @@ impl ContinuityOutbox {
     }
 }
 
+#[allow(clippy::cognitive_complexity, clippy::too_many_lines)]
 pub(super) fn handle_continuity_command(state: &Arc<SharedRuntimeState>, cmd: ContinuityCommand) {
     match cmd {
         ContinuityCommand::SetNightMode { enabled } => {
@@ -522,6 +523,7 @@ pub(super) fn handle_continuity_command(state: &Arc<SharedRuntimeState>, cmd: Co
 /// Spawns the event-driven Control NDJSON IPC server thread (`cprxd` binds `/run/cprxd/control.sock`
 /// `0660`), blocking in `poll(2)` over `[outbox_wake_fd, listener_fd, client_fds...]` for sub-ms
 /// command/event dispatch and zero idle polling wakeups.
+#[allow(clippy::undocumented_unsafe_blocks)]
 pub fn spawn_continuity_loop(state: Arc<SharedRuntimeState>, stop: Arc<AtomicBool>) {
     if let Err(e) = thread::Builder::new()
         .name("cprx-control".into())

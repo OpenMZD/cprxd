@@ -88,6 +88,7 @@ impl BtCoexMode {
 }
 
 #[derive(Clone)]
+#[allow(clippy::struct_excessive_bools)]
 pub struct EnvConfig {
     pub run_dir: PathBuf,
     pub control_sock: PathBuf,
@@ -286,6 +287,7 @@ pub fn parse_display_features(raw: &str) -> Option<u32> {
 }
 
 impl EnvConfig {
+    #[allow(clippy::too_many_lines)]
     pub fn from_env() -> Self {
         let run_dir = PathBuf::from(
             env_var("CPRX_RUN_DIR")
@@ -480,6 +482,7 @@ impl EnvConfig {
 
     /// Applies CLI flag overrides on top of `self` (`args` excludes `argv[0]`).
     /// Supports both `--flag value` and `--flag=value` forms; fails closed on unknown flags.
+    #[allow(clippy::too_many_lines)]
     pub fn apply_cli_args(&mut self, args: &[String]) -> Result<(), String> {
         let mut run_dir_overridden = false;
         let mut control_sock_overridden = env_var("CPRX_CONTROL_SOCK").is_some();
@@ -765,6 +768,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::cognitive_complexity, clippy::too_many_lines)]
     fn cli_flags_configure_sidecar_sockets_coex_geometry_and_bose() {
         let mut cfg = EnvConfig::from_env();
         assert_eq!(cfg.run_dir, PathBuf::from("/run/cprxd"));

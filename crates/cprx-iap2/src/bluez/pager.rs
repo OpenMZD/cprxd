@@ -327,7 +327,7 @@ pub(super) fn maybe_launch_page_attempt(
     let hold_active = shared
         .hold
         .lock()
-        .map(|h| h.is_paging_suppressed(now))
+        .map(|h| h.policy.is_paging_suppressed(now))
         .unwrap_or(false);
     let disc_suppress = pairing_now
         || (!shared.cfg.manage_discoverable
@@ -369,7 +369,7 @@ pub(super) fn maybe_launch_page_attempt(
     let candidates = shared
         .hold
         .lock()
-        .map(|h| h.filter_paging_candidates(raw_candidates, now))
+        .map(|h| h.policy.filter_paging_candidates(raw_candidates, now))
         .unwrap_or_default();
 
     let target_and_gen = shared.pager.lock().ok().and_then(|mut pg| {

@@ -47,7 +47,7 @@ impl BluezControl {
             .filter(|m| parse_mac(m).is_some());
         let resolved_mac = self.shared.resolve_target_mac(valid_displaced.clone());
         if let Ok(mut h) = self.shared.hold.lock() {
-            h.arm_pairing(resolved_mac.as_deref(), now, timeout);
+            h.enter_pairing_mode(resolved_mac.as_deref(), now, timeout);
         }
         if let Ok(mut pg) = self.shared.pager.lock() {
             pg.defer_at_least(now, Duration::from_millis(500));
@@ -64,10 +64,7 @@ impl BluezControl {
             .shared
             .hold
             .lock()
-            .map(|mut h| {
-                h.clear_pairing();
-                h.is_user_disconnected()
-            })
+            .map(|mut h| h.exit_pairing_mode())
             .unwrap_or(false);
         let cleared_pause = self
             .shared
@@ -94,11 +91,7 @@ impl BluezControl {
             .map(|s| s.to_ascii_uppercase())
             .filter(|s| parse_mac(s).is_some());
         if let Ok(mut h) = self.shared.hold.lock() {
-            if let Some(ref target) = valid_target {
-                h.arm_connect_target(target, now, BT_CONNECT_TARGET_WINDOW);
-            } else {
-                h.clear();
-            }
+            h.resume_connect(valid_target.as_deref(), now, BT_CONNECT_TARGET_WINDOW);
         }
         if let Ok(mut p) = self.shared.pause_paging.lock() {
             p.clear();
@@ -122,7 +115,8 @@ impl BluezControl {
     /// matches the currently targeted/pinned peer (e.g. on `AclConnected` / `WifiCredentialsSent`).
     pub fn refresh_connect_target(&self, peer_mac: &str) {
         if let Ok(mut h) = self.shared.hold.lock() {
-            h.refresh_connect_target(peer_mac, Instant::now(), BT_CONNECT_TARGET_WINDOW);
+            h.policy
+                .refresh_connect_target(peer_mac, Instant::now(), BT_CONNECT_TARGET_WINDOW);
         }
     }
 
@@ -280,7 +274,12 @@ impl BluezControl {
             })
             .or_else(|| read_bt_last(&self.shared.cfg.bt_cache_path));
         if let Ok(mut h) = self.shared.hold.lock() {
-            h.arm_user_disconnect(resolved_mac.as_deref(), now, preserve_pairing_bound, true);
+            h.policy.arm_user_disconnect(
+                resolved_mac.as_deref(),
+                now,
+                preserve_pairing_bound,
+                true,
+            );
         }
         if let Ok(mut pg) = self.shared.pager.lock() {
             pg.defer_at_least(now, Duration::from_secs(2));
@@ -293,7 +292,8 @@ impl BluezControl {
     pub fn suppress_user_disconnect_without_acl_drop(&self, preserve_pairing_bound: bool) {
         let now = Instant::now();
         if let Ok(mut h) = self.shared.hold.lock() {
-            h.arm_user_disconnect(None, now, preserve_pairing_bound, true);
+            h.policy
+                .arm_user_disconnect(None, now, preserve_pairing_bound, true);
         }
         if let Ok(mut pg) = self.shared.pager.lock() {
             pg.defer_at_least(now, Duration::from_secs(2));

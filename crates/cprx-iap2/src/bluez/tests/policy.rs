@@ -569,3 +569,122 @@ fn acl_disconnect_tracker_skips_redundant_disconnect_case_insensitively_until_re
     tracker.on_acl_connected("58:e2:8f:45:90:a9");
     assert!(tracker.should_execute_disconnect("58:E2:8F:45:90:A9"));
 }
+
+#[test]
+fn arm_user_disconnect_with_preserve_false_preserves_active_pairing_window_and_restores_on_exit() {
+    let t0 = Instant::now();
+    let pair_dur = Duration::from_secs(180);
+    let phone_a = "02:AA:BB:CC:DD:01";
+
+    let mut policy = BtHoldPolicy::default();
+    policy.arm_pairing(None, t0, pair_dur);
+
+    // ForgetDevice (preserve_pairing_bound = false) during an active pairing window MUST keep
+    // the active pairing deadline alive while arming restore_user_disconnect = true.
+    let t1 = t0 + Duration::from_secs(5);
+    policy.arm_user_disconnect(Some(phone_a), t1, false, true);
+    assert_eq!(
+        policy,
+        BtHoldPolicy::PairingWindow {
+            until: t0 + pair_dur,
+            suppressed_mac: Some(phone_a.to_string()),
+            restore_user_disconnect: true,
+        }
+    );
+    assert!(policy.is_pairing_hold_active(t1));
+    assert!(policy.is_user_disconnected());
+
+    // Inside the preserved pairing window, same-phone inbound re-pairing MUST still be accepted.
+    let mut re_pair = policy.clone();
+    assert!(re_pair.on_inbound_profile_connection(phone_a, t1 + Duration::from_secs(1), false));
+    assert_eq!(
+        re_pair,
+        BtHoldPolicy::Open {
+            displaced_mac: None
+        }
+    );
+
+    // Natural expiry of the pairing deadline MUST preserve the underlying UserDisconnected hold.
+    let mut expired = policy.clone();
+    let after_expiry = t0 + pair_dur;
+    assert!(!expired.is_pairing_hold_active(after_expiry));
+    assert!(expired.is_user_disconnected());
+    assert!(expired.is_paging_suppressed(after_expiry));
+    assert!(!expired.on_device_connected(phone_a, after_expiry, false));
+    assert!(!expired.on_inbound_profile_connection(phone_a, after_expiry, false));
+
+    // Exiting pairing mode restores the underlying indefinite UserDisconnected hold.
+    policy.clear_pairing();
+    assert_eq!(
+        policy,
+        BtHoldPolicy::UserDisconnected {
+            suppressed_mac: Some(phone_a.to_string()),
+        }
+    );
+    assert!(!policy.is_pairing_hold_active(t1 + Duration::from_secs(2)));
+    assert!(policy.is_user_disconnected());
+    assert!(!policy.on_inbound_profile_connection(phone_a, t0 + Duration::from_secs(3600), false));
+}
+
+#[test]
+fn hold_state_keeps_explicit_pairing_until_alive_across_device_and_profile_signals() {
+    let t0 = Instant::now();
+    let pair_dur = Duration::from_secs(180);
+    let phone_a = "02:AA:BB:CC:DD:01";
+    let phone_b = "02:AA:BB:CC:DD:02";
+
+    let mut state = BtHoldState::default();
+    state.enter_pairing_mode(Some(phone_a), t0, pair_dur);
+    let t1 = t0 + Duration::from_secs(10);
+    assert!(state.is_explicit_pairing_active(t1));
+    assert!(state.is_direct_rfcomm_held(t1));
+
+    // Unrelated Phone B emitting Device1.Connected moves `policy` to Open { displaced_mac: A },
+    // but MUST NOT extinguish `explicit_pairing_until` before explicit exit/handoff/connect/live.
+    let in_pairing = state.is_explicit_pairing_active(t1);
+    assert!(state.policy.on_device_connected(phone_b, t1, in_pairing));
+    assert_eq!(
+        state.policy,
+        BtHoldPolicy::Open {
+            displaced_mac: Some(phone_a.to_string()),
+        }
+    );
+    assert!(state.is_explicit_pairing_active(t1 + Duration::from_secs(1)));
+    assert!(state.is_direct_rfcomm_held(t1 + Duration::from_secs(1)));
+
+    // Because explicit pairing is still live, same-phone inbound re-pairing of Phone A MUST still
+    // be accepted inside the 180 s window even when external Adapter1 tracking is absent.
+    let t2 = t1 + Duration::from_secs(5);
+    let in_pairing_2 = state.is_explicit_pairing_active(t2);
+    assert!(in_pairing_2);
+    assert!(
+        state
+            .policy
+            .on_inbound_profile_connection(phone_a, t2, in_pairing_2)
+    );
+    assert!(state.is_explicit_pairing_active(t2));
+
+    // Explicit transitions clear `explicit_pairing_until` atomically alongside `policy`.
+    let mut s_exit = state.clone();
+    assert!(!s_exit.exit_pairing_mode());
+    assert!(!s_exit.is_explicit_pairing_active(t2));
+
+    let mut s_handoff = state.clone();
+    s_handoff.clear_for_handoff(Some(phone_b), t2, BT_CONNECT_TARGET_WINDOW);
+    assert!(!s_handoff.is_explicit_pairing_active(t2));
+
+    let mut s_resume = state.clone();
+    s_resume.resume_connect(Some(phone_b), t2, BT_CONNECT_TARGET_WINDOW);
+    assert!(!s_resume.is_explicit_pairing_active(t2));
+
+    let mut s_clear = state.clone();
+    s_clear.clear();
+    assert!(!s_clear.is_explicit_pairing_active(t2));
+
+    let mut s_all = state.clone();
+    s_all.clear_all_pairings();
+    assert!(!s_all.is_explicit_pairing_active(t2));
+
+    // Natural deadline expiry also deactivates `explicit_pairing_until`.
+    assert!(!state.is_explicit_pairing_active(t0 + pair_dur));
+}

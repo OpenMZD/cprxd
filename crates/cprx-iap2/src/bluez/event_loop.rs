@@ -354,7 +354,7 @@ fn run_bluez_loop(shared: Arc<BluezShared>) {
         let pairing_now = shared
             .hold
             .lock()
-            .map(|h| h.is_pairing_hold_active(now))
+            .map(|h| h.is_explicit_pairing_active(now))
             .unwrap_or(false);
         tick.sync_adapter_modes(&conn, &adapter_path, &shared, bluez_ready, pairing_now);
         drain_disconnect_requests(&shared);

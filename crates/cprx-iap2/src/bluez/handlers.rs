@@ -148,19 +148,23 @@ fn handle_device_properties_changed(
     }
 
     let now = Instant::now();
-    let in_pairing = shared.is_pairing_window_active(now, pairing_tracker);
+    let ext_pairing = shared.is_external_pairing_active(pairing_tracker);
     let allowed = match peer_mac.as_deref() {
         Some(mac) => shared
             .hold
             .lock()
-            .map(|mut h| h.on_device_connected(mac, now, in_pairing))
+            .map(|mut h| {
+                let in_pairing = h.is_explicit_pairing_active(now) || ext_pairing;
+                h.policy.on_device_connected(mac, now, in_pairing)
+            })
             .unwrap_or(true),
         None => shared
             .hold
             .lock()
             .map(|h| {
-                !h.is_paging_suppressed(now)
-                    && (in_pairing || h.active_connect_target(now).is_none())
+                let in_pairing = h.is_explicit_pairing_active(now) || ext_pairing;
+                !h.policy.is_paging_suppressed(now)
+                    && (in_pairing || h.policy.active_connect_target(now).is_none())
             })
             .unwrap_or(false),
     };
@@ -293,23 +297,29 @@ fn handle_profile_new_connection(
     }
 
     let now = Instant::now();
-    let in_pairing = shared.is_pairing_window_active(now, pairing_tracker);
+    let ext_pairing = shared.is_external_pairing_active(pairing_tracker);
     let allowed = if parse_mac(&peer_mac).is_some() && peer_mac != "00:00:00:00:00:00" {
         shared
             .hold
             .lock()
-            .map(|mut h| h.on_inbound_profile_connection(&peer_mac, now, in_pairing))
+            .map(|mut h| {
+                let in_pairing = h.is_explicit_pairing_active(now) || ext_pairing;
+                h.policy
+                    .on_inbound_profile_connection(&peer_mac, now, in_pairing)
+            })
             .unwrap_or(true)
     } else {
-        in_pairing
-            || shared
-                .hold
-                .lock()
-                .map(|h| {
-                    h.active_connect_target(now).is_none()
-                        && (!h.is_user_disconnected() || h.suppressed_mac().is_none())
-                })
-                .unwrap_or(true)
+        shared
+            .hold
+            .lock()
+            .map(|h| {
+                let in_pairing = h.is_explicit_pairing_active(now) || ext_pairing;
+                in_pairing
+                    || (h.policy.active_connect_target(now).is_none()
+                        && (!h.policy.is_user_disconnected()
+                            || h.policy.suppressed_mac().is_none()))
+            })
+            .unwrap_or(true)
     };
     if !allowed {
         if conn

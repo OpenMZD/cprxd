@@ -33,7 +33,9 @@ pub use pager::{
     BtPagerState, PageAttemptOutcome, RefusedRfcommCache, classify_page_error,
     collect_paging_candidates,
 };
-pub use policy::{AdapterPairingState, AdapterPairingTracker, PagingPause, PagingPauseState};
+pub use policy::{
+    AdapterPairingState, AdapterPairingTracker, BtHoldState, PagingPause, PagingPauseState,
+};
 
 /// Maximum synchronous wait for BlueZ `Device1.Connected=false` after `WifiCredentialsSent`
 /// so `LMP_DETACH` completes over the air while `bt_coex_state=1` is still enabled.

@@ -110,13 +110,12 @@ impl BtHoldPolicy {
             restore_user_disconnect,
             ..
         } = *self
-            && preserve_pairing_bound
             && now < until
         {
             *self = Self::PairingWindow {
                 until,
                 suppressed_mac: next_mac,
-                restore_user_disconnect,
+                restore_user_disconnect: restore_user_disconnect || !preserve_pairing_bound,
             };
         } else {
             *self = Self::UserDisconnected {

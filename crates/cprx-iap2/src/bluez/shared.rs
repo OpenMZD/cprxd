@@ -2,9 +2,8 @@
 //! Shared BlueZ runtime state, configuration, status events, and RAII concurrency guards.
 
 use super::disconnect::AclDisconnectTracker;
-use super::hold::BtHoldPolicy;
 use super::pager::{BtPagerState, RefusedRfcommCache};
-use super::policy::{AdapterPairingTracker, PagingPause};
+use super::policy::{AdapterPairingTracker, BtHoldState, PagingPause};
 use crate::bt_cache::{format_mac, parse_mac, read_bt_last};
 use crate::control::Iap2Event;
 use crate::rfcomm_runner::RfcommCloseReason;
@@ -115,7 +114,7 @@ pub(super) struct BluezShared {
     pub bluez_online: AtomicBool,
     pub pause_paging: Mutex<PagingPause>,
     pub last_connected_mac: Mutex<Option<String>>,
-    pub hold: Mutex<BtHoldPolicy>,
+    pub hold: Mutex<BtHoldState>,
     pub disconnect_req: DisconnectReqSlot,
     pub acl_disconnected: Mutex<AclDisconnectTracker>,
     pub disable_bt_for_session: AtomicBool,
@@ -148,7 +147,7 @@ impl BluezShared {
             bluez_online: AtomicBool::new(false),
             pause_paging: Mutex::new(PagingPause::default()),
             last_connected_mac: Mutex::new(None),
-            hold: Mutex::new(BtHoldPolicy::default()),
+            hold: Mutex::new(BtHoldState::default()),
             disconnect_req: Mutex::new(None),
             acl_disconnected: Mutex::new(AclDisconnectTracker::default()),
             disable_bt_for_session: AtomicBool::new(false),
@@ -186,19 +185,8 @@ impl BluezShared {
             .or_else(|| read_bt_last(&self.cfg.bt_cache_path))
     }
 
-    pub fn is_pairing_window_active(
-        &self,
-        now: Instant,
-        tracker: &Mutex<AdapterPairingTracker>,
-    ) -> bool {
-        let explicit = self
-            .hold
-            .lock()
-            .map(|h| h.is_pairing_hold_active(now))
-            .unwrap_or(false);
-        explicit
-            || (!self.cfg.manage_discoverable
-                && tracker.lock().map(|t| t.is_active()).unwrap_or(false))
+    pub fn is_external_pairing_active(&self, tracker: &Mutex<AdapterPairingTracker>) -> bool {
+        !self.cfg.manage_discoverable && tracker.lock().map(|t| t.is_active()).unwrap_or(false)
     }
 
     #[cfg(target_os = "linux")]
@@ -215,7 +203,7 @@ impl BluezShared {
             || self
                 .hold
                 .lock()
-                .map(|h| h.is_paging_suppressed(now))
+                .map(|h| h.is_direct_rfcomm_held(now))
                 .unwrap_or(false)
     }
 
@@ -227,7 +215,7 @@ impl BluezShared {
             || self
                 .hold
                 .lock()
-                .map(|h| h.is_paging_suppressed(Instant::now()))
+                .map(|h| h.policy.is_paging_suppressed(Instant::now()))
                 .unwrap_or(false)
     }
 }

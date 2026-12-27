@@ -296,8 +296,12 @@ impl TimeSyncCadence {
     }
 
     /// Socket `recv_from` timeout sized so fast burst/startup/boost/speech schedules (`40–120 ms`)
-    /// are never overshot (`25 ms` active when peer is replying vs `50 ms` when unacked, steady, or
-    /// stalled; note `recv_from` still wakes immediately when a UDP reply arrives).
+    /// are never overshot (`25 ms` active when peer is replying or within the first `25 ms`
+    /// in-flight RTT window of a single probe vs `50 ms` once a probe goes unacknowledged past its
+    /// first `25 ms` `recv_from` window or `>= 2` consecutive probes are unacked, steady, or
+    /// stalled; keeping `25 ms` during normal `< 25 ms` in-flight RTT avoids thrashing
+    /// `setsockopt(SO_RCVTIMEO)` twice per healthy probe-reply cycle, and `recv_from` still wakes
+    /// immediately when a UDP reply arrives).
     pub fn recv_timeout(
         &self,
         now: Instant,
@@ -305,8 +309,13 @@ impl TimeSyncCadence {
         speech_active: bool,
         stalled: bool,
     ) -> Duration {
+        let awaiting_stale_reply = self.unacked_probes >= 2
+            || (self.unacked_probes == 1
+                && self.last_probe_at.is_some_and(|t| {
+                    now.saturating_duration_since(t) >= Duration::from_millis(25)
+                }));
         if !stalled
-            && self.unacked_probes == 0
+            && !awaiting_stale_reply
             && (self.probes_sent < u32::from(self.cfg.lock_burst_probes)
                 || self.in_startup(now)
                 || boosted
@@ -1061,7 +1070,9 @@ mod tests {
         let cfg = TimeSyncConfig::default();
         let mut cad = TimeSyncCadence::new(cfg, t0);
 
-        // (a) Healthy low-RTT peer (replies within 5 ms) holds exact 40 ms lock burst + 80 ms startup
+        // (a) Healthy low-RTT peer (replies within < 25 ms) holds exact 40 ms lock burst + 80 ms
+        //     startup with a steady 25 ms recv_timeout both while a probe is in flight (< 25 ms)
+        //     and after RX (zero setsockopt(SO_RCVTIMEO) flip-flop on the healthy hot path).
         for i in 0..5u64 {
             let ti = t0 + Duration::from_millis(i * 40);
             assert!(cad.is_probe_due(ti, false, false, false));
@@ -1071,8 +1082,22 @@ mod tests {
             );
             cad.on_probe_sent(ti);
             assert_eq!(cad.unacked_probes(), 1);
+            assert_eq!(
+                cad.recv_timeout(ti, false, false, false),
+                Duration::from_millis(25),
+                "in-flight healthy probe (elapsed=0 ms) must keep 25 ms recv_timeout"
+            );
+            assert_eq!(
+                cad.recv_timeout(ti + Duration::from_millis(24), false, false, false),
+                Duration::from_millis(25),
+                "in-flight healthy probe (< 25 ms RTT) must keep 25 ms recv_timeout"
+            );
             cad.on_reply_received();
             assert_eq!(cad.unacked_probes(), 0);
+            assert_eq!(
+                cad.recv_timeout(ti + Duration::from_millis(5), false, false, false),
+                Duration::from_millis(25)
+            );
         }
         let t_ok = t0 + Duration::from_millis(240);
         assert!(cad.is_probe_due(t_ok, false, false, false));
@@ -1081,11 +1106,18 @@ mod tests {
             Duration::from_millis(80)
         );
         cad.on_probe_sent(t_ok);
+        assert_eq!(
+            cad.recv_timeout(t_ok, false, false, false),
+            Duration::from_millis(25),
+            "in-flight startup probe must keep 25 ms recv_timeout without setsockopt churn"
+        );
         cad.on_reply_received();
 
         // (b) Peer enters 3.5 s wireless power-save / off-channel scan during startup + boost:
-        //     first unacked backs off to 250 ms, >= 2 unacked backs off to 500 ms (<= 8 probes
-        //     across 3,500 ms instead of ~44!), and recv_timeout relaxes to 50 ms.
+        //     probe #1 keeps 25 ms recv_timeout on send (elapsed < 25 ms), relaxes once to 50 ms
+        //     as soon as the first 25 ms recv_from window elapses without reply, backs off to
+        //     250 ms then 500 ms for >= 2 unacked probes (staying at 50 ms recv_timeout with zero
+        //     bounce, emitting exactly 8 probes across 3,500 ms instead of ~44!).
         let t_pause_start = t_ok + Duration::from_millis(80);
         let mut pause_probes = 0u32;
         for step_ms in (0u64..=3_500).step_by(10) {
@@ -1102,7 +1134,13 @@ mod tests {
                     );
                     assert_eq!(
                         cad.recv_timeout(now, boosted, false, false),
-                        Duration::from_millis(50)
+                        Duration::from_millis(25),
+                        "right after probe #1 send (elapsed=0 ms), recv_timeout stays 25 ms"
+                    );
+                    assert_eq!(
+                        cad.recv_timeout(now + Duration::from_millis(25), boosted, false, false),
+                        Duration::from_millis(50),
+                        "after first 25 ms recv_from miss, recv_timeout relaxes cleanly to 50 ms"
                     );
                 } else {
                     assert!(cad.unacked_probes() >= 2);
@@ -1110,7 +1148,17 @@ mod tests {
                         cad.current_interval(now, boosted, false, false),
                         Duration::from_millis(u64::from(TIMESYNC_UNACKED_BACKOFF_MAX_MS))
                     );
+                    assert_eq!(
+                        cad.recv_timeout(now, boosted, false, false),
+                        Duration::from_millis(50),
+                        "probe #2+ (unacked >= 2) stays at 50 ms recv_timeout even at elapsed=0 ms"
+                    );
                 }
+            } else if pause_probes == 1 && step_ms >= 30 {
+                assert_eq!(
+                    cad.recv_timeout(now, boosted, false, false),
+                    Duration::from_millis(50)
+                );
             }
         }
         assert_eq!(
@@ -1151,6 +1199,10 @@ mod tests {
         );
         assert!(cad.is_probe_due(t_pause_end, true, false, false));
         cad.on_probe_sent(t_pause_end);
+        assert_eq!(
+            cad.recv_timeout(t_pause_end, true, false, false),
+            Duration::from_millis(25)
+        );
         cad.on_reply_received();
         assert!(!cad.is_probe_due(t_pause_end + Duration::from_millis(79), true, false, false));
         assert!(cad.is_probe_due(t_pause_end + Duration::from_millis(80), true, false, false));

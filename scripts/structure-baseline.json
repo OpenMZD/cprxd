@@ -73,16 +73,8 @@
     "crates/cprx-rtsp/src/bplist.rs": {
       "max_prod_loc": 644
     },
-    "crates/cprx-rtsp/src/events.rs": {
-      "max_prod_loc": 1010,
-      "max_test_loc": 628
-    },
     "crates/cprx-rtsp/src/rtsp_wire.rs": {
       "max_prod_loc": 849
-    },
-    "crates/cprx-rtsp/src/server.rs": {
-      "max_prod_loc": 1728,
-      "max_test_loc": 571
     },
     "crates/cprx-rtsp/src/timesync.rs": {
       "max_prod_loc": 734,
@@ -202,10 +194,6 @@
       "too_many_lines": 1,
       "unwrap_used": 2
     },
-    "crates/cprx-rtsp/src/events.rs": {
-      "too_many_lines": 1,
-      "undocumented_unsafe_blocks": 2
-    },
     "crates/cprx-rtsp/src/info.rs": {
       "struct_excessive_bools": 1,
       "too_many_lines": 2
@@ -215,12 +203,6 @@
     },
     "crates/cprx-rtsp/src/rtsp_wire.rs": {
       "undocumented_unsafe_blocks": 7
-    },
-    "crates/cprx-rtsp/src/server.rs": {
-      "cognitive_complexity": 1,
-      "too_many_arguments": 3,
-      "too_many_lines": 6,
-      "undocumented_unsafe_blocks": 2
     },
     "crates/cprx-rtsp/src/timesync.rs": {
       "cognitive_complexity": 1,

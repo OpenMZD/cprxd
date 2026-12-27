@@ -4,6 +4,7 @@
 use super::SharedRuntimeState;
 use crate::config::AcHomeMode;
 use crate::ipc::{CarPlayHidAction, ContinuityEvent};
+use crate::log;
 use crate::{cprx_err, cprx_life};
 use cprx_hid::descriptors::{
     HID_AC_HOME_UUID, HID_KNOB_UUID, HID_MEDIA_UUID, HID_TELEPHONY_UUID, HID_TOUCH_UUID,
@@ -12,6 +13,7 @@ use cprx_hid::hid_bridge::HidOutputSink;
 use cprx_hid::wake::WakeNotifier;
 use cprx_media::alsa::AlsaStreamInfo;
 use cprx_media::mixer::{AudioRingStats, MixerCallbacks};
+use cprx_media::screen::ScreenCallbacks;
 use cprx_rtsp::events::ReverseEventSender;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -152,6 +154,75 @@ impl MixerCallbacks for DaemonMixerCallbacks {
             s.media_trims,
             s.alt_max_ms
         );
+    }
+}
+
+/// Bridges `spawn_screen_receiver` lifecycle and cadence telemetry into daemon logs & iAP2 start.
+pub(super) struct DaemonScreenCallbacks {
+    pub(super) state: Arc<SharedRuntimeState>,
+}
+
+impl ScreenCallbacks for DaemonScreenCallbacks {
+    fn on_vpu_attached(&self, mode: &str) {
+        log::emit_boot_stage("vpu_client_attach", Some(mode));
+        cprx_life!("VPU_ATTACHED", "mode={mode}");
+    }
+
+    fn on_accepted(&self, accepted: String) {
+        cprx_life!("SCREEN_ACCEPTED", "{accepted}");
+    }
+
+    fn on_first_idr(&self, idr_bytes: usize) {
+        log::emit_boot_stage("screen_first_idr", Some(&format!("{idr_bytes}B")));
+        log::emit_boot_stage("first_idr", Some("screen"));
+        cprx_life!("SCREEN_FIRST_IDR", "bytes={idr_bytes}");
+        if self.state.cfg.wifi_iap2 {
+            self.state.session_ctl.start_wifi_iap2();
+        }
+    }
+
+    fn on_cadence(&self, is_early: bool, cadence: String) {
+        let tag = if is_early {
+            "SCREEN_CADENCE_EARLY"
+        } else {
+            "SCREEN_CADENCE"
+        };
+        let (kplv_rx, ts_rx) = self
+            .state
+            .session_ctl
+            .liveness_snapshot()
+            .map(|s| (s.keepalive_rx, s.timesync_rx))
+            .unwrap_or((0, 0));
+        if let Some((avg_us, max_us)) = self.state.session_ctl.take_timesync_rtt_window() {
+            let avg_t = avg_us / 100;
+            let max_t = max_us / 100;
+            cprx_life!(
+                tag,
+                "{cadence} kplv_rx={kplv_rx} ts_rx={ts_rx} ts_rtt_ms={}.{} ts_rtt_max_ms={}.{}",
+                avg_t / 10,
+                avg_t % 10,
+                max_t / 10,
+                max_t % 10
+            );
+        } else {
+            cprx_life!(tag, "{cadence} kplv_rx={kplv_rx} ts_rx={ts_rx}");
+        }
+    }
+
+    fn on_need_keyframe(&self) {
+        self.state.request_keyframe();
+    }
+
+    fn on_activity(&self) {
+        self.state.session_ctl.record_screen_activity();
+    }
+
+    fn on_closed(&self, reason: &str) {
+        cprx_life!("SCREEN_CLOSED", "reason={reason}");
+    }
+
+    fn on_error(&self, err: String) {
+        cprx_err!("SCREEN_ERROR: {err}");
     }
 }
 

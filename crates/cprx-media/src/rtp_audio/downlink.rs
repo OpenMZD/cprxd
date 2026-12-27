@@ -1,0 +1,481 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! Single-thread multiplexed `poll(2)` downlink RTP audio & RTCP `controlPort` RX worker.
+
+use super::wire::{
+    RtpAudioStats, canonical_ip, decrypt_rtcp_retransmit_in_place, decrypt_rtp_in_place,
+    ip_matches_peer, mono_ms, resolve_peer_udp_addr,
+};
+use super::{
+    AUDIO_RX_ERR_LOG_INTERVAL, AudioRxErrLimiter, RTCP_PT_AUDIO_SYNC, RTCP_PT_RETRANSMIT_RESP,
+    RTP_AAC_MAX_CONCEAL, RTP_MIN_ENC_PACKET_LEN, ReorderAction, ReorderDeltas, RtpReorderBuffer,
+    encode_rtcp_retransmit_request, format_hex_prefix, peak_abs_i16, rtp_seq_advance,
+    synthesize_aac_concealment_pcm, wire_packet_type_for_log,
+};
+use crate::codecs::{AudioCodecKind, AudioFormatSpec, DownlinkDecoder, Stereo48kResampler};
+use crate::mixer::{AudioMixerHandle, MixerLane};
+use std::io;
+use std::net::{IpAddr, SocketAddr, UdpSocket};
+use std::os::unix::io::AsRawFd;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Instant;
+
+pub(super) struct RxThreadParams<FLog: Fn(&str)> {
+    pub(super) stype: u8,
+    pub(super) spec: AudioFormatSpec,
+    pub(super) spf: u32,
+    pub(super) lane: MixerLane,
+    pub(super) use_reorder: bool,
+    pub(super) rx_key: [u8; 32],
+    pub(super) peer_ip: IpAddr,
+    pub(super) peer_scope_id: u32,
+    pub(super) sock: UdpSocket,
+    pub(super) ctrl_sock: Option<UdpSocket>,
+    pub(super) ctrl_sock_is_v6: bool,
+    pub(super) peer_ctrl_addr: Option<SocketAddr>,
+    pub(super) stop: Arc<AtomicBool>,
+    pub(super) closed_notified: Arc<AtomicBool>,
+    pub(super) stats: Arc<RtpAudioStats>,
+    pub(super) mixer: AudioMixerHandle,
+    pub(super) log: Arc<FLog>,
+}
+
+#[derive(Default)]
+struct RxLogMilestones {
+    rx_logged: bool,
+    signal_logged: bool,
+    ctrl_rx_logged: bool,
+}
+
+struct RtpRxWorker<FLog: Fn(&str)> {
+    stype: u8,
+    spec: AudioFormatSpec,
+    dec_rate: u32,
+    lane: MixerLane,
+    use_reorder: bool,
+    rx_key: [u8; 32],
+    peer_ip: IpAddr,
+    peer_scope_id: u32,
+    peer_ctrl_addr: Option<SocketAddr>,
+    mixer: AudioMixerHandle,
+    stats: Arc<RtpAudioStats>,
+    log: Arc<FLog>,
+    decoder: DownlinkDecoder,
+    resampler: Stereo48kResampler,
+    pcm_raw: Vec<i16>,
+    pcm_48k: Vec<i16>,
+    last_seq: Option<u16>,
+    reorder: RtpReorderBuffer,
+    reorder_actions: Vec<ReorderAction>,
+    last_decoded_lr: (i16, i16),
+    ch_div: usize,
+    aac_conceal_frames: usize,
+    logged: RxLogMilestones,
+    decrypt_err_lim: AudioRxErrLimiter,
+    decode_err_lim: AudioRxErrLimiter,
+}
+
+impl<FLog: Fn(&str)> RtpRxWorker<FLog> {
+    fn maybe_latch_peer_ctrl_addr(&mut self, src: SocketAddr, ctrl_is_v6: bool) {
+        if self.peer_ctrl_addr.is_some()
+            || src.port() == 0
+            || !ip_matches_peer(src.ip(), self.peer_ip)
+        {
+            return;
+        }
+        let canon = canonical_ip(src.ip());
+        if !ctrl_is_v6 && canon.is_ipv6() {
+            return;
+        }
+        let scope = match src {
+            SocketAddr::V6(v6) if v6.scope_id() != 0 => v6.scope_id(),
+            _ => self.peer_scope_id,
+        };
+        self.peer_ctrl_addr = Some(resolve_peer_udp_addr(canon, scope, src.port(), ctrl_is_v6));
+    }
+
+    fn send_rtx_req(&self, ctrl_sock: Option<&UdpSocket>, first_seq: u16, count: u16) -> bool {
+        if let (Some(cs), Some(peer_addr)) = (ctrl_sock, self.peer_ctrl_addr) {
+            let wire = encode_rtcp_retransmit_request(first_seq, count);
+            cs.send_to(&wire, peer_addr).is_ok()
+        } else {
+            false
+        }
+    }
+
+    fn decode_and_push(&mut self, payload: &[u8]) {
+        match self.decoder.decode(payload, &mut self.pcm_raw) {
+            Ok(()) if !self.pcm_raw.is_empty() => {
+                if self.spec.channels >= 2 && self.pcm_raw.len() >= 2 {
+                    self.last_decoded_lr = (
+                        self.pcm_raw[self.pcm_raw.len() - 2],
+                        self.pcm_raw[self.pcm_raw.len() - 1],
+                    );
+                } else if let Some(&s) = self.pcm_raw.last() {
+                    self.last_decoded_lr = (s, s);
+                }
+                let pkt_peak = peak_abs_i16(&self.pcm_raw);
+                let rx_pkts = self
+                    .stats
+                    .record_decoded(self.pcm_raw.len() / self.ch_div, pkt_peak);
+                if !self.logged.rx_logged {
+                    self.logged.rx_logged = true;
+                    if pkt_peak > 0 {
+                        self.logged.signal_logged = true;
+                    }
+                    (self.log)(&format!(
+                        "CARPLAY_AUDIO_RX_ACTIVE: stream_type={} codec={:?} rate={} dec_rate={} ch={} samples={} peak_i16={} lane={:?}",
+                        self.stype,
+                        self.spec.codec,
+                        self.spec.sample_rate,
+                        self.dec_rate,
+                        self.spec.channels,
+                        self.pcm_raw.len(),
+                        pkt_peak,
+                        self.lane
+                    ));
+                } else if !self.logged.signal_logged && pkt_peak > 0 {
+                    self.logged.signal_logged = true;
+                    (self.log)(&format!(
+                        "CARPLAY_AUDIO_RX_SIGNAL: stream_type={} peak_i16={pkt_peak} after_pkts={rx_pkts} lane={:?}",
+                        self.stype, self.lane
+                    ));
+                }
+                self.resampler.process(&self.pcm_raw, &mut self.pcm_48k);
+                self.mixer.push_pcm(self.lane, &self.pcm_48k);
+            }
+            Ok(()) => {}
+            Err(e) => {
+                self.stats.inc_decode_err();
+                if let Some(suppressed) = self.decode_err_lim.record(Instant::now()) {
+                    let hex_prefix = format_hex_prefix(payload, 16);
+                    (self.log)(&format!(
+                        "AUDIO_RX_ERR: stream_type={} kind=decode codec={:?} payload_len={} hex_prefix={hex_prefix} err={e} suppressed={suppressed}",
+                        self.stype,
+                        self.spec.codec,
+                        payload.len()
+                    ));
+                }
+            }
+        }
+    }
+
+    fn conceal_missing(&mut self, missing: u16) {
+        if self.spec.codec == AudioCodecKind::Opus && (1..=3).contains(&missing) {
+            for _ in 0..missing {
+                if self.decoder.decode_plc(&mut self.pcm_raw) && !self.pcm_raw.is_empty() {
+                    self.resampler.process(&self.pcm_raw, &mut self.pcm_48k);
+                    self.mixer.push_pcm(self.lane, &self.pcm_48k);
+                }
+            }
+        } else if self.spec.codec == AudioCodecKind::AacLc && missing > 0 {
+            // Conceal up to `RTP_AAC_MAX_CONCEAL` (3) unrecovered AAC-LC packets with a
+            // smooth 64-sample fade-out -> silence so small RF losses preserve exact
+            // sample-clock timing and never slowly drain the Media ring!
+            let n_fill = missing.min(RTP_AAC_MAX_CONCEAL);
+            for _ in 0..n_fill {
+                synthesize_aac_concealment_pcm(
+                    self.last_decoded_lr.0,
+                    self.last_decoded_lr.1,
+                    self.spec.channels,
+                    self.aac_conceal_frames,
+                    &mut self.pcm_raw,
+                );
+                self.last_decoded_lr = (0, 0);
+                self.resampler.process(&self.pcm_raw, &mut self.pcm_48k);
+                self.mixer.push_pcm(self.lane, &self.pcm_48k);
+            }
+        }
+    }
+
+    fn apply_reorder_actions(&mut self, ctrl_sock: Option<&UdpSocket>, deltas: ReorderDeltas) {
+        self.stats.add_rtp_ooo(deltas.ooo);
+        self.stats.add_rtp_lost(deltas.lost);
+        for _ in 0..deltas.rtx_ok {
+            self.stats.inc_rtp_rtx_ok();
+        }
+        let mut actions = std::mem::take(&mut self.reorder_actions);
+        for action in actions.drain(..) {
+            match action {
+                ReorderAction::Deliver { payload, .. } => self.decode_and_push(&payload),
+                ReorderAction::SendRtx { first_seq, count } => {
+                    if self.send_rtx_req(ctrl_sock, first_seq, count) {
+                        self.stats.inc_rtp_rtx_tx();
+                    }
+                }
+                ReorderAction::LostGap { count, .. } => self.conceal_missing(count),
+            }
+        }
+        self.reorder_actions = actions;
+    }
+
+    fn record_decrypt_err(&mut self, raw_pkt: &[u8], from_rtx: bool) {
+        self.stats.inc_decrypt_err();
+        if let Some(suppressed) = self.decrypt_err_lim.record(Instant::now()) {
+            let hdr0 = raw_pkt.first().copied().unwrap_or(0);
+            let hdr1 = raw_pkt.get(1).copied().unwrap_or(0);
+            let pt = wire_packet_type_for_log(hdr1, from_rtx);
+            let hex_prefix = format_hex_prefix(raw_pkt, 16);
+            (self.log)(&format!(
+                "AUDIO_RX_ERR: stream_type={} kind=decrypt from_rtx={from_rtx} pkt_len={} hdr0=0x{hdr0:02x} pt=0x{pt:02x} hex_prefix={hex_prefix} suppressed={suppressed}",
+                self.stype,
+                raw_pkt.len(),
+            ));
+        }
+    }
+
+    fn process_decrypted_rtp(
+        &mut self,
+        ctrl_sock: Option<&UdpSocket>,
+        seq: u16,
+        payload: &[u8],
+        from_rtx: bool,
+    ) {
+        if self.use_reorder {
+            // Zero-allocation fast path for the 99.75% in-order packets.
+            if self.reorder.try_accept_in_order(seq, from_rtx) {
+                if from_rtx {
+                    self.stats.inc_rtp_rtx_ok();
+                }
+                self.decode_and_push(payload);
+            } else {
+                self.reorder_actions.clear();
+                let deltas = self.reorder.push_packet(
+                    seq,
+                    payload,
+                    from_rtx,
+                    mono_ms(),
+                    &mut self.reorder_actions,
+                );
+                self.apply_reorder_actions(ctrl_sock, deltas);
+            }
+            return;
+        }
+
+        // Low-latency zero-holdback path (`MainAudio 100`, `AltPrompt 101`, `Voice 100`):
+        // drop stale/duplicate/out-of-order packets without corrupting `last_seq`.
+        let Some(missing) = rtp_seq_advance(self.last_seq, seq) else {
+            if !from_rtx
+                && let Some(prev) = self.last_seq
+                && (seq.wrapping_sub(prev) as i16) < 0
+            {
+                self.stats.add_rtp_ooo(1);
+            }
+            return;
+        };
+        self.last_seq = Some(seq);
+        if from_rtx {
+            self.stats.inc_rtp_rtx_ok();
+        }
+        if missing > 0 {
+            self.stats.add_rtp_lost(u32::from(missing));
+            self.conceal_missing(missing);
+        }
+        self.decode_and_push(payload);
+    }
+
+    fn handle_data_rtp(&mut self, ctrl_sock: Option<&UdpSocket>, raw_pkt: &mut [u8]) {
+        let Some((_pt, seq, _ts, payload)) = decrypt_rtp_in_place(&self.rx_key, raw_pkt) else {
+            self.record_decrypt_err(raw_pkt, false);
+            return;
+        };
+        self.process_decrypted_rtp(ctrl_sock, seq, payload, false);
+    }
+
+    fn handle_ctrl_rtx(
+        &mut self,
+        ctrl_sock: &UdpSocket,
+        raw_rtcp: &mut [u8],
+        src_addr: SocketAddr,
+        ctrl_is_v6: bool,
+    ) {
+        let Some((_pt, seq, _ts, payload)) =
+            decrypt_rtcp_retransmit_in_place(&self.rx_key, raw_rtcp)
+        else {
+            self.record_decrypt_err(raw_rtcp, true);
+            return;
+        };
+        self.maybe_latch_peer_ctrl_addr(src_addr, ctrl_is_v6);
+        self.process_decrypted_rtp(Some(ctrl_sock), seq, payload, true);
+    }
+
+    fn drain_ctrl_socket(&mut self, cs: &UdpSocket, ctrl_buf: &mut [u8; 8192], ctrl_is_v6: bool) {
+        for _ in 0..16 {
+            match cs.recv_from(ctrl_buf) {
+                Ok((n, src_addr)) if n > 0 => {
+                    self.stats.inc_ctrl_rx();
+                    let hdr0 = ctrl_buf[0];
+                    let pt = ctrl_buf.get(1).copied().unwrap_or(0);
+                    if !self.logged.ctrl_rx_logged {
+                        self.logged.ctrl_rx_logged = true;
+                        let hex_prefix = format_hex_prefix(&ctrl_buf[..n], 16);
+                        (self.log)(&format!(
+                            "CARPLAY_AUDIO_CTRL_RX: stream_type={} len={n} hdr0=0x{hdr0:02x} pt=0x{pt:02x} hex_prefix={hex_prefix}",
+                            self.stype
+                        ));
+                    }
+                    if n >= 20 && (hdr0 >> 6) == 2 && pt == RTCP_PT_AUDIO_SYNC {
+                        self.maybe_latch_peer_ctrl_addr(src_addr, ctrl_is_v6);
+                    } else if n >= 4 + RTP_MIN_ENC_PACKET_LEN
+                        && (hdr0 >> 6) == 2
+                        && pt == RTCP_PT_RETRANSMIT_RESP
+                    {
+                        self.handle_ctrl_rtx(cs, &mut ctrl_buf[..n], src_addr, ctrl_is_v6);
+                    }
+                }
+                Ok(_) => break,
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::WouldBlock
+                            | io::ErrorKind::TimedOut
+                            | io::ErrorKind::Interrupted
+                    ) =>
+                {
+                    break;
+                }
+                Err(_) => break,
+            }
+        }
+    }
+
+    fn poll_reorder_timeouts(&mut self, ctrl_sock: Option<&UdpSocket>) {
+        if self.use_reorder && self.reorder.has_pending_gap() {
+            self.reorder_actions.clear();
+            let deltas = self
+                .reorder
+                .poll_timeouts(mono_ms(), &mut self.reorder_actions);
+            self.apply_reorder_actions(ctrl_sock, deltas);
+        }
+    }
+}
+
+fn elevate_audio_rx_priority() {
+    // Gently elevate audio RTP RX/decode thread priority on Linux if permitted
+    // (below ALSA mixer RT/nice -15, above normal background tasks).
+    #[cfg(target_os = "linux")]
+    // SAFETY: `setpriority(PRIO_PROCESS, 0, -12)` adjusts only the calling thread's nice value.
+    unsafe {
+        libc::setpriority(libc::PRIO_PROCESS, 0, -12);
+    }
+}
+
+pub(super) fn run_downlink_rx_loop<FLog: Fn(&str)>(params: RxThreadParams<FLog>) {
+    elevate_audio_rx_priority();
+
+    let decoder = match DownlinkDecoder::new(params.spec, params.spf) {
+        Ok(d) => d,
+        Err(e) => {
+            (params.log)(&format!(
+                "audio rx stream {} decoder init failed: {e}",
+                params.stype
+            ));
+            if !params.closed_notified.swap(true, Ordering::AcqRel) {
+                params.mixer.on_stream_closed(params.lane);
+            }
+            return;
+        }
+    };
+    let dec_rate = decoder.output_sample_rate(params.spec);
+    let mut worker = RtpRxWorker {
+        stype: params.stype,
+        spec: params.spec,
+        dec_rate,
+        lane: params.lane,
+        use_reorder: params.use_reorder,
+        rx_key: params.rx_key,
+        peer_ip: params.peer_ip,
+        peer_scope_id: params.peer_scope_id,
+        peer_ctrl_addr: params.peer_ctrl_addr,
+        mixer: params.mixer.clone(),
+        stats: params.stats,
+        log: params.log,
+        decoder,
+        resampler: Stereo48kResampler::new(dec_rate, params.spec.channels),
+        pcm_raw: Vec::with_capacity(4096),
+        pcm_48k: Vec::with_capacity(8192),
+        last_seq: None,
+        reorder: RtpReorderBuffer::new(),
+        reorder_actions: Vec::with_capacity(16),
+        last_decoded_lr: (0, 0),
+        ch_div: usize::from(params.spec.channels.max(1)),
+        aac_conceal_frames: if params.spf > 0 {
+            (params.spf as usize).clamp(120, 2_048)
+        } else {
+            1_024
+        },
+        logged: RxLogMilestones::default(),
+        decrypt_err_lim: AudioRxErrLimiter::new(AUDIO_RX_ERR_LOG_INTERVAL),
+        decode_err_lim: AudioRxErrLimiter::new(AUDIO_RX_ERR_LOG_INTERVAL),
+    };
+    let mut pkt_buf = [0u8; 8192];
+    let mut ctrl_buf = [0u8; 8192];
+
+    while !params.stop.load(Ordering::Relaxed) {
+        let mut pfds = [
+            libc::pollfd {
+                fd: params.sock.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: params
+                    .ctrl_sock
+                    .as_ref()
+                    .map(|s| s.as_raw_fd())
+                    .unwrap_or(-1),
+                events: libc::POLLIN,
+                revents: 0,
+            },
+        ];
+        let nfds: libc::nfds_t = if params.ctrl_sock.is_some() { 2 } else { 1 };
+        let poll_ms = if worker.use_reorder {
+            worker.reorder.poll_timeout_ms(mono_ms())
+        } else {
+            50
+        };
+        // SAFETY: `pfds` contains `nfds` (1 or 2) valid `pollfd` entries referencing live sockets.
+        let prc = unsafe { libc::poll(pfds.as_mut_ptr(), nfds, poll_ms) };
+        if prc < 0 {
+            continue;
+        }
+
+        if prc > 0 {
+            if let Some(ref cs) = params.ctrl_sock
+                && (pfds[1].revents & (libc::POLLIN | libc::POLLERR | libc::POLLHUP)) != 0
+            {
+                worker.drain_ctrl_socket(cs, &mut ctrl_buf, params.ctrl_sock_is_v6);
+            }
+
+            if (pfds[0].revents & (libc::POLLIN | libc::POLLERR | libc::POLLHUP)) != 0 {
+                match params.sock.recv(&mut pkt_buf) {
+                    Ok(n) => worker.handle_data_rtp(params.ctrl_sock.as_ref(), &mut pkt_buf[..n]),
+                    Err(e)
+                        if matches!(
+                            e.kind(),
+                            io::ErrorKind::WouldBlock
+                                | io::ErrorKind::TimedOut
+                                | io::ErrorKind::Interrupted
+                        ) => {}
+                    Err(e) => {
+                        if !params.stop.load(Ordering::Relaxed) {
+                            (worker.log)(&format!(
+                                "AUDIO_RX_ERR: stream_type={} kind=recv err={e}",
+                                params.stype
+                            ));
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+
+        // Always service MainHighAudio reorder holdback & 30 ms RTX retry timers, even
+        // when `poll(2)` returned 0 (idle/quiet gap)!
+        worker.poll_reorder_timeouts(params.ctrl_sock.as_ref());
+    }
+
+    if !params.closed_notified.swap(true, Ordering::AcqRel) {
+        params.mixer.on_stream_closed(params.lane);
+    }
+}

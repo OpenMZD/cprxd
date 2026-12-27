@@ -1,0 +1,290 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! Per-lane `Media` drift/de-click tracking and `AltPrompt` jitter-buffer / short-chime state.
+
+use super::ring::{LaneRing, MediaDeclickFade, MediaDriftResampler};
+use super::{
+    ALT_AUTO_UNDUCK_GRACE_MS, ALT_SHORT_CHIME_FLUSH_MS, ALT_STALL_WATCHDOG_MS, AudioRingStats,
+    MEDIA_DEPTH_EMA_ALPHA, MEDIA_DRIFT_FULL_SCALE_FRAMES, MEDIA_DRIFT_MAX_PPM, MediaLaneProfile,
+    frames_to_ms,
+};
+
+pub(super) struct MediaTrackState {
+    pub(super) open_streams: u32,
+    pub(super) profile: MediaLaneProfile,
+    pub(super) resampler: MediaDriftResampler,
+    depth_ema: Option<f64>,
+    pub(super) drift_ppm: i32,
+    pub(super) underruns: u32,
+    pub(super) win_min_frames: Option<usize>,
+    pub(super) win_max_frames: usize,
+    pub(super) last_sample: (i16, i16),
+    pub(super) declick_fade: MediaDeclickFade,
+}
+
+impl MediaTrackState {
+    pub(super) fn new(profile: MediaLaneProfile) -> Self {
+        Self {
+            open_streams: 0,
+            profile,
+            resampler: MediaDriftResampler::default(),
+            depth_ema: None,
+            drift_ppm: 0,
+            underruns: 0,
+            win_min_frames: None,
+            win_max_frames: 0,
+            last_sample: (0, 0),
+            declick_fade: MediaDeclickFade::Idle,
+        }
+    }
+
+    pub(super) fn reset_drift(&mut self) {
+        self.depth_ema = None;
+        self.drift_ppm = 0;
+    }
+
+    pub(super) fn clear_lane(&mut self, ring: &mut LaneRing) {
+        ring.clear();
+        self.resampler.reset();
+        self.last_sample = (0, 0);
+        self.declick_fade.cancel();
+        self.reset_drift();
+    }
+
+    pub(super) fn on_opened(
+        &mut self,
+        ring: &mut LaneRing,
+        media_profile: Option<MediaLaneProfile>,
+    ) {
+        self.open_streams += 1;
+        if let Some(profile) = media_profile {
+            self.profile = profile;
+            ring.set_prefill_frames(profile.prefill_frames());
+        }
+        if self.open_streams == 1 {
+            // Fresh 0 -> 1 Media stream reopen (e.g. 44.1 kHz <-> 48 kHz track switch):
+            // clear any stale tail from the closed track, reset resampler phase, and
+            // re-arm prefill priming so the new track accumulates its full jitter cushion
+            // (`prefill_frames`) before ALSA begins draining. If the prior track was
+            // actively draining non-zero audio, emit a 2 ms click-free fade-out to zero.
+            let was_draining = ring.primed || self.resampler.has_next();
+            ring.clear();
+            self.resampler.reset();
+            if was_draining {
+                self.declick_fade.arm(self.last_sample);
+            } else {
+                self.declick_fade.cancel();
+            }
+            self.reset_drift();
+            self.win_min_frames = None;
+            self.win_max_frames = 0;
+        }
+    }
+
+    pub(super) fn on_closed(&mut self) {
+        self.open_streams = self.open_streams.saturating_sub(1);
+        if self.open_streams == 0 {
+            self.reset_drift();
+        }
+    }
+
+    pub(super) fn ring_frames(&self, ring: &LaneRing) -> usize {
+        ring.len_frames() + usize::from(self.resampler.has_next())
+    }
+
+    pub(super) fn has_draining_or_fade(&self, ring: &LaneRing) -> bool {
+        ring.is_drainable() || self.resampler.has_next() || self.declick_fade.is_active()
+    }
+
+    /// Computes proportional micro-resampling ratio (`1.0 ± 0.001`) for the active `Media` stream
+    /// from its slow EMA-smoothed ring depth (`tau ≈ 5 s`) so crystal clock mismatch corrects
+    /// smoothly while `MainHighAudio (102)` `420 ms` burst sawtooths stay bit-exact `1.0000x`
+    /// inside the wide `±250 ms` deadband (`±40 ms` for `MainAudio (100)`).
+    pub(super) fn compute_drift_ratio(&mut self, ring: &LaneRing) -> f64 {
+        if self.open_streams == 0 || (!ring.is_drainable() && !self.resampler.has_next()) {
+            self.drift_ppm = 0;
+            return 1.0;
+        }
+        let depth = self.ring_frames(ring);
+        self.win_min_frames = Some(match self.win_min_frames {
+            Some(prev) => prev.min(depth),
+            None => depth,
+        });
+        self.win_max_frames = self.win_max_frames.max(depth);
+
+        let depth_f = depth as f64;
+        let ema = match self.depth_ema {
+            Some(prev) => prev + MEDIA_DEPTH_EMA_ALPHA * (depth_f - prev),
+            None => depth_f,
+        };
+        self.depth_ema = Some(ema);
+
+        let deadband = self.profile.deadband_frames();
+        let err = ema - (self.profile.target_frames() as f64);
+        let ppm_f = if err > deadband {
+            ((err - deadband) / MEDIA_DRIFT_FULL_SCALE_FRAMES * MEDIA_DRIFT_MAX_PPM)
+                .min(MEDIA_DRIFT_MAX_PPM)
+        } else if err < -deadband {
+            ((err + deadband) / MEDIA_DRIFT_FULL_SCALE_FRAMES * MEDIA_DRIFT_MAX_PPM)
+                .max(-MEDIA_DRIFT_MAX_PPM)
+        } else {
+            0.0
+        };
+        self.drift_ppm = ppm_f.round() as i32;
+        1.0 + (ppm_f * 1e-6)
+    }
+
+    pub(super) fn pop_frame(
+        &mut self,
+        ring: &mut LaneRing,
+        ratio: f64,
+        had_audio: &mut bool,
+    ) -> (i16, i16) {
+        if let Some((l, r)) = self.resampler.pop_frame(ring, ratio) {
+            self.declick_fade.cancel();
+            self.last_sample = (l, r);
+            *had_audio = true;
+            (l, r)
+        } else if let Some((fl, fr)) = self.declick_fade.next_sample() {
+            self.last_sample = (fl, fr);
+            *had_audio = true;
+            (fl, fr)
+        } else {
+            self.last_sample = (0, 0);
+            (0, 0)
+        }
+    }
+
+    pub(super) fn note_post_period(&mut self, ring: &LaneRing, was_primed: bool) {
+        // Count one Media underrun episode whenever an open, primed Media stream drains completely.
+        if self.open_streams > 0 && was_primed && !ring.primed && !self.resampler.has_next() {
+            self.underruns = self.underruns.saturating_add(1);
+            self.reset_drift();
+            self.win_min_frames = Some(0);
+        }
+    }
+}
+
+pub(super) struct AltPromptState {
+    pub(super) open_streams: u32,
+    pub(super) underruns: u32,
+    pub(super) win_max_frames: usize,
+    pub(super) forced_flush: bool,
+    pub(super) last_pkt_ms: Option<u64>,
+    pub(super) closed_at_ms: Option<u64>,
+}
+
+impl AltPromptState {
+    pub(super) fn new() -> Self {
+        Self {
+            open_streams: 0,
+            underruns: 0,
+            win_max_frames: 0,
+            forced_flush: false,
+            last_pkt_ms: None,
+            closed_at_ms: None,
+        }
+    }
+
+    pub(super) fn on_opened(&mut self) {
+        self.open_streams += 1;
+        self.closed_at_ms = None;
+        self.forced_flush = false;
+    }
+
+    pub(super) fn on_closed(&mut self, ring: &mut LaneRing, now_ms: u64) {
+        self.open_streams = self.open_streams.saturating_sub(1);
+        if self.open_streams == 0 {
+            // Force-prime any short (< 80 ms) chime or final prompt syllable on close so
+            // it always plays out completely.
+            ring.force_prime_if_nonempty();
+            if ring.is_empty() {
+                self.last_pkt_ms = None;
+                self.closed_at_ms = Some(now_ms);
+            }
+        }
+    }
+
+    pub(super) fn on_pushed(&mut self, ring: &LaneRing, now_ms: u64) {
+        self.win_max_frames = self.win_max_frames.max(ring.len_frames());
+        self.forced_flush = false;
+        self.last_pkt_ms = Some(now_ms);
+        self.closed_at_ms = None;
+    }
+
+    /// Force-primes a short `< 80 ms` `AltPrompt` alert chime if no follow-up packet has arrived
+    /// within `ALT_SHORT_CHIME_FLUSH_MS` so short chimes play out completely even when the stream
+    /// stays open.
+    pub(super) fn maybe_flush_short_chime(&mut self, ring: &mut LaneRing, now_ms: u64) {
+        if !ring.primed
+            && !ring.is_empty()
+            && self
+                .last_pkt_ms
+                .is_some_and(|t| now_ms.saturating_sub(t) >= ALT_SHORT_CHIME_FLUSH_MS)
+        {
+            ring.force_prime_if_nonempty();
+            self.forced_flush = true;
+        }
+    }
+
+    pub(super) fn is_live(&self, ring: &LaneRing, now_ms: u64) -> bool {
+        let recent = self
+            .last_pkt_ms
+            .is_some_and(|t| now_ms.saturating_sub(t) <= ALT_STALL_WATCHDOG_MS);
+        recent && (self.open_streams > 0 || !ring.is_empty())
+    }
+
+    pub(super) fn auto_unduck_due(&self, ring: &LaneRing, now_ms: u64) -> bool {
+        self.open_streams == 0
+            && ring.is_empty()
+            && self
+                .closed_at_ms
+                .is_some_and(|t| now_ms.saturating_sub(t) >= ALT_AUTO_UNDUCK_GRACE_MS)
+    }
+
+    pub(super) fn note_post_period(&mut self, ring: &LaneRing, was_primed: bool, now_ms: u64) {
+        // Count one AltPrompt underrun episode whenever an open, primed AltPrompt stream starves
+        // mid-prompt (ignoring intentional short-chime 80 ms flushes and clean close drains).
+        if was_primed && !ring.primed {
+            if self.open_streams > 0 && !self.forced_flush {
+                self.underruns = self.underruns.saturating_add(1);
+            }
+            self.forced_flush = false;
+        }
+
+        // Once a closed AltPrompt finishes draining its final buffered syllable, mark close time
+        // so AltAudioState clears cleanly and the 500 ms auto-unduck grace timer starts.
+        if self.open_streams == 0
+            && ring.is_empty()
+            && self.closed_at_ms.is_none()
+            && self.last_pkt_ms.is_some()
+        {
+            self.last_pkt_ms = None;
+            self.closed_at_ms = Some(now_ms);
+        }
+    }
+}
+
+pub(super) fn build_ring_stats_snapshot(
+    media_ring: &LaneRing,
+    alt_ring: &LaneRing,
+    media: &MediaTrackState,
+    alt: &AltPromptState,
+) -> AudioRingStats {
+    let cur = media.ring_frames(media_ring);
+    let min_f = media.win_min_frames.unwrap_or(cur);
+    let max_f = media.win_max_frames.max(cur);
+    let alt_max_f = alt.win_max_frames.max(alt_ring.len_frames());
+    AudioRingStats {
+        media_open: media.open_streams > 0,
+        alt_open: alt.open_streams > 0,
+        media_ring_ms: frames_to_ms(cur),
+        media_min_ms: frames_to_ms(min_f),
+        media_max_ms: frames_to_ms(max_f),
+        media_target_ms: frames_to_ms(media.profile.target_frames()),
+        media_drift_ppm: media.drift_ppm,
+        media_underruns: media.underruns,
+        media_trims: u32::try_from(media_ring.trim_count).unwrap_or(u32::MAX),
+        alt_underruns: alt.underruns,
+        alt_max_ms: frames_to_ms(alt_max_f),
+    }
+}

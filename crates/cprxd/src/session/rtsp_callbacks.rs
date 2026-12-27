@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! `cprx-rtsp` server callbacks bridging RTSP lifecycle, Screen/Audio streams, Modes, and Wi-Fi iAP2.
 
+use super::hid_sink::DaemonScreenCallbacks;
 use super::{SharedRuntimeState, format_wire_modes_summary};
 use crate::ipc::{
     CallDirection, CallStatus, CarPlayCallState, CarPlayManeuverType, CarPlayRouteGuidance,
@@ -498,65 +499,11 @@ impl RtspCallbacks for DaemonRtspCallbacks {
             vpu_stream_sock: self.state.cfg.vpu_stream_sock.clone(),
             screen_rcvbuf: self.state.cfg.screen_rcvbuf,
         };
-        let state_kf = Arc::clone(&self.state);
-        let state_idr = Arc::clone(&self.state);
-        let state_cad = Arc::clone(&self.state);
-        let state_act = Arc::clone(&self.state);
         let (port, handle) = spawn_screen_receiver(
             scfg,
             Arc::clone(&self.state.pll),
-            |mode| {
-                log::emit_boot_stage("vpu_client_attach", Some(mode));
-                cprx_life!("VPU_ATTACHED", "mode={mode}");
-            },
-            |accepted| {
-                cprx_life!("SCREEN_ACCEPTED", "{accepted}");
-            },
-            move |idr_bytes| {
-                log::emit_boot_stage("screen_first_idr", Some(&format!("{idr_bytes}B")));
-                log::emit_boot_stage("first_idr", Some("screen"));
-                cprx_life!("SCREEN_FIRST_IDR", "bytes={idr_bytes}");
-                if state_idr.cfg.wifi_iap2 {
-                    state_idr.session_ctl.start_wifi_iap2();
-                }
-            },
-            move |is_early, cadence| {
-                let tag = if is_early {
-                    "SCREEN_CADENCE_EARLY"
-                } else {
-                    "SCREEN_CADENCE"
-                };
-                let (kplv_rx, ts_rx) = state_cad
-                    .session_ctl
-                    .liveness_snapshot()
-                    .map(|s| (s.keepalive_rx, s.timesync_rx))
-                    .unwrap_or((0, 0));
-                if let Some((avg_us, max_us)) = state_cad.session_ctl.take_timesync_rtt_window() {
-                    let avg_t = avg_us / 100;
-                    let max_t = max_us / 100;
-                    cprx_life!(
-                        tag,
-                        "{cadence} kplv_rx={kplv_rx} ts_rx={ts_rx} ts_rtt_ms={}.{} ts_rtt_max_ms={}.{}",
-                        avg_t / 10,
-                        avg_t % 10,
-                        max_t / 10,
-                        max_t % 10
-                    );
-                } else {
-                    cprx_life!(tag, "{cadence} kplv_rx={kplv_rx} ts_rx={ts_rx}");
-                }
-            },
-            move || {
-                state_kf.request_keyframe();
-            },
-            move || {
-                state_act.session_ctl.record_screen_activity();
-            },
-            |reason| {
-                cprx_life!("SCREEN_CLOSED", "reason={reason}");
-            },
-            |err| {
-                cprx_err!("SCREEN_ERROR: {err}");
+            DaemonScreenCallbacks {
+                state: Arc::clone(&self.state),
             },
         )?;
         if let Ok(mut g) = self.state.screen_handle.lock() {

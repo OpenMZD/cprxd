@@ -38,34 +38,6 @@
     "crates/cprx-iap2/src/rfcomm_runner.rs": {
       "max_test_loc": 524
     },
-    "crates/cprx-media/src/aec.rs": {
-      "max_prod_loc": 855,
-      "max_test_loc": 403
-    },
-    "crates/cprx-media/src/alsa.rs": {
-      "max_prod_loc": 775,
-      "max_test_loc": 360
-    },
-    "crates/cprx-media/src/codecs.rs": {
-      "max_prod_loc": 643,
-      "max_test_loc": 269
-    },
-    "crates/cprx-media/src/mixer.rs": {
-      "max_prod_loc": 1622,
-      "max_test_loc": 1285
-    },
-    "crates/cprx-media/src/rtp_audio.rs": {
-      "max_prod_loc": 1342,
-      "max_test_loc": 1404
-    },
-    "crates/cprx-media/src/rtp_reorder.rs": {
-      "max_prod_loc": 578,
-      "max_test_loc": 510
-    },
-    "crates/cprx-media/src/screen.rs": {
-      "max_prod_loc": 1197,
-      "max_test_loc": 541
-    },
     "crates/cprx-mfi/src/lib.rs": {
       "max_prod_loc": 1161,
       "max_test_loc": 733
@@ -100,7 +72,7 @@
       "max_prod_loc": 2159
     },
     "crates/cprxd/src/session/rtsp_callbacks.rs": {
-      "max_prod_loc": 1025
+      "max_prod_loc": 972
     },
     "crates/cprxd/src/session/tests.rs": {
       "max_test_loc": 3859
@@ -149,42 +121,6 @@
     "crates/cprx-iap2/src/rfcomm_runner.rs": {
       "too_many_lines": 3,
       "undocumented_unsafe_blocks": 3
-    },
-    "crates/cprx-media/src/aec.rs": {
-      "cognitive_complexity": 1,
-      "too_many_lines": 1
-    },
-    "crates/cprx-media/src/alsa.rs": {
-      "undocumented_unsafe_blocks": 7
-    },
-    "crates/cprx-media/src/codecs.rs": {
-      "cognitive_complexity": 1,
-      "too_many_lines": 1,
-      "undocumented_unsafe_blocks": 2
-    },
-    "crates/cprx-media/src/mixer.rs": {
-      "cognitive_complexity": 3,
-      "struct_excessive_bools": 1,
-      "too_many_lines": 2,
-      "undocumented_unsafe_blocks": 2,
-      "unwrap_used": 2
-    },
-    "crates/cprx-media/src/rtp_audio.rs": {
-      "struct_excessive_bools": 1,
-      "too_many_arguments": 2,
-      "too_many_lines": 6,
-      "undocumented_unsafe_blocks": 4
-    },
-    "crates/cprx-media/src/rtp_reorder.rs": {
-      "cognitive_complexity": 1,
-      "too_many_lines": 3
-    },
-    "crates/cprx-media/src/screen.rs": {
-      "cognitive_complexity": 1,
-      "too_many_arguments": 2,
-      "too_many_lines": 1,
-      "undocumented_unsafe_blocks": 11,
-      "unwrap_used": 1
     },
     "crates/cprx-mfi/src/lib.rs": {
       "cognitive_complexity": 1,

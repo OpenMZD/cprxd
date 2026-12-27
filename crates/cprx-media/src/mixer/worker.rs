@@ -1,0 +1,260 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! Background `cprx-alsa-mix` real-time worker loop, XRUN rate-limiting, and ring stats polling.
+
+use super::core::MixerCore;
+use super::engine::MixerCallbacks;
+use super::{
+    AudioRingStats, MixerEdgeEvents, PERIOD_FRAMES, RING_STATS_ALERT_INTERVAL,
+    RING_STATS_LOG_INTERVAL, XRUN_LOG_INTERVAL,
+};
+use crate::aec::AecRefRing;
+use crate::alsa::StereoPlaybackSink;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
+
+pub(super) struct RingStatsTracker {
+    was_media_open: bool,
+    last_periodic: Option<Instant>,
+    last_alert: Option<Instant>,
+    last_logged_underruns: u32,
+    last_logged_trims: u32,
+    last_logged_alt_underruns: u32,
+}
+
+impl RingStatsTracker {
+    pub(super) fn new() -> Self {
+        Self {
+            was_media_open: false,
+            last_periodic: None,
+            last_alert: None,
+            last_logged_underruns: 0,
+            last_logged_trims: 0,
+            last_logged_alt_underruns: 0,
+        }
+    }
+
+    fn poll(&mut self, core: &mut MixerCore, now_i: Instant) -> Option<AudioRingStats> {
+        let snap = core.ring_stats_snapshot();
+        let media_alert = snap.media_underruns > self.last_logged_underruns
+            || snap.media_trims > self.last_logged_trims;
+        let alt_alert = snap.alt_underruns > self.last_logged_alt_underruns;
+        let alert_due = (media_alert || alt_alert)
+            && self
+                .last_alert
+                .is_none_or(|t| now_i.saturating_duration_since(t) >= RING_STATS_ALERT_INTERVAL);
+        let periodic_due = if snap.media_open {
+            if !self.was_media_open {
+                self.was_media_open = true;
+                self.last_periodic = Some(now_i);
+            }
+            self.last_periodic
+                .is_some_and(|t| now_i.saturating_duration_since(t) >= RING_STATS_LOG_INTERVAL)
+        } else {
+            self.was_media_open = false;
+            false
+        };
+        if !(alert_due || periodic_due) {
+            return None;
+        }
+        let win = core.take_ring_stats_window();
+        if snap.media_open {
+            self.last_periodic = Some(now_i);
+        }
+        if alert_due {
+            self.last_alert = Some(now_i);
+        }
+        self.last_logged_underruns = win.media_underruns;
+        self.last_logged_trims = win.media_trims;
+        self.last_logged_alt_underruns = win.alt_underruns;
+        Some(win)
+    }
+}
+
+pub(super) struct MixerWorker<S: StereoPlaybackSink> {
+    pub(super) core: Arc<Mutex<MixerCore>>,
+    pub(super) wake: Arc<Condvar>,
+    pub(super) cb: Arc<dyn MixerCallbacks>,
+    pub(super) flush_pending: Arc<AtomicBool>,
+    pub(super) alsa_xruns: Arc<AtomicU32>,
+    pub(super) aec_ref: Arc<AecRefRing>,
+    pub(super) stop: Arc<AtomicBool>,
+    pub(super) sink: S,
+    pub(super) open_err_logged: bool,
+    pub(super) was_open: bool,
+    pub(super) last_xrun_log: Option<Instant>,
+    pub(super) suppressed_xruns: u32,
+    pub(super) ring_stats: RingStatsTracker,
+}
+
+impl<S: StereoPlaybackSink> MixerWorker<S> {
+    fn drain_xruns(&mut self) {
+        let delta = self.sink.take_xrun_count();
+        if delta == 0 {
+            return;
+        }
+        let total = self
+            .alsa_xruns
+            .fetch_add(delta, Ordering::Relaxed)
+            .saturating_add(delta);
+        let now_i = Instant::now();
+        if self
+            .last_xrun_log
+            .is_none_or(|t| now_i.saturating_duration_since(t) >= XRUN_LOG_INTERVAL)
+        {
+            let suppressed = std::mem::take(&mut self.suppressed_xruns);
+            self.last_xrun_log = Some(now_i);
+            self.cb.on_alsa_xrun(delta, total, suppressed);
+        } else {
+            self.suppressed_xruns = self.suppressed_xruns.saturating_add(delta);
+        }
+    }
+
+    fn backoff_on_write_error(&self) {
+        let backoff_start = Instant::now();
+        let backoff_dur = Duration::from_millis(25);
+        if let Ok(mut guard) = self.core.lock() {
+            while !self.stop.load(Ordering::Acquire) {
+                let rem = backoff_dur.saturating_sub(backoff_start.elapsed());
+                if rem.is_zero() {
+                    break;
+                }
+                let Ok((next_g, _)) = self.wake.wait_timeout(guard, rem) else {
+                    break;
+                };
+                guard = next_g;
+            }
+        }
+    }
+
+    fn write_period_or_close(&mut self, period_buf: &[i16], should_close: bool) -> bool {
+        if should_close {
+            self.sink.close();
+            self.drain_xruns();
+            self.was_open = false;
+            self.open_err_logged = false;
+            return true;
+        }
+        if let Err(e) = self.sink.write_frames(period_buf) {
+            if !self.open_err_logged {
+                self.cb.on_audio_error(&format!("ALSA playback error: {e}"));
+                self.open_err_logged = true;
+            }
+            self.sink.close();
+            self.drain_xruns();
+            self.was_open = false;
+            self.backoff_on_write_error();
+            return false;
+        }
+        self.aec_ref.push_stereo_48k_if_active(period_buf);
+        self.open_err_logged = false;
+        let is_open_now = self.sink.is_open();
+        if !self.was_open
+            && is_open_now
+            && let Some(info) = self.sink.stream_info()
+        {
+            self.cb.on_alsa_opened(info);
+        }
+        self.was_open = is_open_now;
+        self.drain_xruns();
+        false
+    }
+
+    pub(super) fn run(mut self, rt_sched_fifo: &AtomicBool) {
+        elevate_mixer_thread_priority(rt_sched_fifo);
+        let mut period_buf = [0i16; PERIOD_FRAMES * 2];
+
+        while !self.stop.load(Ordering::Acquire) {
+            let now = mono_ms();
+            if self.flush_pending.swap(false, Ordering::AcqRel) {
+                let can_drop = self
+                    .core
+                    .lock()
+                    .map(|mut c| c.flush_media())
+                    .unwrap_or(false);
+                if can_drop {
+                    self.sink.drop_and_prepare();
+                }
+            }
+
+            let (had_audio, should_close, edges, ring_emit) = {
+                let Ok(mut c) = self.core.lock() else {
+                    break;
+                };
+                let (had, ed) = c.mix_period(&mut period_buf, now);
+                let idle = c.should_close_idle(now);
+                let emit = self.ring_stats.poll(&mut c, Instant::now());
+                (had, idle, ed, emit)
+            };
+            dispatch_edges(&*self.cb, edges);
+            if let Some(stats) = ring_emit {
+                self.cb.on_audio_ring_stats(stats);
+            }
+
+            let park_idle = if had_audio || self.sink.is_open() {
+                self.write_period_or_close(&period_buf, should_close)
+            } else {
+                true
+            };
+
+            if park_idle
+                && let Ok(guard) = self.core.lock()
+                && !self.stop.load(Ordering::Acquire)
+                && !self.flush_pending.load(Ordering::Acquire)
+                && !guard.has_drainable_audio()
+            {
+                let wait_dur = guard
+                    .next_idle_wait(mono_ms())
+                    .unwrap_or(Duration::from_millis(500));
+                let _ = self.wake.wait_timeout(guard, wait_dur);
+            }
+        }
+        self.sink.close();
+        self.drain_xruns();
+    }
+}
+
+fn elevate_mixer_thread_priority(rt_sched_fifo: &AtomicBool) {
+    // Attempt real-time SCHED_FIFO (prio 50) on Linux for rock-solid 10 ms ALSA pacing;
+    // cleanly fall back to nice -15 when CAP_SYS_NICE is unavailable.
+    #[cfg(target_os = "linux")]
+    {
+        // SAFETY: `libc::sched_param` is a plain-old-data C struct where all-zero bits are valid,
+        // `pthread_self()` returns the current thread ID, and `setpriority(PRIO_PROCESS, 0, -15)`
+        // targets only the calling thread/process with valid arguments.
+        unsafe {
+            let mut param: libc::sched_param = std::mem::zeroed();
+            param.sched_priority = 50;
+            if libc::pthread_setschedparam(libc::pthread_self(), libc::SCHED_FIFO, &param) == 0 {
+                rt_sched_fifo.store(true, Ordering::Release);
+            } else {
+                libc::setpriority(libc::PRIO_PROCESS, 0, -15);
+            }
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = rt_sched_fifo;
+}
+
+pub(super) fn dispatch_edges(cb: &dyn MixerCallbacks, edges: MixerEdgeEvents) {
+    if let Some(a) = edges.alt_audio_state {
+        cb.on_alt_audio_state(a);
+    }
+    if let Some(s) = edges.nav_split_state {
+        cb.on_nav_split_state(s);
+    }
+}
+
+pub(super) fn mono_ms() -> u64 {
+    let mut ts = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: `ts` is a valid stack-allocated `libc::timespec` writable by `clock_gettime`.
+    if unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) } == 0 && ts.tv_sec >= 0 {
+        return (ts.tv_sec as u64)
+            .saturating_mul(1_000)
+            .saturating_add((ts.tv_nsec.max(0) as u64) / 1_000_000);
+    }
+    0
+}

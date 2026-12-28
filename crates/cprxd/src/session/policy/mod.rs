@@ -71,6 +71,15 @@ impl SuppressedPeer {
             }
     }
 
+    fn conflicts_with_identity(&self, bt_mac: Option<&str>, controller_id: Option<&str>) -> bool {
+        let mac_conflict = matches!((self.bt_mac.as_deref(), bt_mac), (Some(a), Some(b)) if a != b);
+        let cid_conflict = matches!(
+            (self.controller_id.as_deref(), controller_id),
+            (Some(a), Some(b)) if !a.eq_ignore_ascii_case(b)
+        );
+        mac_conflict || cid_conflict
+    }
+
     pub(super) fn is_active_at(&self, now: Instant) -> bool {
         match self.kind {
             SuppressionKind::Forgotten => true,
@@ -264,10 +273,31 @@ impl ConnectionPolicyInner {
         if norm_mac.is_none() && controller_id.is_none() && norm_ip.is_none() {
             return;
         }
-        if let Some(existing) = self.suppressed_peers.iter_mut().find(|p| {
-            p.matches_mac_or_cid(norm_mac.as_deref(), controller_id.as_deref())
-                || norm_ip.is_some_and(|ip| p.peer_ips.contains(&ip))
-        }) {
+        let match_idx = self
+            .suppressed_peers
+            .iter()
+            .position(|p| p.matches_mac_or_cid(norm_mac.as_deref(), controller_id.as_deref()))
+            .or_else(|| {
+                norm_ip.and_then(|ip| {
+                    self.suppressed_peers.iter().position(|p| {
+                        p.peer_ips.contains(&ip)
+                            && !p.conflicts_with_identity(
+                                norm_mac.as_deref(),
+                                controller_id.as_deref(),
+                            )
+                    })
+                })
+            });
+        // Strip a recycled DHCP IP from any other peer before attaching it to this peer.
+        if let Some(ip) = norm_ip {
+            for (idx, p) in self.suppressed_peers.iter_mut().enumerate() {
+                if Some(idx) != match_idx {
+                    p.peer_ips.retain(|&existing_ip| existing_ip != ip);
+                }
+            }
+        }
+        if let Some(idx) = match_idx {
+            let existing = &mut self.suppressed_peers[idx];
             if norm_mac.is_some() {
                 existing.bt_mac = norm_mac;
             }

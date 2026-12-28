@@ -24,8 +24,7 @@ pub use peers::{BtPeerRecord, ForgetMatchSource, ForgetPeerOutcome};
 use crate::HapError;
 use ed25519_dalek::{SigningKey, VerifyingKey};
 use format::{
-    PKCS8_V2_ED25519_LEN, ParsedStoreData, parse_homekit_bin, parse_json, serialize_homekit_bin,
-    serialize_json,
+    ParsedStoreData, parse_raw_store, serialize_homekit_bin, serialize_json, sha256_bytes,
 };
 use migrate::unlink_legacy_regular_file;
 use serde::{Deserialize, Serialize};
@@ -75,6 +74,7 @@ pub struct PairingStore {
     migration_pending: bool,
     pending_legacy_cleanup: Vec<PathBuf>,
     last_cleanup_removed: usize,
+    last_disk_sha256: Option<[u8; 32]>,
 }
 
 impl fmt::Debug for PairingStore {
@@ -111,6 +111,31 @@ fn refuse_non_regular_if_present(path: &Path) -> io::Result<()> {
     }
 }
 
+fn read_store_bytes(path: &Path) -> Result<Vec<u8>, HapError> {
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    opts.custom_flags(libc::O_NOFOLLOW);
+    let file = opts.open(path)?;
+    let meta = file.metadata()?;
+    if !meta.file_type().is_file() {
+        return Err(HapError::InvalidFormat(
+            "key file is not a regular file".into(),
+        ));
+    }
+    if meta.len() > MAX_KEY_FILE_BYTES as u64 {
+        return Err(HapError::InvalidFormat("key file exceeds 64 KiB".into()));
+    }
+    let mut raw = Vec::with_capacity((meta.len() as usize).min(MAX_KEY_FILE_BYTES));
+    file.take((MAX_KEY_FILE_BYTES as u64) + 1)
+        .read_to_end(&mut raw)?;
+    if raw.len() > MAX_KEY_FILE_BYTES {
+        raw.zeroize();
+        return Err(HapError::InvalidFormat("key file exceeds 64 KiB".into()));
+    }
+    Ok(raw)
+}
+
 /// Returns `true` iff `err` is an `EROFS` read-only filesystem error.
 pub fn is_read_only_fs_error(err: &HapError) -> bool {
     #[cfg(unix)]
@@ -125,7 +150,7 @@ pub fn is_read_only_fs_error(err: &HapError) -> bool {
 }
 
 impl PairingStore {
-    fn from_parsed(path: &Path, parsed: ParsedStoreData) -> Self {
+    fn from_parsed(path: &Path, parsed: ParsedStoreData, disk_sha256: [u8; 32]) -> Self {
         Self {
             path: path.to_path_buf(),
             format: parsed.format,
@@ -139,6 +164,7 @@ impl PairingStore {
             migration_pending: false,
             pending_legacy_cleanup: Vec::new(),
             last_cleanup_removed: 0,
+            last_disk_sha256: Some(disk_sha256),
         }
     }
 
@@ -166,14 +192,14 @@ impl PairingStore {
                     let mut backup = path.as_os_str().to_os_string();
                     backup.push(".corrupt");
                     let _ = fs::rename(path, PathBuf::from(backup));
-                    let store = Self::generate_fresh(path.to_path_buf())?;
-                    store.save()?;
+                    let mut store = Self::generate_fresh(path.to_path_buf())?;
+                    store.last_disk_sha256 = Some(store.save_returning_sha256()?);
                     Ok(store)
                 }
             },
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                let store = Self::generate_fresh(path.to_path_buf())?;
-                store.save()?;
+                let mut store = Self::generate_fresh(path.to_path_buf())?;
+                store.last_disk_sha256 = Some(store.save_returning_sha256()?);
                 Ok(store)
             }
             Err(e) => Err(HapError::Io(e)),
@@ -182,37 +208,11 @@ impl PairingStore {
 
     /// Auto-detects format by peeking first byte: `'{'` -> JSON, `0x53` -> binary `homekit.bin`.
     pub fn load_existing(path: &Path) -> Result<Self, HapError> {
-        let mut opts = OpenOptions::new();
-        opts.read(true);
-        #[cfg(unix)]
-        opts.custom_flags(libc::O_NOFOLLOW);
-        let file = opts.open(path)?;
-        let meta = file.metadata()?;
-        if !meta.file_type().is_file() {
-            return Err(HapError::InvalidFormat(
-                "key file is not a regular file".into(),
-            ));
-        }
-        if meta.len() > MAX_KEY_FILE_BYTES as u64 {
-            return Err(HapError::InvalidFormat("key file exceeds 64 KiB".into()));
-        }
-        let mut raw = Vec::with_capacity((meta.len() as usize).min(MAX_KEY_FILE_BYTES));
-        file.take((MAX_KEY_FILE_BYTES as u64) + 1)
-            .read_to_end(&mut raw)?;
-        if raw.len() > MAX_KEY_FILE_BYTES {
-            raw.zeroize();
-            return Err(HapError::InvalidFormat("key file exceeds 64 KiB".into()));
-        }
-        let first_non_ws = raw.iter().copied().find(|b| !b.is_ascii_whitespace());
-        let parsed = match first_non_ws {
-            Some(b'{') => parse_json(&raw),
-            _ if raw.first() == Some(&PKCS8_V2_ED25519_LEN) => parse_homekit_bin(&raw),
-            _ => Err(HapError::InvalidFormat(
-                "unrecognized pairing store header (expected '{' JSON or 0x53 homekit.bin)".into(),
-            )),
-        };
+        let mut raw = read_store_bytes(path)?;
+        let disk_sha256 = sha256_bytes(&raw);
+        let parsed = parse_raw_store(&raw);
         raw.zeroize();
-        parsed.map(|data| Self::from_parsed(path, data))
+        parsed.map(|data| Self::from_parsed(path, data, disk_sha256))
     }
 
     pub fn generate_fresh(path: PathBuf) -> Result<Self, HapError> {
@@ -237,6 +237,7 @@ impl PairingStore {
             migration_pending: false,
             pending_legacy_cleanup: Vec::new(),
             last_cleanup_removed: 0,
+            last_disk_sha256: None,
         })
     }
 
@@ -342,29 +343,37 @@ impl PairingStore {
     }
 
     /// Re-synchronizes in-memory pairing state with disk so an external `ClearAllPairings`
-    /// (removing `homekit.bin` on disk) takes effect immediately without restarting `cprxd`
-    /// and never resurrects deleted controllers on the next `upsert_controller`.
+    /// (removing `homekit.bin` on disk) or external file edit takes effect immediately without
+    /// restarting `cprxd` and never resurrects externally deleted controllers.
     ///
-    /// Preserves unflushed in-memory BT metadata / migration state when early-boot read-only
-    /// storage still holds the unchanged pre-migration file.
+    /// Skips reloading whenever on-disk raw bytes still match our last loaded/saved SHA-256
+    /// fingerprint, preserving unflushed early-boot `EROFS` mutations (`dirty`,
+    /// `migration_pending`) and remaining `pending_legacy_cleanup` entries.
     pub fn sync_from_disk(&mut self) {
-        if !self.path.exists() {
-            self.controllers.clear();
-            self.bt_peers.clear();
-            self.last_bt_mac = None;
-            self.dirty = false;
-            self.migration_pending = false;
-            self.pending_legacy_cleanup.clear();
-            return;
-        }
-        if let Ok(disk) = Self::load_existing(&self.path) {
-            if (self.dirty || self.migration_pending)
-                && disk.device_id == self.device_id
-                && disk.public_key == self.public_key
-                && disk.controllers == self.controllers
-            {
+        let mut raw = match read_store_bytes(&self.path) {
+            Ok(bytes) => bytes,
+            Err(HapError::Io(e)) if e.kind() == io::ErrorKind::NotFound => {
+                if self.last_disk_sha256.is_some() || (!self.dirty && !self.migration_pending) {
+                    self.controllers.clear();
+                    self.bt_peers.clear();
+                    self.last_bt_mac = None;
+                    self.dirty = false;
+                    self.migration_pending = false;
+                    self.pending_legacy_cleanup.clear();
+                    self.last_disk_sha256 = None;
+                }
                 return;
             }
+            Err(_) => return,
+        };
+        let disk_sha256 = sha256_bytes(&raw);
+        if self.last_disk_sha256 == Some(disk_sha256) {
+            raw.zeroize();
+            return;
+        }
+        let parsed = parse_raw_store(&raw);
+        raw.zeroize();
+        if let Ok(disk) = parsed {
             self.format = disk.format;
             self.device_id = disk.device_id;
             self.seed = disk.seed;
@@ -375,6 +384,7 @@ impl PairingStore {
             self.dirty = false;
             self.migration_pending = false;
             self.pending_legacy_cleanup.clear();
+            self.last_disk_sha256 = Some(disk_sha256);
         }
     }
 
@@ -409,10 +419,14 @@ impl PairingStore {
     }
 
     pub(super) fn save_and_finalize(&mut self) -> Result<(), HapError> {
-        if let Err(e) = self.save() {
-            self.dirty = true;
-            return Err(e);
-        }
+        let saved_sha256 = match self.save_returning_sha256() {
+            Ok(hash) => hash,
+            Err(e) => {
+                self.dirty = true;
+                return Err(e);
+            }
+        };
+        self.last_disk_sha256 = Some(saved_sha256);
         self.dirty = false;
         self.migration_pending = false;
         let _ = self.cleanup_pending_legacy_files();
@@ -421,6 +435,10 @@ impl PairingStore {
 
     /// Atomic durable persistence preserving format: serialize -> `.tmp` (`0600`) -> `fsync` -> `rename` -> dir `fsync`.
     pub fn save(&self) -> Result<(), HapError> {
+        self.save_returning_sha256().map(|_| ())
+    }
+
+    fn save_returning_sha256(&self) -> Result<[u8; 32], HapError> {
         refuse_non_regular_if_present(&self.path)?;
         if let Some(parent) = self.path.parent()
             && !parent.as_os_str().is_empty()
@@ -444,6 +462,7 @@ impl PairingStore {
                 &self.bt_peers,
             )?,
         };
+        let payload_sha256 = sha256_bytes(&payload);
 
         let mut tmp_os = self.path.as_os_str().to_os_string();
         tmp_os.push(".tmp");
@@ -474,6 +493,6 @@ impl PairingStore {
         {
             let _ = dir.sync_all();
         }
-        Ok(())
+        Ok(payload_sha256)
     }
 }

@@ -399,3 +399,21 @@ fn hex_nibble(c: u8) -> Result<u8, HapError> {
         _ => Err(HapError::InvalidFormat("non-hex character".into())),
     }
 }
+
+pub(super) fn sha256_bytes(raw: &[u8]) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    hasher.update(raw);
+    hasher.finalize().into()
+}
+
+pub(super) fn parse_raw_store(raw: &[u8]) -> Result<ParsedStoreData, HapError> {
+    let first_non_ws = raw.iter().copied().find(|b| !b.is_ascii_whitespace());
+    match first_non_ws {
+        Some(b'{') => parse_json(raw),
+        _ if raw.first() == Some(&PKCS8_V2_ED25519_LEN) => parse_homekit_bin(raw),
+        _ => Err(HapError::InvalidFormat(
+            "unrecognized pairing store header (expected '{' JSON or 0x53 homekit.bin)".into(),
+        )),
+    }
+}

@@ -332,3 +332,121 @@ fn early_pairing_exit_keeps_displaced_phone_suppressed_until_explicit_connect_or
     policy.begin_connect(t_late, None, None, &stop);
     assert!(policy.on_device_connected(Some(phone_a), t_late, false));
 }
+
+#[test]
+fn disconnect_session_arms_and_preserves_user_disconnect_when_pairing_lacks_hold() {
+    let stop = AtomicBool::new(false);
+    let policy = ConnectionPolicy::new(true);
+    let t0 = Instant::now();
+    let phone_a = "02:AA:BB:CC:DD:01";
+    let phone_b = "02:AA:BB:CC:DD:02";
+
+    // 1) External adapter discoverable (no PairingWindow hold): DisconnectSession MUST arm
+    //    UserDisconnected and repeated DisconnectSession MUST NOT downgrade it to Open.
+    policy.set_adapter_pairing(true, &stop);
+    assert!(policy.on_disconnect_session(t0, Some(phone_a.into()), None, None, false));
+    assert!(policy.is_user_disconnected());
+    assert!(policy.is_paging_suppressed(t0));
+    assert!(policy.on_disconnect_session(
+        t0 + Duration::from_secs(1),
+        Some(phone_a.into()),
+        None,
+        None,
+        false,
+    ));
+    assert!(policy.is_user_disconnected());
+    policy.set_adapter_pairing(false, &stop);
+    assert!(policy.is_user_disconnected());
+
+    // 2) Explicit pairing deadline surviving after Device1.Connected moved hold PairingWindow -> Open:
+    //    DisconnectSession MUST arm UserDisconnected rather than staying Open.
+    let policy2 = ConnectionPolicy::new(true);
+    policy2.enter_pairing_mode(
+        t0,
+        Duration::from_secs(180),
+        displaced_mac(phone_a),
+        false,
+        &stop,
+    );
+    let t1 = t0 + Duration::from_secs(5);
+    assert!(policy2.on_device_connected(Some(phone_b), t1, false));
+    assert!(policy2.is_explicit_pairing_active(t1));
+    assert!(!policy2.is_user_disconnected());
+    assert!(policy2.on_disconnect_session(
+        t1 + Duration::from_secs(1),
+        Some(phone_b.into()),
+        None,
+        None,
+        true,
+    ));
+    assert!(policy2.is_user_disconnected());
+    assert!(policy2.is_paging_suppressed(t1 + Duration::from_secs(2)));
+    policy2.exit_pairing_mode(&stop);
+    assert!(policy2.is_user_disconnected());
+}
+
+#[test]
+fn record_suppressed_does_not_merge_distinct_phones_on_dhcp_ip_reuse() {
+    let stop = AtomicBool::new(false);
+    let policy = ConnectionPolicy::new(true);
+    let t0 = Instant::now();
+    let phone_a = "02:AA:BB:CC:DD:01";
+    let phone_b = "02:AA:BB:CC:DD:02";
+    let cid_a = "11111111-1111-4111-8111-111111111111";
+    let cid_b = "22222222-2222-4222-8222-222222222222";
+    let recycled_ip: IpAddr = "198.51.100.5".parse().unwrap();
+    let other_ip: IpAddr = "198.51.100.9".parse().unwrap();
+
+    // 1) Phone A is forgotten while holding DHCP lease 198.51.100.5.
+    policy.on_forget_device(
+        t0,
+        Some(phone_a.into()),
+        Some(cid_a.into()),
+        Some(recycled_ip),
+        1,
+        true,
+    );
+
+    // 2) Phone B reuses DHCP lease 198.51.100.5 and disconnects -> MUST create a distinct entry
+    //    without overwriting Phone A's Forgotten MAC/controller_id, and move 198.51.100.5 to Phone B.
+    let t1 = t0 + Duration::from_secs(10);
+    policy.on_disconnect_session(
+        t1,
+        Some(phone_b.into()),
+        Some(cid_b.into()),
+        Some(recycled_ip),
+        true,
+    );
+    assert!(policy.is_peer_ip_suppressed(recycled_ip));
+    assert!(!policy.on_device_connected(Some(phone_a), t1 + Duration::from_secs(1), false));
+    assert!(
+        policy
+            .should_allow_verified_controller(cid_a, Some(phone_a), other_ip)
+            .is_err()
+    );
+    assert!(
+        policy
+            .should_allow_verified_controller(cid_a, None, other_ip)
+            .is_err()
+    );
+
+    // 3) Releasing Phone B releases recycled_ip cleanly while keeping Phone A Forgotten.
+    policy.begin_connect(
+        t1 + Duration::from_secs(2),
+        Some(phone_b),
+        Some(cid_b),
+        &stop,
+    );
+    assert!(!policy.is_peer_ip_suppressed(recycled_ip));
+    assert!(!policy.on_device_connected(Some(phone_a), t1 + Duration::from_secs(3), false));
+    assert!(
+        policy
+            .should_allow_verified_controller(cid_a, Some(phone_a), other_ip)
+            .is_err()
+    );
+    assert!(
+        policy
+            .should_allow_verified_controller(cid_b, Some(phone_b), recycled_ip)
+            .is_ok()
+    );
+}

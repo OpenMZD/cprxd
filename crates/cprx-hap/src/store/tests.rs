@@ -538,6 +538,11 @@ fn try_flush_pending_retries_legacy_cleanup_without_rewriting_homekit_bin() {
     assert!(!noop.removed_controller && !noop.removed_peer_metadata);
     assert_eq!(fs::metadata(&homekit_path).unwrap().ino(), ino_before);
 
+    // sync_from_disk() while homekit.bin is unchanged must preserve pending_legacy_cleanup.
+    store.sync_from_disk();
+    assert!(store.has_pending_flush());
+    assert_eq!(fs::metadata(&homekit_path).unwrap().ino(), ino_before);
+
     // Once the sidecar directory becomes writable, try_flush_pending unlinks legacy files
     // without touching homekit.bin.
     fs::set_permissions(&ro_sidecar_dir, fs::Permissions::from_mode(0o700)).unwrap();
@@ -546,6 +551,71 @@ fn try_flush_pending_retries_legacy_cleanup_without_rewriting_homekit_bin() {
     assert!(!ro_last.exists());
     assert!(!ro_ch.exists());
     assert_eq!(fs::metadata(&homekit_path).unwrap().ino(), ino_before);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+#[test]
+fn sync_from_disk_preserves_ro_controller_mutations_until_flush_or_external_change() {
+    // SAFETY: `geteuid` has no preconditions and returns the current process effective UID.
+    if unsafe { libc::geteuid() } == 0 {
+        return;
+    }
+
+    let dir = fresh_test_dir("sync-ro-controllers");
+    let path = dir.join("homekit.bin");
+    let cid_a = "11111111-1111-4111-8111-111111111111";
+    let cid_b = "22222222-2222-4222-8222-222222222222";
+    let cid_c = "33333333-3333-4333-8333-333333333333";
+    let mac_a = "AA:BB:CC:DD:EE:01";
+    let pk_a = SigningKey::from_bytes(&[0x51; 32])
+        .verifying_key()
+        .to_bytes();
+    let pk_b = SigningKey::from_bytes(&[0x52; 32])
+        .verifying_key()
+        .to_bytes();
+    let pk_c = SigningKey::from_bytes(&[0x53; 32])
+        .verifying_key()
+        .to_bytes();
+
+    let mut store = PairingStore::load_or_init(&path).unwrap();
+    store.upsert_controller(cid_a.into(), pk_a).unwrap();
+    store.upsert_controller(cid_b.into(), pk_b).unwrap();
+    store.associate_controller_mac(mac_a, cid_a).unwrap();
+
+    // Simulate read-only storage: forget_peer and upsert_controller mutate in-memory state and
+    // leave dirty=true while disk still holds the pre-RO file bytes.
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o500)).unwrap();
+    assert!(store.forget_peer(Some(mac_a), None).is_err());
+    assert!(store.has_pending_flush());
+    assert!(store.find_controller(cid_a).is_none());
+    assert!(store.upsert_controller(cid_c.into(), pk_c).is_err());
+    assert!(store.find_controller(cid_c).is_some());
+
+    // sync_from_disk() must NOT resurrect forgotten Phone A or wipe pending Phone C while
+    // on-disk bytes match our last loaded/saved SHA-256 fingerprint.
+    store.sync_from_disk();
+    assert!(store.has_pending_flush());
+    assert!(store.find_controller(cid_a).is_none());
+    assert!(store.find_controller(cid_b).is_some());
+    assert!(store.find_controller(cid_c).is_some());
+
+    // Remount RW -> try_flush_pending persists the exact deferred mutations durably.
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(store.try_flush_pending().unwrap());
+    assert!(!store.has_pending_flush());
+    let reloaded = PairingStore::load_existing(&path).unwrap();
+    assert!(reloaded.find_controller(cid_a).is_none());
+    assert!(reloaded.find_controller(cid_b).is_some());
+    assert!(reloaded.find_controller(cid_c).is_some());
+
+    // External deletion (ClearAllPairings) still clears in-memory state immediately.
+    fs::remove_file(&path).unwrap();
+    store.sync_from_disk();
+    assert_eq!(store.paired_count(), 0);
+    assert!(store.bt_peers().is_empty());
+    assert_eq!(store.last_bt_mac(), None);
 
     let _ = fs::remove_dir_all(&dir);
 }

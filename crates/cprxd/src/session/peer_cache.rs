@@ -226,4 +226,50 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn disconnect_session_clear_bt_last_scopes_to_target_phone_and_preserves_other_phone() {
+        let (dir, st, _stop) = super::super::continuity_tests::make_test_state("disc-2phone");
+        let mac_a = "AA:BB:CC:DD:EE:01";
+        let mac_b = "AA:BB:CC:DD:EE:02";
+        {
+            let mut s = st.store.lock().unwrap();
+            s.set_last_bt_mac(mac_a).unwrap();
+        }
+        let homekit_path = st.cfg.homekit_path.clone();
+        #[cfg(unix)]
+        let ino_before = {
+            use std::os::unix::fs::MetadataExt;
+            std::fs::metadata(&homekit_path).unwrap().ino()
+        };
+
+        // DisconnectSession targeting Phone B with clear_bt_last=true must preserve Phone A.
+        st.handle_continuity_command(ContinuityCommand::DisconnectSession {
+            clear_bt_last: true,
+            bt_mac: Some(mac_b.into()),
+        });
+        assert_eq!(st.store.lock().unwrap().last_bt_mac(), Some(mac_a));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            assert_eq!(std::fs::metadata(&homekit_path).unwrap().ino(), ino_before);
+        }
+
+        // DisconnectSession targeting Phone A with clear_bt_last=true clears Phone A cleanly.
+        st.handle_continuity_command(ContinuityCommand::DisconnectSession {
+            clear_bt_last: true,
+            bt_mac: Some(mac_a.into()),
+        });
+        assert_eq!(st.store.lock().unwrap().last_bt_mac(), None);
+
+        // Unscoped DisconnectSession (bt_mac=None) with clear_bt_last=true clears any last_bt_mac.
+        st.store.lock().unwrap().set_last_bt_mac(mac_a).unwrap();
+        st.handle_continuity_command(ContinuityCommand::DisconnectSession {
+            clear_bt_last: true,
+            bt_mac: None,
+        });
+        assert_eq!(st.store.lock().unwrap().last_bt_mac(), None);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

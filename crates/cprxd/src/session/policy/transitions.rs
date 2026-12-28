@@ -152,10 +152,8 @@ impl ConnectionPolicy {
             },
         };
         st.record_suppressed(bt_mac, controller_id, peer_ip, kind);
-        if !in_pairing {
+        if !matches!(st.hold, HoldMode::PairingWindow { until, .. } if now < until) {
             st.hold = HoldMode::UserDisconnected;
-        } else if !matches!(st.hold, HoldMode::PairingWindow { .. }) {
-            st.hold = HoldMode::Open;
         }
         in_pairing
     }

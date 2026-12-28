@@ -173,15 +173,13 @@ pub(super) fn handle_continuity_command(state: &Arc<SharedRuntimeState>, cmd: Co
             state.send_mdns_goodbye();
             if clear_flag
                 && let Ok(mut s) = state.store.lock()
-                && let Err(e) = s.clear_last_bt_mac()
+                && let Err(e) = s.clear_last_bt_mac_if_matches(eff_mac.as_deref())
                 && !is_read_only_fs_error(&e)
             {
                 cprx_err!("DisconnectSession clear_last_bt_mac failed: {e}");
             }
             #[cfg(all(target_os = "linux", feature = "bluez-dbus"))]
-            if let Ok(g) = state.bt_ctl.lock()
-                && let Some(ref ctl) = *g
-            {
+            if let Some(ctl) = state.bt_ctl.lock().ok().and_then(|g| g.clone()) {
                 ctl.defer_paging(Duration::from_secs(2));
                 if let Some(target_mac) = eff_mac {
                     ctl.request_disconnect(Some(target_mac), clear_flag);
@@ -217,9 +215,7 @@ pub(super) fn handle_continuity_command(state: &Arc<SharedRuntimeState>, cmd: Co
             }
             state.clear_ctrl_inviter_pause();
             #[cfg(all(target_os = "linux", feature = "bluez-dbus"))]
-            if let Ok(g) = state.bt_ctl.lock()
-                && let Some(ref ctl) = *g
-            {
+            if let Some(ctl) = state.bt_ctl.lock().ok().and_then(|g| g.clone()) {
                 ctl.trigger_connect(norm_target);
             }
             #[cfg(not(all(target_os = "linux", feature = "bluez-dbus")))]
@@ -301,9 +297,7 @@ pub(super) fn handle_continuity_command(state: &Arc<SharedRuntimeState>, cmd: Co
             );
 
             #[cfg(all(target_os = "linux", feature = "bluez-dbus"))]
-            if let Ok(g) = state.bt_ctl.lock()
-                && let Some(ref ctl) = *g
-            {
+            if let Some(ctl) = state.bt_ctl.lock().ok().and_then(|g| g.clone()) {
                 if remaining_controllers == 0 {
                     ctl.reset_for_cleared_pairings(eff_mac);
                 } else {
@@ -341,9 +335,7 @@ pub(super) fn handle_continuity_command(state: &Arc<SharedRuntimeState>, cmd: Co
                 *c = None;
             }
             #[cfg(all(target_os = "linux", feature = "bluez-dbus"))]
-            if let Ok(g) = state.bt_ctl.lock()
-                && let Some(ref ctl) = *g
-            {
+            if let Some(ctl) = state.bt_ctl.lock().ok().and_then(|g| g.clone()) {
                 ctl.reset_for_cleared_pairings(None);
             }
             state.session_ctl.disconnect_active();

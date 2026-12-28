@@ -64,6 +64,10 @@ fn handle_setup_screen_and_audio_extract_diagnostic_keys_and_buffer_metadata() {
         ts_boost.as_ref().unwrap().is_boosted(Instant::now()),
         "SETUP type=110 must boost TimeSync keep-awake cadence"
     );
+    assert!(
+        ts_boost.as_ref().unwrap().is_screen_active(),
+        "SETUP type=110 must mark TimeSync screen_active=true"
+    );
     let resp_streams = resp.get("streams").and_then(Plist::as_array).unwrap();
     assert_eq!(resp_streams.len(), 2);
     assert_eq!(
@@ -233,8 +237,13 @@ fn handle_command_and_speech_setup_drive_timesync_boost_and_speech_state() {
     let _ = handle_command(&req_on, &mut cmd_ctx);
     assert!(boost.is_speech_active());
     assert!(boost.is_boosted(Instant::now()));
+    assert!(
+        !boost.is_screen_active(),
+        "appStates-only modesChanged must not spuriously flip screen_active=true"
+    );
 
-    // 2) modesChanged speech_entity 1 -> 0 clears speech_active cleanly.
+    // 2) modesChanged speech_entity 1 -> 0 clears speech_active cleanly;
+    //    modesChanged with resourceID=1 drives screen_active + boost on Controller re-take.
     let siri_off = Plist::dict(vec![
         ("type", Plist::String("modesChanged".into())),
         (
@@ -292,4 +301,74 @@ fn handle_command_and_speech_setup_drive_timesync_boost_and_speech_state() {
         ts_boost2.as_ref().unwrap().is_boosted(Instant::now()),
         "duplex speechRecognition SETUP type=100 must trigger TimeSync boost"
     );
+}
+
+#[test]
+fn handle_command_screen_resource_drives_timesync_screen_active_without_clobbering_app_states() {
+    let cb: Arc<dyn RtspCallbacks> = Arc::new(MockRtspCallbacks::new(false));
+    let boost = TimeSyncBoostHandle::new();
+    let mut modes = WireModesState::initial();
+    let event_tx = None;
+    let mut wifi_iap2 = WifiIap2Channel::new(None);
+    let mut cmd_ctx = CommandContext {
+        modes: &mut modes,
+        event_tx: &event_tx,
+        timesync_boost: Some(&boost),
+        wifi_iap2: &mut wifi_iap2,
+        mfi: None,
+        cb: cb.as_ref(),
+    };
+
+    let make_screen_req = |cseq: &str, entity: u64| RtspRequest {
+        method: "POST".into(),
+        uri: "/command".into(),
+        headers: vec![("CSeq".into(), cseq.into())],
+        body: bplist::encode(&Plist::dict(vec![
+            ("type", Plist::String("modesChanged".into())),
+            (
+                "params",
+                Plist::dict(vec![(
+                    "resources",
+                    Plist::Array(vec![Plist::dict(vec![
+                        ("resourceID", Plist::UInt(1)),
+                        ("entity", Plist::UInt(entity)),
+                        ("permanentEntity", Plist::UInt(entity)),
+                    ])]),
+                )]),
+            ),
+        ]))
+        .unwrap(),
+    };
+
+    // Controller owns screen (resourceID=1, entity=1) -> screen_active=true + boost armed.
+    let _ = handle_command(&make_screen_req("1", 1), &mut cmd_ctx);
+    assert!(boost.is_screen_active());
+    assert!(boost.is_boosted(Instant::now()));
+
+    // Accessory takes screen (resourceID=1, entity=2) -> screen_active=false.
+    let _ = handle_command(&make_screen_req("2", 2), &mut cmd_ctx);
+    assert!(!boost.is_screen_active());
+
+    // App-state-only modesChanged (e.g. Siri/call without resourceID=1) preserves screen_active=false.
+    let app_only = RtspRequest {
+        method: "POST".into(),
+        uri: "/command".into(),
+        headers: vec![("CSeq".into(), "3".into())],
+        body: bplist::encode(&Plist::dict(vec![
+            ("type", Plist::String("modesChanged".into())),
+            (
+                "params",
+                Plist::dict(vec![(
+                    "appStates",
+                    Plist::Array(vec![Plist::dict(vec![
+                        ("appStateID", Plist::UInt(2)),
+                        ("entity", Plist::UInt(1)),
+                    ])]),
+                )]),
+            ),
+        ]))
+        .unwrap(),
+    };
+    let _ = handle_command(&app_only, &mut cmd_ctx);
+    assert!(!boost.is_screen_active());
 }

@@ -11,7 +11,7 @@ pub use worker::spawn_hid_bridge;
 use crate::descriptors::{DISPLAY_HEIGHT, DISPLAY_WIDTH};
 use crate::knob::KnobButtons;
 use crate::pulse::HidPulseStep;
-use crate::touch::TouchContact;
+use crate::touch::{MAX_SLOTS, TouchContact, TouchReport};
 use crate::wake::WakeNotifier;
 use std::fs;
 use std::io;
@@ -21,10 +21,42 @@ use std::path::Path;
 use std::sync::Arc;
 
 pub const MAX_HID_DATAGRAM_BYTES: usize = 128;
+const MAX_HID_TOKENS: usize = 2 + MAX_SLOTS * 4;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Stack-allocated contact list (up to 4 simultaneous contacts, zero heap allocations).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TouchContacts {
+    contacts: [TouchContact; MAX_SLOTS],
+    len: u8,
+}
+
+impl TouchContacts {
+    pub fn from_slice(items: &[TouchContact]) -> Self {
+        let mut contacts = [TouchContact::default(); MAX_SLOTS];
+        let len = items.len().min(MAX_SLOTS);
+        contacts[..len].copy_from_slice(&items[..len]);
+        Self {
+            contacts,
+            len: len as u8,
+        }
+    }
+
+    pub fn as_slice(&self) -> &[TouchContact] {
+        &self.contacts[..usize::from(self.len)]
+    }
+}
+
+impl std::ops::Deref for TouchContacts {
+    type Target = [TouchContact];
+
+    fn deref(&self) -> &Self::Target {
+        self.as_slice()
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HidDatagram {
-    Touch(Vec<TouchContact>),
+    Touch(TouchContacts),
     Knob { buttons: KnobButtons, wheel: i8 },
 }
 
@@ -45,7 +77,16 @@ pub fn parse_hid_datagram_bounds(raw: &str, max_x: u16, max_y: u16) -> Option<Hi
     if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
         return None;
     }
-    let parts: Vec<&str> = trimmed.split_whitespace().collect();
+    let mut tok_buf = [""; MAX_HID_TOKENS];
+    let mut tok_len = 0usize;
+    for tok in trimmed.split_whitespace() {
+        if tok_len >= tok_buf.len() {
+            return None;
+        }
+        tok_buf[tok_len] = tok;
+        tok_len += 1;
+    }
+    let parts = &tok_buf[..tok_len];
     match *parts.first()? {
         "T" => {
             if parts.len() != 4 {
@@ -57,34 +98,39 @@ pub fn parse_hid_datagram_bounds(raw: &str, max_x: u16, max_y: u16) -> Option<Hi
             if x > max_x || y > max_y {
                 return None;
             }
-            Some(HidDatagram::Touch(vec![TouchContact {
-                slot: 0,
-                down,
-                x,
-                y,
-            }]))
+            Some(HidDatagram::Touch(TouchContacts::from_slice(&[
+                TouchContact {
+                    slot: 0,
+                    down,
+                    x,
+                    y,
+                },
+            ])))
         }
         "MT" => {
             if parts.len() < 6 {
                 return None;
             }
             let count = parts[1].parse::<usize>().ok()?;
-            if !(1..=4).contains(&count) || parts.len() != 2 + count * 4 {
+            if !(1..=MAX_SLOTS).contains(&count) || parts.len() != 2 + count * 4 {
                 return None;
             }
-            let mut contacts = Vec::with_capacity(count);
-            for i in 0..count {
+            let mut contacts = [TouchContact::default(); MAX_SLOTS];
+            for (i, dst) in contacts.iter_mut().take(count).enumerate() {
                 let base = 2 + i * 4;
                 let slot = parts[base].parse::<u8>().ok()?;
                 let down = parse_01(parts[base + 1])?;
                 let x = parts[base + 2].parse::<u16>().ok()?;
                 let y = parts[base + 3].parse::<u16>().ok()?;
-                if slot >= 4 || x > max_x || y > max_y {
+                if usize::from(slot) >= MAX_SLOTS || x > max_x || y > max_y {
                     return None;
                 }
-                contacts.push(TouchContact { slot, down, x, y });
+                *dst = TouchContact { slot, down, x, y };
             }
-            Some(HidDatagram::Touch(contacts))
+            Some(HidDatagram::Touch(TouchContacts {
+                contacts,
+                len: count as u8,
+            }))
         }
         "K" => {
             if parts.len() != 7 {
@@ -122,6 +168,12 @@ pub trait HidOutputSink: Send + 'static {
     /// Returns `true` iff queued onto an open session channel (`false` if dropped).
     #[must_use]
     fn send_touch_report(&self, report: &[u8]) -> bool;
+    /// Queues a classified [`TouchReport`] (carrying mid-drag vs edge metadata) onto an active
+    /// session channel. Default delegates to [`Self::send_touch_report`].
+    #[must_use]
+    fn send_touch_report_ex(&self, report: &TouchReport) -> bool {
+        self.send_touch_report(report.as_bytes())
+    }
     /// Queues a 4-byte rotary knob HID report onto an active session channel.
     /// Returns `true` iff queued onto an open session channel (`false` if dropped).
     #[must_use]

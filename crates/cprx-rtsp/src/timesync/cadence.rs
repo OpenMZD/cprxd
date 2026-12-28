@@ -16,6 +16,7 @@ pub const TIMESYNC_DEFAULT_LOCK_BURST_MS: u32 = 40;
 pub const TIMESYNC_DEFAULT_STARTUP_MS: u32 = 80;
 pub const TIMESYNC_DEFAULT_BOOST_MS: u32 = 80;
 pub const TIMESYNC_DEFAULT_BOOST_DURATION_MS: u32 = 3_000;
+pub const TIMESYNC_DEFAULT_ACTIVE_SCREEN_MS: u32 = 120;
 pub const TIMESYNC_DEFAULT_SPEECH_MS: u32 = 120;
 pub const TIMESYNC_DEFAULT_STEADY_MS: u32 = 500;
 pub const TIMESYNC_DEFAULT_STALLED_MS: u32 = 2_000;
@@ -26,7 +27,8 @@ pub const TIMESYNC_UNACKED_BACKOFF_1_MS: u32 = 250;
 pub const TIMESYNC_UNACKED_BACKOFF_MAX_MS: u32 = 500;
 
 /// Adaptive RTCP TimeSync cadence configuration keeping wireless peer STAs awake across
-/// session bring-up, Screen stream open/reopen, and duplex voice/speech transitions.
+/// session bring-up, active Controller screen ownership, interactive touch/knob input,
+/// and duplex voice/speech transitions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TimeSyncConfig {
     pub startup_window_ms: u32,
@@ -35,6 +37,7 @@ pub struct TimeSyncConfig {
     pub startup_interval_ms: u32,
     pub boost_interval_ms: u32,
     pub boost_duration_ms: u32,
+    pub active_screen_interval_ms: u32,
     pub speech_interval_ms: u32,
     pub steady_interval_ms: u32,
     pub stalled_interval_ms: u32,
@@ -49,6 +52,7 @@ impl Default for TimeSyncConfig {
             startup_interval_ms: TIMESYNC_DEFAULT_STARTUP_MS,
             boost_interval_ms: TIMESYNC_DEFAULT_BOOST_MS,
             boost_duration_ms: TIMESYNC_DEFAULT_BOOST_DURATION_MS,
+            active_screen_interval_ms: TIMESYNC_DEFAULT_ACTIVE_SCREEN_MS,
             speech_interval_ms: TIMESYNC_DEFAULT_SPEECH_MS,
             steady_interval_ms: TIMESYNC_DEFAULT_STEADY_MS,
             stalled_interval_ms: TIMESYNC_DEFAULT_STALLED_MS,
@@ -69,6 +73,7 @@ impl TimeSyncConfig {
             startup_interval_ms: clamp_u32(self.startup_interval_ms, 40, 1_000),
             boost_interval_ms: clamp_u32(self.boost_interval_ms, 40, 1_000),
             boost_duration_ms: clamp_u32(self.boost_duration_ms, 250, 15_000),
+            active_screen_interval_ms: clamp_u32(self.active_screen_interval_ms, 40, 1_000),
             speech_interval_ms: clamp_u32(self.speech_interval_ms, 40, 1_000),
             steady_interval_ms: clamp_u32(self.steady_interval_ms, 100, 2_000),
             stalled_interval_ms: clamp_u32(self.stalled_interval_ms, 500, 5_000),
@@ -82,18 +87,34 @@ impl TimeSyncConfig {
     pub fn format_summary(self) -> String {
         let c = self.sanitized();
         format!(
-            "burst={}x{}ms startup={}ms/{}ms boost={}ms/{}ms speech={}ms steady={}ms stalled={}ms",
+            "burst={}x{}ms startup={}ms/{}ms boost={}ms/{}ms screen={}ms speech={}ms steady={}ms stalled={}ms",
             c.lock_burst_probes,
             c.lock_burst_interval_ms,
             c.startup_interval_ms,
             c.startup_window_ms,
             c.boost_interval_ms,
             c.boost_duration_ms,
+            c.active_screen_interval_ms,
             c.speech_interval_ms,
             c.steady_interval_ms,
             c.stalled_interval_ms,
         )
     }
+}
+
+/// Active wireless radio keep-awake demand sampled from [`TimeSyncBoostHandle`] on each tick.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TimeSyncKeepAwake {
+    /// Neither screen nor speech is active and no temporary boost is armed (`steady_interval_ms`).
+    Idle,
+    /// `MainScreen` is actively owned by the Controller (`active_screen_interval_ms`).
+    ActiveScreen,
+    /// Duplex speech or telephony is active (`speech_interval_ms`).
+    Speech,
+    /// Both `MainScreen` and duplex speech are active (`min(active_screen, speech)`).
+    ActiveScreenAndSpeech,
+    /// Bounded high-frequency burst (screen open, touch/knob input, speech start; `boost_interval_ms`).
+    Boosted,
 }
 
 #[inline]
@@ -111,11 +132,13 @@ struct TimeSyncBoostInner {
     epoch: Instant,
     /// Monotonic boost expiry in ms since `epoch` (`0` = inactive; strictly 32-bit atomic for ARMv7).
     boost_until_ms: AtomicU32,
+    screen_active: AtomicBool,
     speech_active: AtomicBool,
 }
 
-/// Lock-free handle shared between RTSP `SETUP`/`MODES_CHANGED` and `cprx-timesync` to trigger
-/// bounded radio keep-awake bursts and duplex speech pacing (strictly 32-bit + bool atomics).
+/// Lock-free handle shared between RTSP `SETUP`/`MODES_CHANGED`, HID input, and `cprx-timesync`
+/// to trigger bounded radio keep-awake bursts, active-screen pacing, and duplex speech pacing
+/// (strictly 32-bit + bool atomics).
 #[derive(Clone)]
 pub struct TimeSyncBoostHandle {
     inner: Arc<TimeSyncBoostInner>,
@@ -131,6 +154,7 @@ impl TimeSyncBoostHandle {
             inner: Arc::new(TimeSyncBoostInner {
                 epoch,
                 boost_until_ms: AtomicU32::new(0),
+                screen_active: AtomicBool::new(false),
                 speech_active: AtomicBool::new(false),
             }),
         }
@@ -167,6 +191,14 @@ impl TimeSyncBoostHandle {
         until_ms > now_ms
     }
 
+    pub fn set_screen_active(&self, active: bool) {
+        self.inner.screen_active.store(active, Ordering::Release);
+    }
+
+    pub fn is_screen_active(&self) -> bool {
+        self.inner.screen_active.load(Ordering::Acquire)
+    }
+
     pub fn set_speech_active(&self, active: bool) {
         self.inner.speech_active.store(active, Ordering::Release);
     }
@@ -175,8 +207,22 @@ impl TimeSyncBoostHandle {
         self.inner.speech_active.load(Ordering::Acquire)
     }
 
+    /// Samples the effective keep-awake state at `now` for [`TimeSyncCadence`].
+    pub fn keep_awake(&self, now: Instant) -> TimeSyncKeepAwake {
+        if self.is_boosted(now) {
+            return TimeSyncKeepAwake::Boosted;
+        }
+        match (self.is_screen_active(), self.is_speech_active()) {
+            (true, true) => TimeSyncKeepAwake::ActiveScreenAndSpeech,
+            (true, false) => TimeSyncKeepAwake::ActiveScreen,
+            (false, true) => TimeSyncKeepAwake::Speech,
+            (false, false) => TimeSyncKeepAwake::Idle,
+        }
+    }
+
     pub fn clear(&self) {
         self.inner.boost_until_ms.store(0, Ordering::Release);
+        self.inner.screen_active.store(false, Ordering::Release);
         self.inner.speech_active.store(false, Ordering::Release);
     }
 }
@@ -225,8 +271,7 @@ impl TimeSyncCadence {
     pub fn current_interval(
         &self,
         now: Instant,
-        boosted: bool,
-        speech_active: bool,
+        keep_awake: TimeSyncKeepAwake,
         stalled: bool,
     ) -> Duration {
         if stalled {
@@ -234,18 +279,22 @@ impl TimeSyncCadence {
         }
         let base_ms = if self.probes_sent < u32::from(self.cfg.lock_burst_probes) {
             self.cfg.lock_burst_interval_ms
-        } else {
-            let in_startup = self.in_startup(now);
-            if in_startup && boosted {
+        } else if self.in_startup(now) {
+            if keep_awake == TimeSyncKeepAwake::Boosted {
                 self.cfg.startup_interval_ms.min(self.cfg.boost_interval_ms)
-            } else if in_startup {
-                self.cfg.startup_interval_ms
-            } else if boosted {
-                self.cfg.boost_interval_ms
-            } else if speech_active {
-                self.cfg.speech_interval_ms
             } else {
-                self.cfg.steady_interval_ms
+                self.cfg.startup_interval_ms
+            }
+        } else {
+            match keep_awake {
+                TimeSyncKeepAwake::Boosted => self.cfg.boost_interval_ms,
+                TimeSyncKeepAwake::ActiveScreenAndSpeech => self
+                    .cfg
+                    .active_screen_interval_ms
+                    .min(self.cfg.speech_interval_ms),
+                TimeSyncKeepAwake::ActiveScreen => self.cfg.active_screen_interval_ms,
+                TimeSyncKeepAwake::Speech => self.cfg.speech_interval_ms,
+                TimeSyncKeepAwake::Idle => self.cfg.steady_interval_ms,
             }
         };
         let eff_ms = match self.unacked_probes {
@@ -258,18 +307,12 @@ impl TimeSyncCadence {
 
     /// Returns `true` when the next `0xD2` TimeSync probe should be transmitted immediately
     /// (reacting immediately if a boost or valid reply shortens the active interval mid-wait).
-    pub fn is_probe_due(
-        &self,
-        now: Instant,
-        boosted: bool,
-        speech_active: bool,
-        stalled: bool,
-    ) -> bool {
+    pub fn is_probe_due(&self, now: Instant, keep_awake: TimeSyncKeepAwake, stalled: bool) -> bool {
         match self.last_probe_at {
             None => true,
             Some(last) => {
                 now.saturating_duration_since(last)
-                    >= self.current_interval(now, boosted, speech_active, stalled)
+                    >= self.current_interval(now, keep_awake, stalled)
             }
         }
     }
@@ -281,23 +324,22 @@ impl TimeSyncCadence {
     }
 
     /// Resets the consecutive unacknowledged probe counter on receipt of a valid `0xD3` reply so
-    /// active `burst`/`startup`/`boost`/`speech` pacing resumes immediately.
+    /// active `burst`/`startup`/`boost`/`screen`/`speech` pacing resumes immediately.
     pub fn on_reply_received(&mut self) {
         self.unacked_probes = 0;
     }
 
-    /// Socket `recv_from` timeout sized so fast burst/startup/boost/speech schedules (`40–120 ms`)
-    /// are never overshot (`25 ms` active when peer is replying or within the first `25 ms`
-    /// in-flight RTT window of a single probe vs `50 ms` once a probe goes unacknowledged past its
-    /// first `25 ms` `recv_from` window or `>= 2` consecutive probes are unacked, steady, or
-    /// stalled; keeping `25 ms` during normal `< 25 ms` in-flight RTT avoids thrashing
-    /// `setsockopt(SO_RCVTIMEO)` twice per healthy probe-reply cycle, and `recv_from` still wakes
-    /// immediately when a UDP reply arrives).
+    /// Socket `recv_from` timeout sized so fast `burst`/`startup`/`boost`/`screen`/`speech`
+    /// schedules (`40–120 ms`) are never overshot (`25 ms` active when peer is replying or within
+    /// the first `25 ms` in-flight RTT window of a single probe vs `50 ms` once a probe goes
+    /// unacknowledged past its first `25 ms` `recv_from` window or `>= 2` consecutive probes are
+    /// unacked, idle steady, or stalled; keeping `25 ms` during normal `< 25 ms` in-flight RTT
+    /// avoids thrashing `setsockopt(SO_RCVTIMEO)` twice per healthy probe-reply cycle, and
+    /// `recv_from` still wakes immediately when a UDP reply arrives).
     pub fn recv_timeout(
         &self,
         now: Instant,
-        boosted: bool,
-        speech_active: bool,
+        keep_awake: TimeSyncKeepAwake,
         stalled: bool,
     ) -> Duration {
         let awaiting_stale_reply = self.unacked_probes >= 2
@@ -309,8 +351,7 @@ impl TimeSyncCadence {
             && !awaiting_stale_reply
             && (self.probes_sent < u32::from(self.cfg.lock_burst_probes)
                 || self.in_startup(now)
-                || boosted
-                || speech_active)
+                || keep_awake != TimeSyncKeepAwake::Idle)
         {
             Duration::from_millis(25)
         } else {

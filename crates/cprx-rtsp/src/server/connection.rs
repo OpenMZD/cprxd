@@ -256,7 +256,12 @@ impl RtspConnection {
             for s in streams {
                 let stype = s.get("type").and_then(Plist::as_u64).unwrap_or(0) as u8;
                 match stype {
-                    110 => self.cb.on_teardown_screen(),
+                    110 => {
+                        if let Some(ref boost) = self.timesync_boost {
+                            boost.set_screen_active(false);
+                        }
+                        self.cb.on_teardown_screen();
+                    }
                     100..=102 => self.cb.on_teardown_audio(stype),
                     _ => {}
                 }

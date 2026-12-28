@@ -90,6 +90,17 @@ impl ActiveSessionControl {
             .and_then(|g| g.as_ref().and_then(|a| a.event_tx.clone()))
     }
 
+    /// Returns both the active `ReverseEventSender` and optional `TimeSyncBoostHandle` under one
+    /// lock acquisition for low-overhead touch/knob HID dispatch and radio keep-awake boosting.
+    pub fn hid_dispatch_handles(
+        &self,
+    ) -> Option<(ReverseEventSender, Option<TimeSyncBoostHandle>)> {
+        self.inner.lock().ok().and_then(|g| {
+            g.as_ref()
+                .and_then(|a| a.event_tx.clone().map(|tx| (tx, a.timesync_boost.clone())))
+        })
+    }
+
     /// Starts in-session Wi-Fi iAP2 by initializing the link state and sending `IAP2_DETECT`.
     pub fn start_wifi_iap2(&self) {
         let Ok(guard) = self.inner.lock() else {
@@ -213,6 +224,16 @@ impl ActiveSessionControl {
             && let Some(ref boost) = active.timesync_boost
         {
             boost.boost_for(dur);
+        }
+    }
+
+    /// Updates the active-screen keep-awake flag on the active session's TimeSync loop.
+    pub fn set_timesync_screen_active(&self, active_screen: bool) {
+        if let Ok(guard) = self.inner.lock()
+            && let Some(ref active) = *guard
+            && let Some(ref boost) = active.timesync_boost
+        {
+            boost.set_screen_active(active_screen);
         }
     }
 

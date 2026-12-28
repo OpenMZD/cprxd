@@ -116,6 +116,10 @@ impl RtspCallbacks for DaemonRtspCallbacks {
         self.state.cfg.options.ev_ac_vo
     }
 
+    fn touch_drag_max_inflight(&self) -> usize {
+        self.state.cfg.display.touch_drag_inflight
+    }
+
     fn timesync_config(&self) -> TimeSyncConfig {
         self.state.cfg.timesync_cfg
     }
@@ -407,6 +411,7 @@ impl RtspCallbacks for DaemonRtspCallbacks {
         // Hot-screen OEM Return Icon tap: override ONLY screen ownership to Accessory while
         // preserving active phone_call, turn_by_turn, speech, and main_audio state!
         self.state.mark_screen_expect_teardown();
+        self.state.session_ctl.set_timesync_screen_active(false);
         let snapshot = snapshot_from_wire_modes(m, true);
         cprx_life!(
             "OEM_RETURN_ICON_TAP",

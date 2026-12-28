@@ -8,12 +8,13 @@ use crate::{cprx_err, cprx_life};
 use cprx_hid::descriptors::{HID_KNOB_UUID, HID_MEDIA_UUID, HID_TELEPHONY_UUID, HID_TOUCH_UUID};
 use cprx_hid::hid_bridge::HidOutputSink;
 use cprx_hid::pulse::{HidPulseQueue, HidPulseSpec, HidPulseStep};
-use cprx_hid::touch::build_touch_tap_report;
+use cprx_hid::touch::{TouchReport, build_touch_tap_report};
 use cprx_hid::wake::WakeNotifier;
 use cprx_media::alsa::AlsaStreamInfo;
 use cprx_media::mixer::{AudioRingStats, MixerCallbacks};
 use cprx_media::screen::ScreenCallbacks;
 use cprx_rtsp::events::ReverseEventSender;
+use cprx_rtsp::timesync::TimeSyncBoostHandle;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -33,15 +34,51 @@ pub struct HidBridgeSink {
     pub state: Arc<SharedRuntimeState>,
 }
 
-impl HidOutputSink for HidBridgeSink {
-    fn send_touch_report(&self, report: &[u8]) -> bool {
-        let sent = self.state.session_ctl.event_sender().is_some_and(|tx| {
-            tx.send_touch_hid_report(
-                HID_TOUCH_UUID,
-                report,
-                self.state.cfg.display.touch_coalesce,
-            )
-        });
+pub(super) fn send_touch_with_boost(
+    tx: &ReverseEventSender,
+    boost: Option<&TimeSyncBoostHandle>,
+    report: &[u8],
+    coalesce: bool,
+    force_edge: bool,
+    boost_dur: Duration,
+) -> bool {
+    let ok = tx.send_touch_hid_report_classified(HID_TOUCH_UUID, report, coalesce, force_edge);
+    if ok && let Some(b) = boost {
+        b.boost_for(boost_dur);
+    }
+    ok
+}
+
+pub(super) fn send_knob_with_boost(
+    tx: &ReverseEventSender,
+    boost: Option<&TimeSyncBoostHandle>,
+    report: &[u8; 4],
+    boost_dur: Duration,
+) -> bool {
+    let ok = tx.send_knob_hid_report_static(HID_KNOB_UUID, report);
+    if ok && let Some(b) = boost {
+        b.boost_for(boost_dur);
+    }
+    ok
+}
+
+impl HidBridgeSink {
+    fn dispatch_touch(&self, report: &[u8], force_edge: bool) -> bool {
+        let boost_dur = self.state.cfg.timesync_cfg.boost_duration();
+        let sent = self
+            .state
+            .session_ctl
+            .hid_dispatch_handles()
+            .is_some_and(|(tx, boost)| {
+                send_touch_with_boost(
+                    &tx,
+                    boost.as_ref(),
+                    report,
+                    self.state.cfg.display.touch_coalesce,
+                    force_edge,
+                    boost_dur,
+                )
+            });
         if sent {
             if self.state.hid.mark_first_touch() {
                 cprx_life!("HID_FIRST_TOUCH", "len={}", report.len());
@@ -51,13 +88,26 @@ impl HidOutputSink for HidBridgeSink {
         }
         sent
     }
+}
+
+impl HidOutputSink for HidBridgeSink {
+    fn send_touch_report(&self, report: &[u8]) -> bool {
+        self.dispatch_touch(report, false)
+    }
+
+    fn send_touch_report_ex(&self, report: &TouchReport) -> bool {
+        self.dispatch_touch(report.as_bytes(), !report.is_coalesceable_drag())
+    }
 
     fn send_knob_report(&self, report: &[u8; 4]) -> bool {
+        let boost_dur = self.state.cfg.timesync_cfg.boost_duration();
         let sent = self
             .state
             .session_ctl
-            .event_sender()
-            .is_some_and(|tx| tx.send_knob_hid_report(HID_KNOB_UUID, report));
+            .hid_dispatch_handles()
+            .is_some_and(|(tx, boost)| {
+                send_knob_with_boost(&tx, boost.as_ref(), report, boost_dur)
+            });
         if sent {
             if self.state.hid.mark_first_knob() {
                 cprx_life!(
@@ -86,7 +136,7 @@ impl HidOutputSink for HidBridgeSink {
             .session_ctl
             .event_sender()
             .is_some_and(|tx| match step {
-                HidPulseStep::Report { uuid, payload } => tx.send_hid_report(uuid, payload),
+                HidPulseStep::Report { uuid, payload } => tx.send_hid_report_static(uuid, payload),
                 HidPulseStep::Siri { action } => tx.send_request_siri(*action),
             });
         if !sent {
@@ -307,7 +357,7 @@ pub(super) fn dispatch_continuity_hid(
             }
             CarPlayHidAction::AcBack { pressed } => {
                 let b0 = if pressed { 0x04 } else { 0x00 };
-                tx.send_hid_report(HID_KNOB_UUID, &[b0, 0, 0, 0])
+                tx.send_hid_report_static(HID_KNOB_UUID, &[b0, 0, 0, 0])
             }
             CarPlayHidAction::SiriVoicePulse => enqueue_hid_pulse(
                 pulses,

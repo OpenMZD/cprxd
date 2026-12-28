@@ -146,22 +146,15 @@ impl<FLog: Fn(&str) + Send + 'static> TimeSyncWorker<FLog> {
 
     fn maybe_send_probe_and_update_timeout(&mut self) {
         let now = Instant::now();
-        let boosted = self.boost.is_boosted(now);
-        let speech_active = self.boost.is_speech_active();
+        let keep_awake = self.boost.keep_awake(now);
         let stalled = self.watchdog.is_stalled();
-        if self.peer_timing_port > 0
-            && self
-                .cadence
-                .is_probe_due(now, boosted, speech_active, stalled)
-        {
+        if self.peer_timing_port > 0 && self.cadence.is_probe_due(now, keep_awake, stalled) {
             let t1 = mono_ns_to_ntp(now_mono_ns());
             let req = encode_timesync_request(t1);
             let _ = self.sock.send_to(&req, self.target);
             self.cadence.on_probe_sent(now);
         }
-        let desired_to = self
-            .cadence
-            .recv_timeout(now, boosted, speech_active, stalled);
+        let desired_to = self.cadence.recv_timeout(now, keep_awake, stalled);
         if desired_to != self.cur_recv_to {
             let _ = self.sock.set_read_timeout(Some(desired_to));
             self.cur_recv_to = desired_to;

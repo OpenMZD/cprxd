@@ -13,16 +13,18 @@ use std::time::{Duration, Instant};
 fn parses_valid_t_mt_k_and_rejects_malformed_and_legacy() {
     assert_eq!(
         parse_hid_datagram("T 1 400 240"),
-        Some(HidDatagram::Touch(vec![TouchContact {
-            slot: 0,
-            down: true,
-            x: 400,
-            y: 240
-        }]))
+        Some(HidDatagram::Touch(TouchContacts::from_slice(&[
+            TouchContact {
+                slot: 0,
+                down: true,
+                x: 400,
+                y: 240
+            }
+        ])))
     );
     assert_eq!(
         parse_hid_datagram("MT 2 0 1 300 240 1 1 500 240"),
-        Some(HidDatagram::Touch(vec![
+        Some(HidDatagram::Touch(TouchContacts::from_slice(&[
             TouchContact {
                 slot: 0,
                 down: true,
@@ -35,7 +37,7 @@ fn parses_valid_t_mt_k_and_rejects_malformed_and_legacy() {
                 x: 500,
                 y: 240
             },
-        ]))
+        ])))
     );
     assert_eq!(
         parse_hid_datagram("K 1 0 0 127 0 -2"),
@@ -62,12 +64,14 @@ fn parses_valid_t_mt_k_and_rejects_malformed_and_legacy() {
 
     assert_eq!(
         parse_hid_datagram_bounds("T 1 1280 720", 1280, 720),
-        Some(HidDatagram::Touch(vec![TouchContact {
-            slot: 0,
-            down: true,
-            x: 1280,
-            y: 720,
-        }]))
+        Some(HidDatagram::Touch(TouchContacts::from_slice(&[
+            TouchContact {
+                slot: 0,
+                down: true,
+                x: 1280,
+                y: 720,
+            }
+        ])))
     );
     assert!(parse_hid_datagram_bounds("T 1 1281 720", 1280, 720).is_none());
 }
@@ -303,7 +307,10 @@ fn hid_bridge_flushes_pre_up_move_before_up_on_touch_flick() {
 
     let handle = spawn_hid_bridge(
         &sock_path,
-        TouchConfig::default(),
+        TouchConfig {
+            coalesce_drags: false,
+            ..Default::default()
+        },
         pulses,
         sink,
         Arc::clone(&stop),
@@ -613,6 +620,131 @@ fn session_reset_preserves_post_reset_pulse_and_resets_local_knob_state() {
             ),
         ]
     );
+
+    stop.store(true, Ordering::SeqCst);
+    wake.signal();
+    handle.join().unwrap();
+    let _ = fs::remove_dir_all(&dir);
+}
+
+type CapturedTouchReports = Arc<std::sync::Mutex<Vec<(Vec<u8>, bool)>>>;
+
+struct GatedTouchSink {
+    reports: CapturedTouchReports,
+    gate: Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>,
+    entered: Arc<(std::sync::Mutex<usize>, std::sync::Condvar)>,
+    wake: Arc<WakeNotifier>,
+}
+
+impl HidOutputSink for GatedTouchSink {
+    fn send_touch_report(&self, report: &[u8]) -> bool {
+        self.reports.lock().unwrap().push((report.to_vec(), false));
+        true
+    }
+    fn send_touch_report_ex(&self, report: &TouchReport) -> bool {
+        self.reports
+            .lock()
+            .unwrap()
+            .push((report.as_bytes().to_vec(), report.is_coalesceable_drag()));
+        let mut count = self.entered.0.lock().unwrap();
+        *count += 1;
+        self.entered.1.notify_all();
+        drop(count);
+        let mut hold = self.gate.0.lock().unwrap();
+        while *hold {
+            hold = self.gate.1.wait(hold).unwrap();
+        }
+        true
+    }
+    fn send_knob_report(&self, _report: &[u8; 4]) -> bool {
+        true
+    }
+    fn take_session_reset(&self) -> bool {
+        false
+    }
+    fn wake_notifier(&self) -> Option<Arc<WakeNotifier>> {
+        Some(Arc::clone(&self.wake))
+    }
+}
+
+#[test]
+fn hid_bridge_coalesces_burst_mid_drags_and_preserves_edges_and_pre_up() {
+    let dir = std::env::temp_dir().join(format!(
+        "cprx-hid-coal-{}-{}",
+        std::process::id(),
+        mono_us()
+    ));
+    let sock_path = dir.join("hid.sock");
+    let stop = Arc::new(AtomicBool::new(false));
+    let wake = Arc::new(WakeNotifier::new().unwrap());
+    let pulses = Arc::new(HidPulseQueue::new(Some(Arc::clone(&wake))));
+    let reports = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let gate = Arc::new((std::sync::Mutex::new(true), std::sync::Condvar::new()));
+    let entered = Arc::new((std::sync::Mutex::new(0usize), std::sync::Condvar::new()));
+    let sink = GatedTouchSink {
+        reports: Arc::clone(&reports),
+        gate: Arc::clone(&gate),
+        entered: Arc::clone(&entered),
+        wake: Arc::clone(&wake),
+    };
+
+    let handle = spawn_hid_bridge(
+        &sock_path,
+        TouchConfig::default(),
+        pulses,
+        sink,
+        Arc::clone(&stop),
+    )
+    .unwrap();
+    let client = UnixDatagram::unbound().unwrap();
+
+    // 1) Hold worker inside Down(100), queue 3 mid-drag moves + Up(same coord 180), then release:
+    //    drain_datagrams must coalesce drags 120/140 into 180 and flush Drag(180) before Up(180).
+    client.send_to(b"T 1 100 240", &sock_path).unwrap();
+    let mut c = entered.0.lock().unwrap();
+    while *c < 1 {
+        c = entered.1.wait(c).unwrap();
+    }
+    drop(c);
+    for msg in ["T 1 120 240", "T 1 140 240", "T 1 180 240", "T 0 180 240"] {
+        client.send_to(msg.as_bytes(), &sock_path).unwrap();
+    }
+    *gate.0.lock().unwrap() = false;
+    gate.1.notify_all();
+    wait_for_len(&reports, 3);
+
+    // 2) Hold worker inside next Down(100), queue 2 drags + Up(new coord 250 -> pre_up_move):
+    //    pre_up_move(250) supersedes buffered drags and dispatches right before Up(250).
+    *gate.0.lock().unwrap() = true;
+    client.send_to(b"T 1 100 240", &sock_path).unwrap();
+    let mut c2 = entered.0.lock().unwrap();
+    while *c2 < 4 {
+        c2 = entered.1.wait(c2).unwrap();
+    }
+    drop(c2);
+    for msg in ["T 1 140 240", "T 1 190 240", "T 0 250 240"] {
+        client.send_to(msg.as_bytes(), &sock_path).unwrap();
+    }
+    *gate.0.lock().unwrap() = false;
+    gate.1.notify_all();
+    wait_for_len(&reports, 6);
+
+    let got = reports.lock().unwrap().clone();
+    let decode = |(r, is_drag): &(Vec<u8>, bool)| {
+        (
+            r[1] != 0,
+            u16::from_le_bytes([r[2], r[3]]),
+            u16::from_le_bytes([r[4], r[5]]),
+            *is_drag,
+        )
+    };
+    assert_eq!(got.len(), 6);
+    assert_eq!(decode(&got[0]), (true, 100, 240, false));
+    assert_eq!(decode(&got[1]), (true, 180, 240, true));
+    assert_eq!(decode(&got[2]), (false, 180, 240, false));
+    assert_eq!(decode(&got[3]), (true, 100, 240, false));
+    assert_eq!(decode(&got[4]), (true, 250, 240, false));
+    assert_eq!(decode(&got[5]), (false, 250, 240, false));
 
     stop.store(true, Ordering::SeqCst);
     wake.signal();

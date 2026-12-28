@@ -5,7 +5,9 @@ use super::{make_test_state, make_test_state_with};
 use crate::ipc::{CarPlayHidAction, ContinuityCommand, ContinuityEvent, OemIconDescriptor};
 use crate::log;
 use crate::oem_icons::png_crc32;
-use crate::session::hid_sink::{dispatch_continuity_hid, format_send_hid_detail};
+use crate::session::hid_sink::{
+    dispatch_continuity_hid, format_send_hid_detail, send_knob_with_boost, send_touch_with_boost,
+};
 use crate::session::{DaemonRtspCallbacks, HidBridgeSink, PairingStoreBtPeerCache};
 use cprx_hid::descriptors::{HID_KNOB_UUID, HID_TOUCH_UUID};
 use cprx_hid::hid_bridge::HidOutputSink;
@@ -14,6 +16,7 @@ use cprx_iap2::bluez::BtPeerCache;
 use cprx_rtsp::bplist;
 use cprx_rtsp::events::ReverseEventSender;
 use cprx_rtsp::server::RtspCallbacks;
+use cprx_rtsp::timesync::TimeSyncBoostHandle;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
@@ -95,9 +98,55 @@ fn hid_bridge_sink_returns_false_when_idle_and_logs_drops_and_parse_errors_rate_
     assert_eq!(st.hid.suppressed_log_counts(), (2, 1));
 
     let tx = ReverseEventSender::new();
+    let boost_touch = TimeSyncBoostHandle::new();
+    let boost_knob = TimeSyncBoostHandle::new();
+    assert!(!boost_touch.is_boosted(Instant::now()));
+    assert!(send_touch_with_boost(
+        &tx,
+        Some(&boost_touch),
+        &[1, 10, 0, 20, 0],
+        true,
+        true,
+        Duration::from_secs(3),
+    ));
+    assert!(
+        boost_touch.is_boosted(Instant::now()),
+        "touch HID send must arm TimeSync radio keep-awake boost"
+    );
+    assert!(!boost_knob.is_boosted(Instant::now()));
+    assert!(send_knob_with_boost(
+        &tx,
+        Some(&boost_knob),
+        &[0, 0, 0, 1],
+        Duration::from_secs(3),
+    ));
+    assert!(
+        boost_knob.is_boosted(Instant::now()),
+        "knob HID send must arm TimeSync radio keep-awake boost"
+    );
+
     assert!(tx.send_hid_report(HID_KNOB_UUID, &[0, 0, 0, 1]));
     assert!(tx.send_touch_hid_report(HID_TOUCH_UUID, &[1, 0, 0, 0, 0], true));
     tx.close();
+    let boost_closed = TimeSyncBoostHandle::new();
+    assert!(!send_touch_with_boost(
+        &tx,
+        Some(&boost_closed),
+        &[1, 0, 0, 0, 0],
+        true,
+        false,
+        Duration::from_secs(3),
+    ));
+    assert!(!send_knob_with_boost(
+        &tx,
+        Some(&boost_closed),
+        &[0, 0, 0, 1],
+        Duration::from_secs(3),
+    ));
+    assert!(
+        !boost_closed.is_boosted(Instant::now()),
+        "closed event channel must not arm TimeSync boost"
+    );
     assert!(!tx.send_hid_report(HID_KNOB_UUID, &[0, 0, 0, 1]));
     assert!(!tx.send_touch_hid_report(HID_TOUCH_UUID, &[1, 0, 0, 0, 0], true));
 

@@ -224,6 +224,28 @@ pub fn set_tcp_quickack(fd: RawFd) {
     let _ = fd;
 }
 
+/// Bounds unsent kernel TCP send-buffer queuing via Linux `TCP_NOTSENT_LOWAT` (best-effort,
+/// non-fatal if unsupported by older kernels).
+pub fn set_tcp_notsent_lowat(fd: RawFd, bytes: u32) {
+    #[cfg(target_os = "linux")]
+    {
+        let val: libc::c_uint = bytes;
+        // SAFETY: `&val` points to a valid `c_uint` with matching `socklen_t`; `setsockopt` returns
+        // `-1` cleanly if `TCP_NOTSENT_LOWAT` is unsupported on the running kernel or `fd`.
+        unsafe {
+            libc::setsockopt(
+                fd,
+                libc::IPPROTO_TCP,
+                libc::TCP_NOTSENT_LOWAT,
+                (&val as *const libc::c_uint).cast::<libc::c_void>(),
+                std::mem::size_of::<libc::c_uint>() as libc::socklen_t,
+            );
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = (fd, bytes);
+}
+
 /// Enables kernel TCP keepalive (`10 s` idle + `5 x 3 s` probes = `25 s`) and Linux
 /// `TCP_USER_TIMEOUT = 20 s` so transient 2.4 GHz Wi-Fi congestion bursts never drop live
 /// sessions while genuinely dead half-open Wi-Fi blackholes still tear down cleanly.

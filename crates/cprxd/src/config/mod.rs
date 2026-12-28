@@ -14,6 +14,7 @@ mod cli;
 #[cfg(test)]
 mod tests;
 
+use cprx_rtsp::events::{EVENT_PIPELINE_MAX_INFLIGHT, EVENT_TOUCH_DRAG_DEFAULT_INFLIGHT};
 use cprx_rtsp::info::DISPLAY_FEATURES_DEFAULT;
 use cprx_rtsp::timesync::TimeSyncConfig;
 use std::env;
@@ -60,6 +61,7 @@ pub struct DisplayConfig {
     pub screen_rcvbuf: u32,
     pub hid_mt: bool,
     pub touch_coalesce: bool,
+    pub touch_drag_inflight: usize,
     pub right_hand_drive: bool,
 }
 
@@ -105,6 +107,9 @@ impl DisplayConfig {
                 .unwrap_or(0),
             hid_mt: parse_bool_env("CPRX_HID_MT", true),
             touch_coalesce: parse_bool_env("CPRX_TOUCH_COALESCE", true),
+            touch_drag_inflight: env_var("CPRX_TOUCH_DRAG_INFLIGHT")
+                .and_then(|s| parse_touch_drag_inflight(&s))
+                .unwrap_or(EVENT_TOUCH_DRAG_DEFAULT_INFLIGHT),
             right_hand_drive,
         }
     }
@@ -311,6 +316,14 @@ pub fn parse_display_features(raw: &str) -> Option<u32> {
     }
 }
 
+/// Parses `CPRX_TOUCH_DRAG_INFLIGHT` (clamped `1..=EVENT_PIPELINE_MAX_INFLIGHT`).
+pub fn parse_touch_drag_inflight(raw: &str) -> Option<usize> {
+    raw.trim()
+        .parse::<usize>()
+        .ok()
+        .map(|v| v.clamp(1, EVENT_PIPELINE_MAX_INFLIGHT))
+}
+
 fn timesync_from_env() -> TimeSyncConfig {
     let def = TimeSyncConfig::default();
     TimeSyncConfig {
@@ -320,6 +333,9 @@ fn timesync_from_env() -> TimeSyncConfig {
         boost_interval_ms: env_var("CPRX_TIMESYNC_BOOST_MS")
             .and_then(|s| s.parse::<u32>().ok())
             .unwrap_or(def.boost_interval_ms),
+        active_screen_interval_ms: env_var("CPRX_TIMESYNC_SCREEN_MS")
+            .and_then(|s| s.parse::<u32>().ok())
+            .unwrap_or(def.active_screen_interval_ms),
         steady_interval_ms: env_var("CPRX_TIMESYNC_STEADY_MS")
             .and_then(|s| s.parse::<u32>().ok())
             .unwrap_or(def.steady_interval_ms),

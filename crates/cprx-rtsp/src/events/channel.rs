@@ -3,14 +3,16 @@
 
 use super::queue::ReverseEventSender;
 use super::telemetry::{EventTelemetry, InflightEntry, InflightState};
+use super::wire::encode_outbound_command_into;
 use super::{
-    EVENT_PIPELINE_MAX_INFLIGHT, EVENT_READ_TIMEOUT, EVENT_WRITE_TIMEOUT, EventCommandKind,
-    EventTelemetryCallback, EventTelemetryKind, OutboundCommand,
+    EVENT_PIPELINE_MAX_INFLIGHT, EVENT_READ_TIMEOUT, EVENT_TCP_NOTSENT_LOWAT,
+    EVENT_TOUCH_DRAG_DEFAULT_INFLIGHT, EVENT_WRITE_TIMEOUT, EventCommandKind,
+    EventTelemetryCallback, EventTelemetryKind,
 };
-use crate::bplist::{self, Plist};
 use crate::rtsp_wire::{
     RtspConn, SessionLiveness, SessionStopSignal, StopReason, bind_dual_stack_tcp_qos,
-    encode_rtsp_request, query_event_tcp_info, set_socket_qos, set_tcp_keepalive, set_tcp_quickack,
+    query_event_tcp_info, set_socket_qos, set_tcp_keepalive, set_tcp_notsent_lowat,
+    set_tcp_quickack,
 };
 use cprx_hap::HapError;
 use cprx_hap::hkdf::derive_event_keys;
@@ -84,39 +86,15 @@ fn configure_event_stream(stream: &TcpStream, ac_vo_enabled: bool) {
     let _ = stream.set_write_timeout(Some(EVENT_WRITE_TIMEOUT));
     set_tcp_keepalive(stream.as_raw_fd());
     set_tcp_quickack(stream.as_raw_fd());
+    set_tcp_notsent_lowat(stream.as_raw_fd(), EVENT_TCP_NOTSENT_LOWAT);
     if ac_vo_enabled {
         set_socket_qos(stream.as_raw_fd(), 0xC0); // WMM AC_VO (DSCP CS6)
     }
 }
 
-fn encode_outbound_command(cmd: OutboundCommand, cseq: u32) -> Option<Vec<u8>> {
-    // `hidSendReport` is the sole AirPlay `/command` that is flattened at the top level
-    // (no `"params"` wrapper: `{ "type": "hidSendReport", "uuid": ..., "hidReport": ... }`).
-    let body_plist = if cmd.cmd_type == "hidSendReport" {
-        let mut entries = vec![("type".to_string(), Plist::String(cmd.cmd_type))];
-        if let Plist::Dict(kv) = cmd.params {
-            entries.extend(kv);
-        }
-        Plist::Dict(entries)
-    } else {
-        Plist::dict(vec![
-            ("type", Plist::String(cmd.cmd_type)),
-            ("params", cmd.params),
-        ])
-    };
-    let body = bplist::encode(&body_plist).ok()?;
-    Some(encode_rtsp_request(
-        "POST",
-        "/command",
-        cseq,
-        Some("application/x-apple-binary-plist"),
-        &body,
-    ))
-}
-
 enum ReaderWait {
     Pending,
-    IdleFlush { backpressure: u32 },
+    IdleFlush,
     Done,
 }
 
@@ -145,8 +123,7 @@ impl EventReader {
                 return ReaderWait::Done;
             }
             if self.on_event_log.is_some() && self.telemetry.should_flush(Instant::now()) {
-                let backpressure = std::mem::take(&mut st.backpressure_waits);
-                return ReaderWait::IdleFlush { backpressure };
+                return ReaderWait::IdleFlush;
             }
             let Ok((g, _)) = self.inflight.1.wait_timeout(st, Duration::from_millis(100)) else {
                 return ReaderWait::Done;
@@ -155,17 +132,10 @@ impl EventReader {
         }
     }
 
-    fn take_backpressure_waits(&self) -> u32 {
-        self.inflight
-            .0
-            .lock()
-            .map(|mut st| std::mem::take(&mut st.backpressure_waits))
-            .unwrap_or(0)
-    }
-
-    fn flush_cadence_if_logged(&mut self, now: Instant, backpressure: u32) {
+    fn flush_cadence_if_logged(&mut self, now: Instant) {
         if let Some(ref log_cb) = self.on_event_log {
             let coalesced = self.sender.take_coalesced_touch();
+            let backpressure = self.sender.take_backpressure_waits();
             let tcp = query_event_tcp_info(self.read_conn.raw_fd());
             if let Some(line) = self
                 .telemetry
@@ -187,6 +157,7 @@ impl EventReader {
         let Some(entry) = entry else {
             return;
         };
+        self.sender.on_inflight_acked(entry.is_touch_drag);
         self.sender.record_ack(entry.kind);
         if let Some(ref log_cb) = self.on_event_log {
             let fd = self.read_conn.raw_fd();
@@ -197,8 +168,7 @@ impl EventReader {
                 log_cb(EventTelemetryKind::HidSlowAck, &slow_line);
             }
             if self.telemetry.should_flush(acked_at) {
-                let bp = self.take_backpressure_waits();
-                self.flush_cadence_if_logged(acked_at, bp);
+                self.flush_cadence_if_logged(acked_at);
             }
         }
     }
@@ -208,8 +178,8 @@ impl EventReader {
         let mut rx_drop: Option<StopReason> = None;
         loop {
             match self.wait_for_pending() {
-                ReaderWait::IdleFlush { backpressure } => {
-                    self.flush_cadence_if_logged(Instant::now(), backpressure);
+                ReaderWait::IdleFlush => {
+                    self.flush_cadence_if_logged(Instant::now());
                     continue;
                 }
                 ReaderWait::Done => break,
@@ -237,8 +207,7 @@ impl EventReader {
             }
         }
         if self.telemetry.total_acked() > 0 {
-            let bp = self.take_backpressure_waits();
-            self.flush_cadence_if_logged(Instant::now(), bp);
+            self.flush_cadence_if_logged(Instant::now());
         }
         if let Some(reason) = rx_drop
             && !self.stop.is_stopped()
@@ -262,35 +231,10 @@ struct EventWriter {
 }
 
 impl EventWriter {
-    fn wait_for_inflight_slot(&self) -> bool {
-        // Wait for an open inflight slot BEFORE popping from the priority queue so
-        // high-priority HID reports and in-place touch drag coalescing always win
-        // while backpressured at `EVENT_PIPELINE_MAX_INFLIGHT`.
-        let mut hit_full_window = false;
-        let Ok(mut st) = self.inflight.0.lock() else {
-            return false;
-        };
-        loop {
-            if st.closed || self.stop.is_stopped() {
-                return false;
-            }
-            if st.pending.len() < EVENT_PIPELINE_MAX_INFLIGHT {
-                if hit_full_window && self.sender.queued_count() > 0 {
-                    st.backpressure_waits = st.backpressure_waits.saturating_add(1);
-                }
-                return true;
-            }
-            hit_full_window = true;
-            let Ok((g, _)) = self.inflight.1.wait_timeout(st, Duration::from_millis(100)) else {
-                return false;
-            };
-            st = g;
-        }
-    }
-
     fn register_inflight(
         &self,
         kind: EventCommandKind,
+        is_touch_drag: bool,
         enqueued_at: Instant,
         written_at: Instant,
     ) -> bool {
@@ -305,6 +249,7 @@ impl EventWriter {
         let inflight_depth = st.pending.len() + 1;
         st.pending.push_back(InflightEntry {
             kind,
+            is_touch_drag,
             enqueued_at,
             written_at,
             inflight_depth,
@@ -317,22 +262,24 @@ impl EventWriter {
         self.sender.set_connected(true);
         let mut cseq: u32 = 1;
         let mut drop_reason: Option<StopReason> = None;
+        let mut bplist_buf = Vec::with_capacity(256);
+        let mut wire_buf = Vec::with_capacity(512);
 
-        while self.wait_for_inflight_slot() {
-            let Some(cmd) = self.sender.pop_next(&self.stop) else {
-                break;
-            };
+        while let Some(cmd) = self.sender.pop_ready(&self.stop) {
             let kind = cmd.kind;
+            let is_touch_drag = cmd.is_mid_drag;
             let enqueued_at = cmd.enqueued_at;
-            let Some(wire) = encode_outbound_command(cmd, cseq) else {
+            if !encode_outbound_command_into(cmd, cseq, &mut bplist_buf, &mut wire_buf) {
+                self.sender.on_inflight_acked(is_touch_drag);
                 continue;
-            };
+            }
             cseq = cseq.wrapping_add(1).max(1);
 
-            if !self.register_inflight(kind, enqueued_at, Instant::now()) {
+            if !self.register_inflight(kind, is_touch_drag, enqueued_at, Instant::now()) {
+                self.sender.on_inflight_acked(is_touch_drag);
                 break;
             }
-            if self.write_conn.write_all_rtsp(&wire).is_err() {
+            if self.write_conn.write_all_rtsp(&wire_buf).is_err() {
                 drop_reason = Some(StopReason::EventWriteError);
                 break;
             }
@@ -353,7 +300,8 @@ impl EventWriter {
     }
 }
 
-/// Binds the Reverse Event TCP listener and spawns the encrypted event writer/reader workers.
+/// Binds the Reverse Event TCP listener and spawns the encrypted event writer/reader workers
+/// with the default mid-drag in-flight cap ([`EVENT_TOUCH_DRAG_DEFAULT_INFLIGHT`]).
 /// Returns `(bound_event_port, ReverseEventSender)`.
 pub fn spawn_reverse_event_channel(
     shared_secret: [u8; 32],
@@ -362,11 +310,31 @@ pub fn spawn_reverse_event_channel(
     liveness: Arc<SessionLiveness>,
     on_event_log: Option<EventTelemetryCallback>,
 ) -> io::Result<(u16, ReverseEventSender)> {
+    spawn_reverse_event_channel_with_drag_cap(
+        shared_secret,
+        ac_vo_enabled,
+        EVENT_TOUCH_DRAG_DEFAULT_INFLIGHT,
+        stop,
+        liveness,
+        on_event_log,
+    )
+}
+
+/// Binds the Reverse Event TCP listener and spawns the encrypted event writer/reader workers
+/// with an explicit mid-drag touch in-flight cap (clamped `1..=EVENT_PIPELINE_MAX_INFLIGHT`).
+pub fn spawn_reverse_event_channel_with_drag_cap(
+    shared_secret: [u8; 32],
+    ac_vo_enabled: bool,
+    touch_drag_max_inflight: usize,
+    stop: Arc<SessionStopSignal>,
+    liveness: Arc<SessionLiveness>,
+    on_event_log: Option<EventTelemetryCallback>,
+) -> io::Result<(u16, ReverseEventSender)> {
     let listener = bind_dual_stack_tcp_qos(0, ac_vo_enabled.then_some(0xC0))?;
     let port = listener.local_addr()?.port();
     listener.set_nonblocking(true)?;
 
-    let sender = ReverseEventSender::new();
+    let sender = ReverseEventSender::with_touch_drag_max_inflight(touch_drag_max_inflight);
     let sender_t = sender.clone();
 
     thread::Builder::new()
@@ -394,7 +362,6 @@ pub fn spawn_reverse_event_channel(
             let inflight = Arc::new((
                 Mutex::new(InflightState {
                     pending: VecDeque::with_capacity(EVENT_PIPELINE_MAX_INFLIGHT),
-                    backpressure_waits: 0,
                     closed: false,
                 }),
                 Condvar::new(),

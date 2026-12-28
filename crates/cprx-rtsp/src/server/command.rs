@@ -93,6 +93,17 @@ fn status_ok() -> Plist {
     Plist::dict(vec![("status", Plist::Int(0))])
 }
 
+fn params_updates_screen_resource(params: &Plist) -> bool {
+    params
+        .get("resources")
+        .and_then(Plist::as_array)
+        .is_some_and(|resources| {
+            resources
+                .iter()
+                .any(|r| r.get("resourceID").and_then(Plist::as_u64) == Some(1))
+        })
+}
+
 fn apply_modes_update(
     modes: &mut WireModesState,
     params: Option<&Plist>,
@@ -101,11 +112,17 @@ fn apply_modes_update(
 ) {
     if let Some(p) = params {
         let prev_speech = modes.speech_entity != 0;
+        let updates_screen = params_updates_screen_resource(p);
         modes.update_from_plist(p);
         let cur_speech = modes.speech_entity != 0;
+        let cur_screen = modes.screen_entity == 1;
         if let Some(boost) = timesync_boost {
+            let was_screen = boost.is_screen_active();
             boost.set_speech_active(cur_speech);
-            if !prev_speech && cur_speech {
+            if updates_screen {
+                boost.set_screen_active(cur_screen);
+            }
+            if (!prev_speech && cur_speech) || (updates_screen && !was_screen && cur_screen) {
                 boost.boost_for(cb.timesync_config().sanitized().boost_duration());
             }
         }

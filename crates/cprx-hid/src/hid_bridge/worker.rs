@@ -4,7 +4,7 @@
 use super::{HidDatagram, HidOutputSink, bind_unix_dgram_safe, parse_hid_datagram_bounds};
 use crate::knob::{KnobButtons, KnobCoalescer};
 use crate::pulse::HidPulseQueue;
-use crate::touch::{TouchConfig, TouchContact, TouchTracker};
+use crate::touch::{TouchConfig, TouchContact, TouchReport, TouchTracker};
 use crate::wake::WakeNotifier;
 use std::fs;
 use std::io;
@@ -130,9 +130,35 @@ impl<S: HidOutputSink> HidWorker<S> {
         }
     }
 
-    fn handle_touch(&mut self, contacts: &[TouchContact]) {
+    fn emit_touch_report(
+        &mut self,
+        pending_drag: &mut Option<TouchReport>,
+        rep: TouchReport,
+    ) -> bool {
+        if self.touch_cfg.coalesce_drags && rep.is_coalesceable_drag() {
+            if let Some(prev) = *pending_drag
+                && prev.tip_mask() != rep.tip_mask()
+            {
+                *pending_drag = None;
+                let _ = self.sink.send_touch_report_ex(&prev);
+            }
+            *pending_drag = Some(rep);
+            return true;
+        }
+        if let Some(prev) = pending_drag.take() {
+            // A same-tip `pre_up_move` supersedes a buffered mid-drag at the same contact mask;
+            // any edge with a different mask (`Up`, multi-finger add/remove) flushes `prev` first
+            // so the final drag coordinates precede the edge in strict FIFO order.
+            if prev.tip_mask() != rep.tip_mask() && !self.sink.send_touch_report_ex(&prev) {
+                return false;
+            }
+        }
+        self.sink.send_touch_report_ex(&rep)
+    }
+
+    fn handle_touch(&mut self, pending_drag: &mut Option<TouchReport>, contacts: &[TouchContact]) {
         for rep in self.touch.feed(contacts) {
-            if !self.sink.send_touch_report(&rep) {
+            if !self.emit_touch_report(pending_drag, rep) {
                 break;
             }
         }
@@ -148,8 +174,14 @@ impl<S: HidOutputSink> HidWorker<S> {
     }
 
     fn drain_datagrams(&mut self) {
-        // Drain all queued Unix SOCK_DGRAM HID datagrams immediately (< 50 us edge latency).
-        while let Ok(n) = self.sock.recv(&mut self.buf) {
+        // Drain queued Unix SOCK_DGRAM HID datagrams immediately (< 50 us edge latency),
+        // coalescing back-to-back same-tip mid-drag moves before touching the event queue.
+        const MAX_DRAIN_BATCH: usize = 64;
+        let mut pending_drag: Option<TouchReport> = None;
+        for _ in 0..MAX_DRAIN_BATCH {
+            let Ok(n) = self.sock.recv(&mut self.buf) else {
+                break;
+            };
             let parsed = std::str::from_utf8(&self.buf[..n]).ok().and_then(|s| {
                 parse_hid_datagram_bounds(
                     s,
@@ -162,9 +194,17 @@ impl<S: HidOutputSink> HidWorker<S> {
                 continue;
             };
             match msg {
-                HidDatagram::Touch(contacts) => self.handle_touch(&contacts),
-                HidDatagram::Knob { buttons, wheel } => self.handle_knob(buttons, wheel),
+                HidDatagram::Touch(contacts) => self.handle_touch(&mut pending_drag, &contacts),
+                HidDatagram::Knob { buttons, wheel } => {
+                    if let Some(drag) = pending_drag.take() {
+                        let _ = self.sink.send_touch_report_ex(&drag);
+                    }
+                    self.handle_knob(buttons, wheel);
+                }
             }
+        }
+        if let Some(drag) = pending_drag.take() {
+            let _ = self.sink.send_touch_report_ex(&drag);
         }
     }
 

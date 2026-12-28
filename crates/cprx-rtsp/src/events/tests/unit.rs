@@ -2,9 +2,14 @@
 //! Pure unit tests for Reverse Event queue coalescing and telemetry formatting.
 
 use super::super::telemetry::{EventTelemetry, InflightEntry};
-use super::super::{EVENT_TELEMETRY_MAX_SAMPLES, EventCommandKind, ReverseEventSender};
-use crate::bplist::Plist;
-use crate::rtsp_wire::{EventTcpInfo, SessionStopSignal};
+use super::super::wire::{encode_hid_report_bplist_into, encode_outbound_command_into};
+use super::super::{
+    EVENT_TELEMETRY_MAX_SAMPLES, EventCommandKind, OutboundCommand, OutboundPayload,
+    ReverseEventSender,
+};
+use crate::bplist::{self, Plist};
+use crate::rtsp_wire::{EventTcpInfo, SessionStopSignal, encode_rtsp_request};
+use std::borrow::Cow;
 use std::time::{Duration, Instant};
 
 #[test]
@@ -21,13 +26,111 @@ fn touch_coalesce_collapses_same_tip_drags_but_preserves_edges() {
     let first = tx.pop_next(&stop).unwrap();
     let second = tx.pop_next(&stop).unwrap();
     assert_eq!(
-        first.params.get("hidReport").and_then(Plist::as_data),
+        first.payload.hid_report_bytes(),
         Some(&[1, 50, 0, 20, 0][..])
     );
+    assert!(
+        !first.is_mid_drag,
+        "coalescing onto Down must keep edge status"
+    );
     assert_eq!(
-        second.params.get("hidReport").and_then(Plist::as_data),
+        second.payload.hid_report_bytes(),
         Some(&[0, 50, 0, 20, 0][..])
     );
+    assert!(!second.is_mid_drag);
+}
+
+#[test]
+fn hid_send_report_fast_encoder_matches_generic_bplist_byte_for_byte() {
+    let long_uuid = "a".repeat(260);
+    let cases: &[(&str, &[u8])] = &[
+        ("u", &[0x04]),
+        ("11111111-2222-3333-4444-555555555555", &[0x01, 0, 0, 1]),
+        ("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee", &[1, 10, 0, 20, 0]),
+        ("touch-14b-uuid", &[0x5A; 14]),
+        ("touch-15b-uuid", &[0xA5; 15]),
+        ("4c9b2e10-8a74-4b2c-9d31-6e0f5a123456", &[0x11; 24]),
+        (&long_uuid, &[0x33; 24]),
+    ];
+    let mut bplist_buf = Vec::with_capacity(256);
+    let mut wire_buf = Vec::with_capacity(512);
+    for (idx, (uuid, report)) in cases.iter().enumerate() {
+        encode_hid_report_bplist_into(uuid, report, &mut bplist_buf);
+        let generic_plist = Plist::dict(vec![
+            ("type", Plist::String("hidSendReport".into())),
+            ("uuid", Plist::String((*uuid).to_string())),
+            ("hidReport", Plist::Data((*report).to_vec())),
+        ]);
+        let generic_bplist = bplist::encode(&generic_plist).unwrap();
+        assert_eq!(
+            bplist_buf,
+            generic_bplist,
+            "bplist mismatch for uuid len={} report len={}",
+            uuid.len(),
+            report.len()
+        );
+
+        let cseq = (idx as u32) + 1;
+        let cmd = OutboundCommand {
+            payload: OutboundPayload::from_hid_report(Cow::Owned((*uuid).to_string()), report),
+            touch_tip_mask: None,
+            is_mid_drag: false,
+            enqueued_at: Instant::now(),
+            kind: EventCommandKind::Touch,
+        };
+        assert!(encode_outbound_command_into(
+            cmd,
+            cseq,
+            &mut bplist_buf,
+            &mut wire_buf
+        ));
+        let generic_wire = encode_rtsp_request(
+            "POST",
+            "/command",
+            cseq,
+            Some("application/x-apple-binary-plist"),
+            &generic_bplist,
+        );
+        assert_eq!(wire_buf, generic_wire, "RTSP wire mismatch for cseq={cseq}");
+    }
+}
+
+#[test]
+fn mid_drag_cap_gates_lone_drag_while_edges_and_knobs_bypass_without_reordering() {
+    let tx = ReverseEventSender::with_touch_drag_max_inflight(1);
+    let stop = SessionStopSignal::new();
+
+    // Down (edge) + Move1 (mid-drag) both pop immediately.
+    assert!(tx.send_touch_hid_report_classified("u", &[1, 10, 0, 20, 0], true, true));
+    let down = tx.pop_ready(&stop).unwrap();
+    assert!(!down.is_mid_drag);
+    assert!(tx.send_touch_hid_report_classified("u", &[1, 20, 0, 20, 0], true, false));
+    let mv1 = tx.pop_ready(&stop).unwrap();
+    assert!(mv1.is_mid_drag);
+
+    // While Move1 is unacked, Move2..Move4 coalesce in-place and Knob bypasses immediately.
+    assert!(tx.send_touch_hid_report_classified("u", &[1, 30, 0, 20, 0], true, false));
+    assert!(tx.send_touch_hid_report_classified("u", &[1, 40, 0, 20, 0], true, false));
+    assert!(tx.send_touch_hid_report_classified("u", &[1, 50, 0, 20, 0], true, false));
+    assert!(tx.send_knob_hid_report_static("k", &[0, 0, 0, 1]));
+    let knob = tx.pop_ready(&stop).unwrap();
+    assert_eq!(knob.kind, EventCommandKind::Knob);
+    assert_eq!(tx.take_coalesced_touch(), 2);
+
+    // Enqueuing Up behind Move4 immediately unlocks Move4 THEN Up in strict FIFO order!
+    assert!(tx.send_touch_hid_report_classified("u", &[0, 50, 0, 20, 0], true, true));
+    let mv4 = tx.pop_ready(&stop).unwrap();
+    let up = tx.pop_ready(&stop).unwrap();
+    assert_eq!(mv4.payload.hid_report_bytes(), Some(&[1, 50, 0, 20, 0][..]));
+    assert_eq!(up.payload.hid_report_bytes(), Some(&[0, 50, 0, 20, 0][..]));
+    assert!(!up.is_mid_drag);
+
+    // ACK everything and verify clean slot accounting.
+    tx.on_inflight_acked(down.is_mid_drag);
+    tx.on_inflight_acked(mv1.is_mid_drag);
+    tx.on_inflight_acked(knob.is_mid_drag);
+    tx.on_inflight_acked(mv4.is_mid_drag);
+    tx.on_inflight_acked(up.is_mid_drag);
 }
 
 #[test]
@@ -51,6 +154,7 @@ fn event_telemetry_formats_cadence_percentiles_and_resets_window() {
         let slow = tel.record_ack(
             InflightEntry {
                 kind,
+                is_touch_drag: false,
                 enqueued_at: enq,
                 written_at: wr,
                 inflight_depth: depth,
@@ -106,6 +210,7 @@ fn event_telemetry_slow_ack_threshold_and_500ms_rate_limit_suppression() {
     let below = tel.record_ack(
         InflightEntry {
             kind: EventCommandKind::Knob,
+            is_touch_drag: false,
             enqueued_at: t0,
             written_at: t0 + Duration::from_millis(1),
             inflight_depth: 1,
@@ -121,6 +226,7 @@ fn event_telemetry_slow_ack_threshold_and_500ms_rate_limit_suppression() {
         .record_ack(
             InflightEntry {
                 kind: EventCommandKind::Touch,
+                is_touch_drag: false,
                 enqueued_at: t1,
                 written_at: t1 + Duration::from_millis(5),
                 inflight_depth: 2,
@@ -142,6 +248,7 @@ fn event_telemetry_slow_ack_threshold_and_500ms_rate_limit_suppression() {
         let sup = tel.record_ack(
             InflightEntry {
                 kind: EventCommandKind::Knob,
+                is_touch_drag: false,
                 enqueued_at: enq,
                 written_at: wr,
                 inflight_depth: 5,
@@ -160,6 +267,7 @@ fn event_telemetry_slow_ack_threshold_and_500ms_rate_limit_suppression() {
         .record_ack(
             InflightEntry {
                 kind: EventCommandKind::Knob,
+                is_touch_drag: false,
                 enqueued_at: enq_emit,
                 written_at: wr_emit,
                 inflight_depth: 6,

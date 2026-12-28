@@ -52,6 +52,14 @@ fn handle_change_modes(state: &SharedRuntimeState, request: ModeChangeRequest) {
         // Host taking or borrowing MainScreen (e.g. Home/Settings or Reverse camera)
         // -> expect clean Screen TCP EOF right alongside RTSP TEARDOWN streams:[110].
         state.mark_screen_expect_teardown();
+        state.session_ctl.set_timesync_screen_active(false);
+    } else if matches!(screen, Some((2 | 4, _, _))) {
+        // Host returning MainScreen to Controller (Untake/Unborrow) -> restore active-screen
+        // keep-awake cadence and trigger an immediate radio wake burst.
+        state.session_ctl.set_timesync_screen_active(true);
+        state
+            .session_ctl
+            .boost_timesync(state.cfg.timesync_cfg.boost_duration());
     }
     let audio = request.main_audio.map(map_resource_transfer);
     let tbt = request.turn_by_turn.map(map_optional_entity);
@@ -76,7 +84,12 @@ fn handle_change_modes(state: &SharedRuntimeState, request: ModeChangeRequest) {
 fn handle_request_ui(state: &SharedRuntimeState, url: &str) {
     match state.session_ctl.event_sender() {
         Some(tx) => {
-            if !tx.send_request_ui(url) {
+            if tx.send_request_ui(url) {
+                state.session_ctl.set_timesync_screen_active(true);
+                state
+                    .session_ctl
+                    .boost_timesync(state.cfg.timesync_cfg.boost_duration());
+            } else {
                 cprx_err!(
                     "REQUEST_UI_DROP: reverse event channel closed url_len={}",
                     url.len()

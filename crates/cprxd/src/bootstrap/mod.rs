@@ -146,6 +146,7 @@ fn spawn_hid_subsystem(
         multitouch: cfg.display.hid_mt,
         display_width: cfg.display.width,
         display_height: cfg.display.height,
+        coalesce_drags: cfg.display.touch_coalesce,
     };
     match spawn_hid_bridge(
         &cfg.hid_sock,
@@ -159,12 +160,13 @@ fn spawn_hid_subsystem(
         Ok(h) => {
             cprx_life!(
                 "HID_LISTENING",
-                "unix={} geom={}x{} mt={} coalesce={}",
+                "unix={} geom={}x{} mt={} coalesce={} drag_inflight={}",
                 cfg.hid_sock.display(),
                 cfg.display.width,
                 cfg.display.height,
                 cfg.display.hid_mt,
-                cfg.display.touch_coalesce
+                cfg.display.touch_coalesce,
+                cfg.display.touch_drag_inflight
             );
             Some(h)
         }

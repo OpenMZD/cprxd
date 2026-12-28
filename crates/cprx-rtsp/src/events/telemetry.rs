@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 #[derive(Debug, Clone, Copy)]
 pub(super) struct InflightEntry {
     pub(super) kind: EventCommandKind,
+    pub(super) is_touch_drag: bool,
     pub(super) enqueued_at: Instant,
     pub(super) written_at: Instant,
     pub(super) inflight_depth: usize,
@@ -19,7 +20,6 @@ pub(super) struct InflightEntry {
 
 pub(super) struct InflightState {
     pub(super) pending: VecDeque<InflightEntry>,
-    pub(super) backpressure_waits: u32,
     pub(super) closed: bool,
 }
 

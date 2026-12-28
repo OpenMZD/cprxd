@@ -3,7 +3,7 @@
 
 use super::modes::WireModesState;
 use crate::bplist;
-use crate::events::{EventTelemetryKind, ReverseEventSender};
+use crate::events::{EVENT_TOUCH_DRAG_DEFAULT_INFLIGHT, EventTelemetryKind, ReverseEventSender};
 use crate::info::{AccessoryInfoConfig, build_info_plist};
 use crate::rtsp_wire::SessionLivenessSnapshot;
 use crate::timesync::TimeSyncConfig;
@@ -56,6 +56,10 @@ pub trait RtspCallbacks: Send + Sync + 'static {
     }
     fn wifi_iap2_config(&self) -> Option<Iap2SessionConfig>;
     fn ev_ac_vo(&self) -> bool;
+    /// Maximum simultaneously unacknowledged coalesceable mid-drag touch reports (`1..=6`).
+    fn touch_drag_max_inflight(&self) -> usize {
+        EVENT_TOUCH_DRAG_DEFAULT_INFLIGHT
+    }
     /// Adaptive RTCP TimeSync cadence configuration for wireless radio keep-awake.
     fn timesync_config(&self) -> TimeSyncConfig {
         TimeSyncConfig::default()

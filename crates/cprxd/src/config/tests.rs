@@ -37,6 +37,18 @@ fn parse_display_features_accepts_decimal_and_hex_and_rejects_zero_or_invalid() 
 }
 
 #[test]
+fn touch_drag_inflight_and_timesync_screen_defaults_and_clamping() {
+    let cfg = EnvConfig::from_env();
+    assert_eq!(cfg.display.touch_drag_inflight, 1);
+    assert_eq!(cfg.timesync_cfg.active_screen_interval_ms, 120);
+    assert_eq!(parse_touch_drag_inflight("0"), Some(1));
+    assert_eq!(parse_touch_drag_inflight("1"), Some(1));
+    assert_eq!(parse_touch_drag_inflight("3"), Some(3));
+    assert_eq!(parse_touch_drag_inflight("99"), Some(6));
+    assert_eq!(parse_touch_drag_inflight("bad"), None);
+}
+
+#[test]
 fn cli_flags_configure_sidecar_sockets_geometry_and_reject_unknown_options() {
     let mut cfg = EnvConfig::from_env();
     assert_eq!(cfg.run_dir, PathBuf::from("/run/cprxd"));

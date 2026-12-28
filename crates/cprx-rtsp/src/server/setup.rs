@@ -5,7 +5,8 @@ use super::callbacks::{AudioStreamSetup, RtspCallbacks, ScreenStreamSetup};
 use super::control::ActiveSessionControl;
 use crate::bplist::Plist;
 use crate::events::{
-    EventTelemetryCallback, EventTelemetryKind, ReverseEventSender, spawn_reverse_event_channel,
+    EventTelemetryCallback, EventTelemetryKind, ReverseEventSender,
+    spawn_reverse_event_channel_with_drag_cap,
 };
 use crate::rtsp_wire::{SessionLiveness, SessionStopSignal};
 use crate::timesync::{
@@ -71,11 +72,16 @@ fn setup_screen_stream(
         shared_secret: ctx.secret,
     };
     match ctx.cb.on_setup_screen(screen_setup) {
-        Ok(data_port) => Some(Plist::dict(vec![
-            ("type", Plist::UInt(110)),
-            ("dataPort", Plist::UInt(u64::from(data_port))),
-            ("streamConnectionID", conn_id_val),
-        ])),
+        Ok(data_port) => {
+            if let Some(ref boost) = *ctx.timesync_boost {
+                boost.set_screen_active(true);
+            }
+            Some(Plist::dict(vec![
+                ("type", Plist::UInt(110)),
+                ("dataPort", Plist::UInt(u64::from(data_port))),
+                ("streamConnectionID", conn_id_val),
+            ]))
+        }
         Err(e) => {
             ctx.cb.on_log_warn(&format!(
                 "SETUP_SCREEN_FAILED: stream_type=110 all_keys={all_keys} err={e}"
@@ -212,9 +218,10 @@ fn handle_initial_session_setup(
     let cb_ev = Arc::clone(ctx.cb);
     let on_event_log: EventTelemetryCallback =
         Arc::new(move |kind, detail| cb_ev.on_event_telemetry(kind, detail));
-    let event_port = match spawn_reverse_event_channel(
+    let event_port = match spawn_reverse_event_channel_with_drag_cap(
         ctx.secret,
         ctx.cb.ev_ac_vo(),
+        ctx.cb.touch_drag_max_inflight(),
         Arc::clone(ctx.sess_stop),
         Arc::clone(ctx.liveness),
         Some(on_event_log),

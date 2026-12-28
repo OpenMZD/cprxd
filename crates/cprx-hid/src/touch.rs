@@ -11,6 +11,9 @@ pub struct TouchConfig {
     pub multitouch: bool,
     pub display_width: u16,
     pub display_height: u16,
+    /// When `true`, consecutive same-tip mid-drag moves are coalesced during HID datagram
+    /// draining while preserving press/release, multi-finger, and pre-up edges in FIFO order.
+    pub coalesce_drags: bool,
 }
 
 impl Default for TouchConfig {
@@ -19,11 +22,12 @@ impl Default for TouchConfig {
             multitouch: true,
             display_width: DISPLAY_WIDTH,
             display_height: DISPLAY_HEIGHT,
+            coalesce_drags: true,
         }
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct TouchContact {
     pub slot: u8,
     pub down: bool,
@@ -31,15 +35,55 @@ pub struct TouchContact {
     pub y: u16,
 }
 
+/// Stack-allocated touch HID report (5-byte single-touch or 24-byte 4-slot multi-touch)
+/// carrying its active tip-switch bitmask and mid-drag classification with zero heap allocations.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TouchReport {
+    bytes: [u8; 24],
+    len: u8,
+    tip_mask: u8,
+    coalesceable_drag: bool,
+}
+
+impl TouchReport {
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.bytes[..usize::from(self.len)]
+    }
+
+    pub const fn tip_mask(&self) -> u8 {
+        self.tip_mask
+    }
+
+    /// Returns `true` iff this report is a pure same-tip mid-drag continuation (never `Down`,
+    /// `Up`, multi-finger count change, or a mandatory `pre_up_move` flush before release).
+    pub const fn is_coalesceable_drag(&self) -> bool {
+        self.coalesceable_drag
+    }
+}
+
+impl std::ops::Deref for TouchReport {
+    type Target = [u8];
+
+    fn deref(&self) -> &Self::Target {
+        self.as_bytes()
+    }
+}
+
+impl AsRef<[u8]> for TouchReport {
+    fn as_ref(&self) -> &[u8] {
+        self.as_bytes()
+    }
+}
+
 /// Immediate HID report(s) produced by [`TouchTracker::feed`].
 ///
 /// When a finger lifts at a coordinate different from its last emitted `Move`, `pre_up_move`
 /// flushes a final `touch=1` report at the release coordinate immediately before `report` carries
 /// `touch=0` so gesture recognizers observe displacement right before `touchesEnded`.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct TouchFeedReports {
-    pub pre_up_move: Option<Vec<u8>>,
-    pub report: Option<Vec<u8>>,
+    pub pre_up_move: Option<TouchReport>,
+    pub report: Option<TouchReport>,
 }
 
 impl TouchFeedReports {
@@ -49,9 +93,9 @@ impl TouchFeedReports {
 }
 
 impl IntoIterator for TouchFeedReports {
-    type Item = Vec<u8>;
+    type Item = TouchReport;
     type IntoIter =
-        std::iter::Chain<std::option::IntoIter<Vec<u8>>, std::option::IntoIter<Vec<u8>>>;
+        std::iter::Chain<std::option::IntoIter<TouchReport>, std::option::IntoIter<TouchReport>>;
 
     fn into_iter(self) -> Self::IntoIter {
         self.pre_up_move.into_iter().chain(self.report)
@@ -70,6 +114,7 @@ struct SlotState {
 pub struct TouchTracker {
     cfg: TouchConfig,
     slots: [SlotState; MAX_SLOTS],
+    last_emitted_tip_mask: u8,
 }
 
 impl TouchTracker {
@@ -77,11 +122,27 @@ impl TouchTracker {
         Self {
             cfg,
             slots: [SlotState::default(); MAX_SLOTS],
+            last_emitted_tip_mask: 0,
         }
     }
 
     pub fn reset(&mut self) {
         self.slots = [SlotState::default(); MAX_SLOTS];
+        self.last_emitted_tip_mask = 0;
+    }
+
+    fn active_tip_mask(&self) -> u8 {
+        if self.cfg.multitouch {
+            let mut m = 0u8;
+            for (i, s) in self.slots.iter().enumerate() {
+                if s.active {
+                    m |= 1 << i;
+                }
+            }
+            m
+        } else {
+            u8::from(self.slots[0].active)
+        }
     }
 
     /// Feeds one or more contacts from an incoming `T` or `MT` datagram and returns the immediate
@@ -122,7 +183,9 @@ impl TouchTracker {
                     self.slots[idx].y = ly;
                 }
             }
-            Some(self.encode_report())
+            let rep = self.encode_touch_report(false);
+            self.last_emitted_tip_mask = rep.tip_mask;
+            Some(rep)
         } else {
             None
         };
@@ -136,33 +199,53 @@ impl TouchTracker {
             }
         }
 
+        let report = if emit_now {
+            let cur_mask = self.active_tip_mask();
+            let coalesceable_drag =
+                pre_up_move.is_none() && cur_mask != 0 && cur_mask == self.last_emitted_tip_mask;
+            self.last_emitted_tip_mask = cur_mask;
+            Some(self.encode_touch_report(coalesceable_drag))
+        } else {
+            None
+        };
+
         TouchFeedReports {
             pre_up_move,
-            report: emit_now.then(|| self.encode_report()),
+            report,
+        }
+    }
+
+    fn encode_touch_report(&self, coalesceable_drag: bool) -> TouchReport {
+        let mut bytes = [0u8; 24];
+        let tip_mask = self.active_tip_mask();
+        let len = if self.cfg.multitouch {
+            for (i, s) in self.slots.iter().enumerate() {
+                let base = i * 6;
+                bytes[base] = i as u8;
+                bytes[base + 1] = u8::from(s.active);
+                bytes[base + 2..base + 4].copy_from_slice(&s.x.to_le_bytes());
+                bytes[base + 4..base + 6].copy_from_slice(&s.y.to_le_bytes());
+            }
+            24
+        } else {
+            let s = &self.slots[0];
+            bytes[0] = u8::from(s.active);
+            bytes[1..3].copy_from_slice(&s.x.to_le_bytes());
+            bytes[3..5].copy_from_slice(&s.y.to_le_bytes());
+            5
+        };
+        TouchReport {
+            bytes,
+            len,
+            tip_mask,
+            coalesceable_drag,
         }
     }
 
     /// Encodes the current slot states into either the 24-byte 4-finger Multi-Touch HID report
     /// or the 5-byte single-touch fallback report.
     pub fn encode_report(&self) -> Vec<u8> {
-        if self.cfg.multitouch {
-            let mut out = vec![0u8; 24];
-            for (i, s) in self.slots.iter().enumerate() {
-                let base = i * 6;
-                out[base] = i as u8;
-                out[base + 1] = u8::from(s.active);
-                out[base + 2..base + 4].copy_from_slice(&s.x.to_le_bytes());
-                out[base + 4..base + 6].copy_from_slice(&s.y.to_le_bytes());
-            }
-            out
-        } else {
-            let s = &self.slots[0];
-            let mut out = vec![0u8; 5];
-            out[0] = u8::from(s.active);
-            out[1..3].copy_from_slice(&s.x.to_le_bytes());
-            out[3..5].copy_from_slice(&s.y.to_le_bytes());
-            out
-        }
+        self.encode_touch_report(false).as_bytes().to_vec()
     }
 }
 
@@ -214,6 +297,8 @@ mod tests {
         }]);
         assert!(r_down.pre_up_move.is_none());
         let rep = r_down.report.unwrap();
+        assert!(!rep.is_coalesceable_drag());
+        assert_eq!(rep.tip_mask(), 0x01);
         assert_eq!(rep.len(), 24);
         assert_eq!(decode_mt_slot(&rep, 0), (0, true, 100, 200));
 
@@ -229,7 +314,57 @@ mod tests {
                 .is_empty()
         );
 
-        // Lifting at a new coordinate flushes a pre-Up Move at (160, 200) before Up.
+        // Same-tip move is classified as a coalesceable mid-drag.
+        let r_move = tracker.feed(&[TouchContact {
+            slot: 0,
+            down: true,
+            x: 130,
+            y: 200,
+        }]);
+        assert!(r_move.pre_up_move.is_none());
+        let mv = r_move.report.expect("Move report expected");
+        assert!(mv.is_coalesceable_drag());
+        assert_eq!(mv.tip_mask(), 0x01);
+        assert_eq!(decode_mt_slot(&mv, 0), (0, true, 130, 200));
+
+        // Adding a 2nd finger is a non-coalesceable edge; moving both is a coalesceable drag;
+        // lifting the 2nd finger is a non-coalesceable edge.
+        let r_down2 = tracker
+            .feed(&[TouchContact {
+                slot: 1,
+                down: true,
+                x: 220,
+                y: 200,
+            }])
+            .report
+            .unwrap();
+        assert!(!r_down2.is_coalesceable_drag());
+        assert_eq!(r_down2.tip_mask(), 0x03);
+        let r_move2 = tracker
+            .feed(&[TouchContact {
+                slot: 1,
+                down: true,
+                x: 240,
+                y: 200,
+            }])
+            .report
+            .unwrap();
+        assert!(r_move2.is_coalesceable_drag());
+        assert_eq!(r_move2.tip_mask(), 0x03);
+        let r_up2 = tracker
+            .feed(&[TouchContact {
+                slot: 1,
+                down: false,
+                x: 240,
+                y: 200,
+            }])
+            .report
+            .unwrap();
+        assert!(!r_up2.is_coalesceable_drag());
+        assert_eq!(r_up2.tip_mask(), 0x01);
+
+        // Lifting slot 0 at a new coordinate flushes a non-coalesceable pre-Up Move at (160, 200)
+        // before Up.
         let r_up = tracker.feed(&[TouchContact {
             slot: 0,
             down: false,
@@ -238,6 +373,10 @@ mod tests {
         }]);
         let pre = r_up.pre_up_move.expect("pre-Up move expected");
         let up = r_up.report.expect("Up report expected");
+        assert!(!pre.is_coalesceable_drag());
+        assert!(!up.is_coalesceable_drag());
+        assert_eq!(pre.tip_mask(), 0x01);
+        assert_eq!(up.tip_mask(), 0x00);
         assert_eq!(decode_mt_slot(&pre, 0), (0, true, 160, 200));
         assert_eq!(decode_mt_slot(&up, 0), (0, false, 160, 200));
 
@@ -260,6 +399,7 @@ mod tests {
             multitouch: false,
             display_width: 800,
             display_height: 480,
+            coalesce_drags: true,
         });
         let r = tracker.feed(&[TouchContact {
             slot: 0,
@@ -268,8 +408,8 @@ mod tests {
             y: 777,
         }]);
         assert_eq!(
-            r.report.unwrap(),
-            build_touch_tap_report(false, true, 800, 480)
+            r.report.unwrap().as_bytes(),
+            build_touch_tap_report(false, true, 800, 480).as_slice()
         );
         // Non-zero slots in single-touch mode are ignored without emitting redundant slot-0 reports.
         assert!(

@@ -226,7 +226,7 @@ fn timesync_udp_socket_sets_ac_vo_qos() {
 }
 
 #[test]
-fn timesync_cadence_covers_burst_startup_boost_speech_steady_and_stalled() {
+fn timesync_cadence_covers_burst_startup_boost_steady_and_stalled() {
     let t0 = Instant::now();
     let cfg = TimeSyncConfig::default();
     let mut cad = TimeSyncCadence::new(cfg, t0);
@@ -235,13 +235,13 @@ fn timesync_cadence_covers_burst_startup_boost_speech_steady_and_stalled() {
     // 1) Initial 5-probe lock burst at 40 ms intervals (0..200 ms) with healthy peer replies
     for i in 0..5u64 {
         let ti = t0 + Duration::from_millis(i * 40);
-        assert!(cad.is_probe_due(ti, false, false, false));
+        assert!(cad.is_probe_due(ti, TimeSyncKeepAwake::Idle, false));
         assert_eq!(
-            cad.current_interval(ti, false, false, false),
+            cad.current_interval(ti, TimeSyncKeepAwake::Idle, false),
             Duration::from_millis(40)
         );
         assert_eq!(
-            cad.recv_timeout(ti, false, false, false),
+            cad.recv_timeout(ti, TimeSyncKeepAwake::Idle, false),
             Duration::from_millis(25)
         );
         cad.on_probe_sent(ti);
@@ -250,49 +250,49 @@ fn timesync_cadence_covers_burst_startup_boost_speech_steady_and_stalled() {
 
     // 2) Startup keep-awake window (0..4000 ms) holds 80 ms cadence across SCREEN_SETUP
     let t_startup_early = t0 + Duration::from_millis(230);
-    assert!(!cad.is_probe_due(t_startup_early, false, false, false));
+    assert!(!cad.is_probe_due(t_startup_early, TimeSyncKeepAwake::Idle, false));
     let t_startup_due = t0 + Duration::from_millis(240);
     assert_eq!(
-        cad.current_interval(t_startup_due, false, false, false),
+        cad.current_interval(t_startup_due, TimeSyncKeepAwake::Idle, false),
         Duration::from_millis(80)
     );
-    assert!(cad.is_probe_due(t_startup_due, false, false, false));
+    assert!(cad.is_probe_due(t_startup_due, TimeSyncKeepAwake::Idle, false));
     assert_eq!(
-        cad.recv_timeout(t_startup_due, false, false, false),
+        cad.recv_timeout(t_startup_due, TimeSyncKeepAwake::Idle, false),
         Duration::from_millis(25)
     );
     cad.on_probe_sent(t_startup_due);
     cad.on_reply_received();
 
-    // 3) After 4 s startup window, relaxes to 500 ms steady cadence & 50 ms recv timeout
+    // 3) After 4 s startup window, idle relaxes to 500 ms steady cadence & 50 ms recv timeout
     let t5 = t0 + Duration::from_secs(5);
     assert_eq!(
-        cad.current_interval(t5, false, false, false),
+        cad.current_interval(t5, boost.keep_awake(t5), false),
         Duration::from_millis(500)
     );
     assert_eq!(
-        cad.recv_timeout(t5, false, false, false),
+        cad.recv_timeout(t5, boost.keep_awake(t5), false),
         Duration::from_millis(50)
     );
     cad.on_probe_sent(t5);
     cad.on_reply_received();
-    assert!(!cad.is_probe_due(t5 + Duration::from_millis(100), false, false, false));
+    assert!(!cad.is_probe_due(
+        t5 + Duration::from_millis(100),
+        TimeSyncKeepAwake::Idle,
+        false
+    ));
 
     // 4) Triggering a 3 s boost mid-steady-wait immediately wakes probe at 80 ms & 25 ms timeout!
     boost.boost_for_at(t5 + Duration::from_millis(50), Duration::from_secs(3));
-    assert!(boost.is_boosted(t5 + Duration::from_millis(80)));
-    assert!(cad.is_probe_due(
-        t5 + Duration::from_millis(80),
-        boost.is_boosted(t5 + Duration::from_millis(80)),
-        false,
-        false
-    ));
+    let t_b = t5 + Duration::from_millis(80);
+    assert_eq!(boost.keep_awake(t_b), TimeSyncKeepAwake::Boosted);
+    assert!(cad.is_probe_due(t_b, TimeSyncKeepAwake::Boosted, false));
     assert_eq!(
-        cad.current_interval(t5 + Duration::from_millis(80), true, false, false),
+        cad.current_interval(t_b, TimeSyncKeepAwake::Boosted, false),
         Duration::from_millis(80)
     );
     assert_eq!(
-        cad.recv_timeout(t5 + Duration::from_millis(80), true, false, false),
+        cad.recv_timeout(t_b, TimeSyncKeepAwake::Boosted, false),
         Duration::from_millis(25)
     );
     // Shorter boost never shortens an active longer boost (monotonic fetch_max)
@@ -300,32 +300,108 @@ fn timesync_cadence_covers_burst_startup_boost_speech_steady_and_stalled() {
     assert!(boost.is_boosted(t5 + Duration::from_millis(3_000)));
     assert!(!boost.is_boosted(t5 + Duration::from_millis(3_050)));
 
-    // 5) Duplex speech_active maintains 120 ms keep-awake cadence & 25 ms recv timeout
-    boost.set_speech_active(true);
-    assert!(boost.is_speech_active());
+    // 5) Watchdog stalled backs off cleanly to 2000 ms & 50 ms timeout even if boosted/screen/speech
     let t9 = t0 + Duration::from_secs(9);
     assert_eq!(
-        cad.current_interval(t9, false, boost.is_speech_active(), false),
-        Duration::from_millis(120)
-    );
-    assert_eq!(
-        cad.recv_timeout(t9, false, boost.is_speech_active(), false),
-        Duration::from_millis(25)
-    );
-
-    // 6) Watchdog stalled backs off cleanly to 2000 ms & 50 ms timeout even if boosted/speech
-    assert_eq!(
-        cad.current_interval(t9, true, true, true),
+        cad.current_interval(t9, TimeSyncKeepAwake::Boosted, true),
         Duration::from_millis(2_000)
     );
     assert_eq!(
-        cad.recv_timeout(t9, true, true, true),
+        cad.recv_timeout(t9, TimeSyncKeepAwake::ActiveScreenAndSpeech, true),
+        Duration::from_millis(50)
+    );
+    boost.clear();
+    assert!(!boost.is_boosted(t5 + Duration::from_millis(500)));
+}
+
+#[test]
+fn timesync_active_screen_cadence_and_unacked_backoff() {
+    let t0 = Instant::now();
+    let cfg = TimeSyncConfig {
+        active_screen_interval_ms: 120,
+        speech_interval_ms: 90,
+        ..Default::default()
+    };
+    let mut cad = TimeSyncCadence::new(cfg, t0);
+    let boost = TimeSyncBoostHandle::new_at(t0);
+    for i in 0..5u64 {
+        cad.on_probe_sent(t0 + Duration::from_millis(i * 40));
+        cad.on_reply_received();
+    }
+
+    let t9 = t0 + Duration::from_secs(9);
+    assert_eq!(boost.keep_awake(t9), TimeSyncKeepAwake::Idle);
+    assert_eq!(
+        cad.current_interval(t9, boost.keep_awake(t9), false),
+        Duration::from_millis(500)
+    );
+    assert_eq!(
+        cad.recv_timeout(t9, boost.keep_awake(t9), false),
         Duration::from_millis(50)
     );
 
+    // Active screen ownership holds 120 ms cadence & 25 ms recv_timeout.
+    boost.set_screen_active(true);
+    assert!(boost.is_screen_active());
+    assert_eq!(boost.keep_awake(t9), TimeSyncKeepAwake::ActiveScreen);
+    assert_eq!(
+        cad.current_interval(t9, boost.keep_awake(t9), false),
+        Duration::from_millis(120)
+    );
+    assert_eq!(
+        cad.recv_timeout(t9, boost.keep_awake(t9), false),
+        Duration::from_millis(25)
+    );
+
+    // Unacked backoff still applies during ActiveScreen (250 ms -> 500 ms) and clears on reply.
+    cad.on_probe_sent(t9);
+    assert_eq!(
+        cad.current_interval(t9, TimeSyncKeepAwake::ActiveScreen, false),
+        Duration::from_millis(u64::from(TIMESYNC_UNACKED_BACKOFF_1_MS))
+    );
+    cad.on_probe_sent(t9 + Duration::from_millis(250));
+    assert_eq!(
+        cad.current_interval(
+            t9 + Duration::from_millis(250),
+            TimeSyncKeepAwake::ActiveScreen,
+            false
+        ),
+        Duration::from_millis(u64::from(TIMESYNC_UNACKED_BACKOFF_MAX_MS))
+    );
+    assert_eq!(
+        cad.recv_timeout(
+            t9 + Duration::from_millis(250),
+            TimeSyncKeepAwake::ActiveScreen,
+            false
+        ),
+        Duration::from_millis(50)
+    );
+    cad.on_reply_received();
+
+    // ActiveScreen + Speech uses the faster of the two; clearing screen returns cleanly to Idle.
+    boost.set_speech_active(true);
+    assert_eq!(
+        boost.keep_awake(t9),
+        TimeSyncKeepAwake::ActiveScreenAndSpeech
+    );
+    assert_eq!(
+        cad.current_interval(t9, boost.keep_awake(t9), false),
+        Duration::from_millis(90)
+    );
+    boost.set_screen_active(false);
+    assert_eq!(boost.keep_awake(t9), TimeSyncKeepAwake::Speech);
+    assert_eq!(
+        cad.current_interval(t9, boost.keep_awake(t9), false),
+        Duration::from_millis(90)
+    );
     boost.clear();
-    assert!(!boost.is_boosted(t5 + Duration::from_millis(500)));
+    assert!(!boost.is_screen_active());
     assert!(!boost.is_speech_active());
+    assert_eq!(boost.keep_awake(t9), TimeSyncKeepAwake::Idle);
+    assert_eq!(
+        cad.current_interval(t9, boost.keep_awake(t9), false),
+        Duration::from_millis(500)
+    );
 }
 
 #[test]
@@ -333,16 +409,19 @@ fn timesync_config_clamps_out_of_range_values() {
     let clamped = TimeSyncConfig {
         startup_interval_ms: 5,
         boost_interval_ms: 9_999,
+        active_screen_interval_ms: 12,
         steady_interval_ms: 10,
         ..Default::default()
     }
     .sanitized();
     assert_eq!(clamped.startup_interval_ms, 40);
     assert_eq!(clamped.boost_interval_ms, 1_000);
+    assert_eq!(clamped.active_screen_interval_ms, 40);
     assert_eq!(clamped.steady_interval_ms, 100);
     let summary = clamped.format_summary();
     assert!(summary.contains("startup=40ms/4000ms"));
     assert!(summary.contains("boost=1000ms/3000ms"));
+    assert!(summary.contains("screen=40ms"));
     assert!(summary.contains("steady=100ms"));
 }
 
@@ -352,39 +431,47 @@ fn assert_healthy_burst_and_startup(cad: &mut TimeSyncCadence, t0: Instant) -> I
     // and after RX (zero setsockopt(SO_RCVTIMEO) flip-flop on the healthy hot path).
     for i in 0..5u64 {
         let ti = t0 + Duration::from_millis(i * 40);
-        assert!(cad.is_probe_due(ti, false, false, false));
+        assert!(cad.is_probe_due(ti, TimeSyncKeepAwake::Idle, false));
         assert_eq!(
-            cad.current_interval(ti, false, false, false),
+            cad.current_interval(ti, TimeSyncKeepAwake::Idle, false),
             Duration::from_millis(40)
         );
         cad.on_probe_sent(ti);
         assert_eq!(cad.unacked_probes(), 1);
         assert_eq!(
-            cad.recv_timeout(ti, false, false, false),
+            cad.recv_timeout(ti, TimeSyncKeepAwake::Idle, false),
             Duration::from_millis(25),
             "in-flight healthy probe (elapsed=0 ms) must keep 25 ms recv_timeout"
         );
         assert_eq!(
-            cad.recv_timeout(ti + Duration::from_millis(24), false, false, false),
+            cad.recv_timeout(
+                ti + Duration::from_millis(24),
+                TimeSyncKeepAwake::Idle,
+                false
+            ),
             Duration::from_millis(25),
             "in-flight healthy probe (< 25 ms RTT) must keep 25 ms recv_timeout"
         );
         cad.on_reply_received();
         assert_eq!(cad.unacked_probes(), 0);
         assert_eq!(
-            cad.recv_timeout(ti + Duration::from_millis(5), false, false, false),
+            cad.recv_timeout(
+                ti + Duration::from_millis(5),
+                TimeSyncKeepAwake::Idle,
+                false
+            ),
             Duration::from_millis(25)
         );
     }
     let t_ok = t0 + Duration::from_millis(240);
-    assert!(cad.is_probe_due(t_ok, false, false, false));
+    assert!(cad.is_probe_due(t_ok, TimeSyncKeepAwake::Idle, false));
     assert_eq!(
-        cad.current_interval(t_ok, false, false, false),
+        cad.current_interval(t_ok, TimeSyncKeepAwake::Idle, false),
         Duration::from_millis(80)
     );
     cad.on_probe_sent(t_ok);
     assert_eq!(
-        cad.recv_timeout(t_ok, false, false, false),
+        cad.recv_timeout(t_ok, TimeSyncKeepAwake::Idle, false),
         Duration::from_millis(25),
         "in-flight startup probe must keep 25 ms recv_timeout without setsockopt churn"
     );
@@ -404,43 +491,44 @@ fn assert_unacked_pause_backoff(
     let mut pause_probes = 0u32;
     for step_ms in (0u64..=3_500).step_by(10) {
         let now = t_pause_start + Duration::from_millis(step_ms);
-        let boosted = step_ms >= 500;
-        if cad.is_probe_due(now, boosted, false, false) {
+        let ka = if step_ms >= 500 {
+            TimeSyncKeepAwake::Boosted
+        } else {
+            TimeSyncKeepAwake::Idle
+        };
+        if cad.is_probe_due(now, ka, false) {
             cad.on_probe_sent(now);
             pause_probes += 1;
             if pause_probes == 1 {
                 assert_eq!(cad.unacked_probes(), 1);
                 assert_eq!(
-                    cad.current_interval(now, boosted, false, false),
+                    cad.current_interval(now, ka, false),
                     Duration::from_millis(u64::from(TIMESYNC_UNACKED_BACKOFF_1_MS))
                 );
                 assert_eq!(
-                    cad.recv_timeout(now, boosted, false, false),
+                    cad.recv_timeout(now, ka, false),
                     Duration::from_millis(25),
                     "right after probe #1 send (elapsed=0 ms), recv_timeout stays 25 ms"
                 );
                 assert_eq!(
-                    cad.recv_timeout(now + Duration::from_millis(25), boosted, false, false),
+                    cad.recv_timeout(now + Duration::from_millis(25), ka, false),
                     Duration::from_millis(50),
                     "after first 25 ms recv_from miss, recv_timeout relaxes cleanly to 50 ms"
                 );
             } else {
                 assert!(cad.unacked_probes() >= 2);
                 assert_eq!(
-                    cad.current_interval(now, boosted, false, false),
+                    cad.current_interval(now, ka, false),
                     Duration::from_millis(u64::from(TIMESYNC_UNACKED_BACKOFF_MAX_MS))
                 );
                 assert_eq!(
-                    cad.recv_timeout(now, boosted, false, false),
+                    cad.recv_timeout(now, ka, false),
                     Duration::from_millis(50),
                     "probe #2+ (unacked >= 2) stays at 50 ms recv_timeout even at elapsed=0 ms"
                 );
             }
         } else if pause_probes == 1 && step_ms >= 30 {
-            assert_eq!(
-                cad.recv_timeout(now, boosted, false, false),
-                Duration::from_millis(50)
-            );
+            assert_eq!(cad.recv_timeout(now, ka, false), Duration::from_millis(50));
         }
     }
     assert_eq!(
@@ -450,7 +538,7 @@ fn assert_unacked_pause_backoff(
     let t_pause_end = t_pause_start + Duration::from_millis(3_500);
     // Watchdog stalled still takes precedence at 2,000 ms even when unacked
     assert_eq!(
-        cad.current_interval(t_pause_end, true, true, true),
+        cad.current_interval(t_pause_end, TimeSyncKeepAwake::Boosted, true),
         Duration::from_millis(2_000)
     );
     // Steady interval longer than 500 ms is never shortened by unacked backoff
@@ -463,7 +551,7 @@ fn assert_unacked_pause_backoff(
         slow_cad.on_probe_sent(t0);
     }
     assert_eq!(
-        slow_cad.current_interval(t0 + Duration::from_secs(10), false, false, false),
+        slow_cad.current_interval(t0 + Duration::from_secs(10), TimeSyncKeepAwake::Idle, false),
         Duration::from_millis(1_500)
     );
     t_pause_end
@@ -482,20 +570,28 @@ fn timesync_cadence_backs_off_while_unacked_and_resumes_immediately_on_reply() {
     cad.on_reply_received();
     assert_eq!(cad.unacked_probes(), 0);
     assert_eq!(
-        cad.current_interval(t_pause_end, true, false, false),
+        cad.current_interval(t_pause_end, TimeSyncKeepAwake::Boosted, false),
         Duration::from_millis(80)
     );
     assert_eq!(
-        cad.recv_timeout(t_pause_end, true, false, false),
+        cad.recv_timeout(t_pause_end, TimeSyncKeepAwake::Boosted, false),
         Duration::from_millis(25)
     );
-    assert!(cad.is_probe_due(t_pause_end, true, false, false));
+    assert!(cad.is_probe_due(t_pause_end, TimeSyncKeepAwake::Boosted, false));
     cad.on_probe_sent(t_pause_end);
     assert_eq!(
-        cad.recv_timeout(t_pause_end, true, false, false),
+        cad.recv_timeout(t_pause_end, TimeSyncKeepAwake::Boosted, false),
         Duration::from_millis(25)
     );
     cad.on_reply_received();
-    assert!(!cad.is_probe_due(t_pause_end + Duration::from_millis(79), true, false, false));
-    assert!(cad.is_probe_due(t_pause_end + Duration::from_millis(80), true, false, false));
+    assert!(!cad.is_probe_due(
+        t_pause_end + Duration::from_millis(79),
+        TimeSyncKeepAwake::Boosted,
+        false
+    ));
+    assert!(cad.is_probe_due(
+        t_pause_end + Duration::from_millis(80),
+        TimeSyncKeepAwake::Boosted,
+        false
+    ));
 }

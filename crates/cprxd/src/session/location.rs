@@ -2,8 +2,19 @@
 //! Per-kind (`GGA`/`RMC`/`HDT`) rate-limiting, coalescing, and fail-loudly log throttling for
 //! CarPlay Wi-Fi iAP2 `LocationInformation` (`0xFFFB`) forwarding.
 
+use super::SharedRuntimeState;
+use crate::ipc::{ContinuityEvent, NmeaSentenceMask};
+use crate::{cprx_err, cprx_life};
+use cprx_iap2::control::LocationMask;
 use cprx_iap2::nmea::{NmeaSentenceKind, NormalizedNmea};
+#[cfg(test)]
+use std::sync::Arc;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
+
+#[cfg(test)]
+pub(super) type LocationTxHook = Arc<dyn Fn(&[u8]) -> Result<(), &'static str> + Send + Sync>;
 
 /// Minimum interval between forwarded `0xFFFB` sentences of the SAME NMEA kind (`<= 2 Hz`).
 /// Independent per-kind slots (`GGA`, `RMC`, `HDT`) ensure line-by-line feeders sending `$GPGGA`
@@ -101,4 +112,181 @@ pub(crate) fn format_nmea_kinds(items: &[NormalizedNmea]) -> String {
         parts.push(name);
     }
     parts.join(",")
+}
+
+/// Encapsulates active location state, NMEA sentence mask, and per-kind TX forwarder.
+#[derive(Default)]
+pub(super) struct LocationRuntimeState {
+    active: AtomicBool,
+    mask: Mutex<LocationMask>,
+    fwd: Mutex<LocationForwarder>,
+    #[cfg(test)]
+    tx_hook: Mutex<Option<LocationTxHook>>,
+}
+
+impl LocationRuntimeState {
+    pub(super) fn is_active(&self) -> bool {
+        self.active.load(Ordering::Acquire)
+    }
+
+    pub(super) fn mask(&self) -> LocationMask {
+        self.mask.lock().map(|g| *g).unwrap_or_default()
+    }
+
+    pub(super) fn reset_forwarder(&self) {
+        if let Ok(mut g) = self.fwd.lock() {
+            g.reset_session();
+        }
+    }
+
+    pub(super) fn set_control(&self, active: bool, mask: LocationMask) {
+        self.active.store(active, Ordering::SeqCst);
+        if let Ok(mut g) = self.mask.lock() {
+            *g = mask;
+        }
+        if !active {
+            self.reset_forwarder();
+        }
+    }
+
+    pub(super) fn reset_for_new_session(&self) {
+        self.active.store(false, Ordering::SeqCst);
+        if let Ok(mut g) = self.mask.lock() {
+            *g = LocationMask::default();
+        }
+        self.reset_forwarder();
+    }
+
+    pub(super) fn take_active_and_reset(&self) -> bool {
+        let was_active = self.active.swap(false, Ordering::SeqCst);
+        if let Ok(mut g) = self.mask.lock() {
+            *g = LocationMask::default();
+        }
+        self.reset_forwarder();
+        was_active
+    }
+
+    pub(super) fn active_replay_event(&self) -> Option<ContinuityEvent> {
+        if !self.is_active() {
+            return None;
+        }
+        Some(ContinuityEvent::LocationControl {
+            active: true,
+            mask: NmeaSentenceMask::from_iap2_mask(self.mask()),
+        })
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_tx_hook(&self, hook: Option<LocationTxHook>) {
+        if let Ok(mut g) = self.tx_hook.lock() {
+            *g = hook;
+        }
+    }
+}
+
+impl SharedRuntimeState {
+    fn dispatch_location_csm(&self, csm_bytes: &[u8]) -> Result<(), &'static str> {
+        #[cfg(test)]
+        if let Ok(g) = self.location.tx_hook.lock()
+            && let Some(ref hook) = *g
+        {
+            return hook(csm_bytes);
+        }
+        self.session_ctl.send_wifi_iap2_csm(csm_bytes)
+    }
+
+    fn forward_nmea_batch(&self, source: &str, batch: cprx_iap2::nmea::NmeaBatchResult) {
+        let now = Instant::now();
+        if batch.rejected > 0 {
+            let log_suppressed = self
+                .location
+                .fwd
+                .lock()
+                .ok()
+                .and_then(|mut g| g.take_parse_err_log(now));
+            if let Some(suppressed) = log_suppressed {
+                cprx_err!(
+                    "LOCATION_TX_ERR: source={source} reason=invalid_nmea rejected={} suppressed={suppressed}",
+                    batch.rejected
+                );
+            }
+        }
+        if batch.forward.is_empty() {
+            return;
+        }
+        let due = match self.location.fwd.lock() {
+            Ok(g) => g.select_due(now, batch.forward),
+            Err(_) => return,
+        };
+        if due.is_empty() {
+            return;
+        }
+        let wire_sentences: Vec<String> = due.iter().map(|n| n.wire.clone()).collect();
+        let csm =
+            cprx_iap2::control::Iap2ControlSession::encode_location_information(&wire_sentences);
+        match self.dispatch_location_csm(&csm) {
+            Ok(()) => {
+                let first = self
+                    .location
+                    .fwd
+                    .lock()
+                    .map(|mut g| g.mark_sent(now, &due))
+                    .unwrap_or(false);
+                if first {
+                    let kinds = format_nmea_kinds(&due);
+                    cprx_life!(
+                        "LOCATION_TX_ACTIVE",
+                        "source={source} sentences={} kinds={kinds}",
+                        due.len()
+                    );
+                }
+            }
+            Err(reason) => {
+                let log_suppressed = self
+                    .location
+                    .fwd
+                    .lock()
+                    .ok()
+                    .and_then(|mut g| g.take_tx_err_log(now));
+                if let Some(suppressed) = log_suppressed {
+                    cprx_err!(
+                        "LOCATION_TX_ERR: source={source} reason={reason} suppressed={suppressed}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// Validates, `$GN -> $GP`-normalizes, mask-filters, rate-limits (`<= 2 Hz` per kind), and
+    /// forwards NMEA-0183 sentences from `ContinuityCommand::SendLocation` onto Wi-Fi iAP2
+    /// `LocationInformation` (`0xFFFB`). Fails closed silently when `!location_active`.
+    pub fn forward_nmea_sentences(&self, source: &str, sentences: &[String]) {
+        if !self.location.is_active() {
+            return;
+        }
+        let mask = self.location.mask();
+        let batch = cprx_iap2::nmea::parse_and_filter_nmea_batch(
+            sentences.iter().map(String::as_str),
+            mask,
+        );
+        self.forward_nmea_batch(source, batch);
+    }
+
+    /// Validates, `$GN -> $GP`-normalizes, mask-filters, rate-limits (`<= 2 Hz` per kind), and
+    /// forwards a raw `/run/cprxd/gps.sock` NMEA-0183 datagram onto Wi-Fi iAP2
+    /// `LocationInformation` (`0xFFFB`). Fails closed silently when `!location_active`.
+    pub fn handle_gps_datagram(&self, raw: &[u8]) {
+        if !self.location.is_active() {
+            return;
+        }
+        let mask = self.location.mask();
+        let batch = cprx_iap2::nmea::parse_nmea_datagram(raw, mask).unwrap_or(
+            cprx_iap2::nmea::NmeaBatchResult {
+                forward: Vec::new(),
+                ignored_valid: 0,
+                rejected: 1,
+            },
+        );
+        self.forward_nmea_batch("gps_sock", batch);
+    }
 }

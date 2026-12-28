@@ -1,29 +1,23 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
-# Clean-room structural complexity & monotonic ratchet gate for cprxd.
-# Enforces hard LOC ceilings for new Rust modules and prevents grandfathered monoliths or
-# Clippy structural allow suppressions from growing (shrinks monotonically to zero debt).
+# Clean-room zero-exemption structural complexity gate for cprxd.
+# Enforces hard LOC ceilings and zero structural Clippy allow/expect suppressions across crates/.
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd -P)"
-BASELINE="${CPRXD_STRUCTURE_BASELINE:-$ROOT_DIR/scripts/structure-baseline.json}"
-MODE="check"
 
 case "${1:-}" in
     "") ;;
-    --print-baseline)
-        MODE="print-baseline"
-        ;;
     -h|--help)
         cat >&2 <<'EOF'
-Usage: scripts/check-structure.sh [--print-baseline]
+Usage: scripts/check-structure.sh
 
-Enforces structural complexity caps and monotonic ratchet ceilings across crates/:
-  - New non-test .rs files: prod_loc <= 500, inline #[cfg(test)] <= 250
-  - New sibling test files (tests.rs / tests/*.rs): test_loc <= 800
-  - Zero crate-wide #![allow(clippy::<structural>)] suppressions
-  - Zero new #[allow(clippy::<structural>)] suppressions beyond scripts/structure-baseline.json
-  - Zero growth (+0 LOC) in grandfathered monoliths listed in scripts/structure-baseline.json
+Enforces permanent zero-exemption structural complexity caps across crates/:
+  - Non-test .rs files: prod_loc <= 500, inline #[cfg(test)] <= 250
+  - Sibling test files (tests.rs / tests/*.rs): test_loc <= 800
+  - Zero broad lint-group suppressions (warnings / clippy::all / pedantic / restriction / complexity / perf / nursery)
+  - Zero tracked structural Clippy allow/expect suppressions (#![...] or #[...], including nested cfg_attr)
+  - Zero grandfathering baseline files (scripts/structure-baseline.json must not exist)
 EOF
         exit 0
         ;;
@@ -38,17 +32,14 @@ command -v python3 >/dev/null 2>&1 || {
     exit 1
 }
 
-python3 - "$ROOT_DIR" "$BASELINE" "$MODE" <<'PY'
+python3 - "$ROOT_DIR" <<'PY'
 import collections
-import json
 import pathlib
 import re
 import subprocess
 import sys
 
 root = pathlib.Path(sys.argv[1])
-baseline_path = pathlib.Path(sys.argv[2])
-mode = sys.argv[3]
 
 HARD_MAX_PROD_LOC = 500
 HARD_MAX_INLINE_TEST_LOC = 250
@@ -334,6 +325,14 @@ def analyze_rs_file(path: pathlib.Path, rel: str):
     }
 
 
+failures = []
+
+legacy_baseline = root / "scripts" / "structure-baseline.json"
+if legacy_baseline.exists() or legacy_baseline.is_symlink():
+    failures.append(
+        "scripts/structure-baseline.json must not exist: cprxd enforces permanent zero-exemption structural rules."
+    )
+
 proc = subprocess.run(
     ["git", "-C", str(root), "ls-files", "--cached", "--others", "--exclude-standard", "--", "crates/*.rs"],
     check=True,
@@ -352,60 +351,6 @@ for rel in rs_rels:
         continue
     metrics[rel] = analyze_rs_file(p, rel)
 
-if mode == "print-baseline":
-    files_entry = {}
-    allows_entry = {}
-    for rel in sorted(metrics):
-        m = metrics[rel]
-        test_cap = HARD_MAX_TEST_FILE_LOC if m["is_test_file"] else HARD_MAX_INLINE_TEST_LOC
-        if m["prod_loc"] > HARD_MAX_PROD_LOC or m["test_loc"] > test_cap:
-            entry = {}
-            if m["prod_loc"] > HARD_MAX_PROD_LOC:
-                entry["max_prod_loc"] = m["prod_loc"]
-            if m["test_loc"] > test_cap:
-                entry["max_test_loc"] = m["test_loc"]
-            files_entry[rel] = entry
-        if m["outer_allows"]:
-            allows_entry[rel] = m["outer_allows"]
-    doc = {
-        "limits": {
-            "max_prod_loc": HARD_MAX_PROD_LOC,
-            "max_inline_test_loc": HARD_MAX_INLINE_TEST_LOC,
-            "max_test_file_loc": HARD_MAX_TEST_FILE_LOC,
-        },
-        "tracked_clippy_allows": list(TRACKED_CLIPPY_ALLOWS),
-        "files": files_entry,
-        "clippy_allows": allows_entry,
-    }
-    print(json.dumps(doc, indent=2) + "\n", end="")
-    sys.exit(0)
-
-if not baseline_path.is_file():
-    print(f"ERROR: structural ratchet baseline missing: {baseline_path}", file=sys.stderr)
-    sys.exit(1)
-
-baseline = json.loads(baseline_path.read_text(encoding="utf-8"))
-b_limits = baseline.get("limits", {})
-if (
-    b_limits.get("max_prod_loc") != HARD_MAX_PROD_LOC
-    or b_limits.get("max_inline_test_loc") != HARD_MAX_INLINE_TEST_LOC
-    or b_limits.get("max_test_file_loc") != HARD_MAX_TEST_FILE_LOC
-):
-    print("FAIL: scripts/structure-baseline.json limits drifted from scripts/check-structure.sh", file=sys.stderr)
-    sys.exit(1)
-if baseline.get("tracked_clippy_allows") != list(TRACKED_CLIPPY_ALLOWS):
-    print(
-        "FAIL: scripts/structure-baseline.json tracked_clippy_allows drifted from scripts/check-structure.sh",
-        file=sys.stderr,
-    )
-    sys.exit(1)
-
-b_files = baseline.get("files", {})
-b_allows = baseline.get("clippy_allows", {})
-
-failures = []
-
-# 1. Check every active Rust file against hard caps or monotonic ratchet ceilings
 for rel, m in sorted(metrics.items()):
     if m["broad_allows"]:
         failures.append(
@@ -418,55 +363,25 @@ for rel, m in sorted(metrics.items()):
             "Use clean domain splits or typed enums instead of module-wide suppressions."
         )
 
-    f_base = b_files.get(rel, {})
-    prod_cap = f_base.get("max_prod_loc", HARD_MAX_PROD_LOC)
-    test_default = HARD_MAX_TEST_FILE_LOC if m["is_test_file"] else HARD_MAX_INLINE_TEST_LOC
-    test_cap = f_base.get("max_test_loc", test_default)
-
-    if m["prod_loc"] > prod_cap:
-        kind = "grandfathered ratchet ceiling" if "max_prod_loc" in f_base else "hard cap"
+    test_cap = HARD_MAX_TEST_FILE_LOC if m["is_test_file"] else HARD_MAX_INLINE_TEST_LOC
+    if m["prod_loc"] > HARD_MAX_PROD_LOC:
         failures.append(
-            f"{rel}: prod_loc={m['prod_loc']} exceeds {kind} ({prod_cap}). "
+            f"{rel}: prod_loc={m['prod_loc']} exceeds hard cap ({HARD_MAX_PROD_LOC}). "
             "Split cleanly by domain module (~200-450 prod LOC) rather than growing monoliths or code-golfing."
         )
     if m["test_loc"] > test_cap:
-        kind = "grandfathered ratchet ceiling" if "max_test_loc" in f_base else "hard cap"
         hint = (
             "Split large test suites into focused domain test files (<= 800 LOC)."
             if m["is_test_file"]
             else "Extract inline #[cfg(test)] suites > 250 LOC into a sibling tests.rs or tests/ module."
         )
-        failures.append(f"{rel}: test_loc={m['test_loc']} exceeds {kind} ({test_cap}). {hint}")
+        failures.append(f"{rel}: test_loc={m['test_loc']} exceeds hard cap ({test_cap}). {hint}")
 
-    a_base = b_allows.get(rel, {})
     for lint, count in sorted(m["outer_allows"].items()):
-        allowed = a_base.get(lint, 0)
-        if count > allowed:
-            failures.append(
-                f"{rel}: #[allow(clippy::{lint})] count={count} exceeds ratchet ceiling ({allowed}). "
-                "Refactor cleanly (extract helper, context struct, or typed enum) instead of adding new suppressions."
-            )
-
-# 2. Detect stale baseline entries (deleted files, non-exceeding ceilings, or zero/unknown allows)
-for rel, f_base in sorted(b_files.items()):
-    if rel not in metrics:
-        failures.append(f"structure-baseline.json: stale files entry for removed/renamed file '{rel}' — delete it to lock in the gain.")
-        continue
-    test_default = HARD_MAX_TEST_FILE_LOC if metrics[rel]["is_test_file"] else HARD_MAX_INLINE_TEST_LOC
-    if "max_prod_loc" in f_base and f_base["max_prod_loc"] <= HARD_MAX_PROD_LOC:
-        failures.append(f"structure-baseline.json: '{rel}' max_prod_loc ({f_base['max_prod_loc']}) <= hard cap ({HARD_MAX_PROD_LOC}) — remove it.")
-    if "max_test_loc" in f_base and f_base["max_test_loc"] <= test_default:
-        failures.append(f"structure-baseline.json: '{rel}' max_test_loc ({f_base['max_test_loc']}) <= hard cap ({test_default}) — remove it.")
-
-for rel, a_base in sorted(b_allows.items()):
-    if rel not in metrics:
-        failures.append(f"structure-baseline.json: stale clippy_allows entry for removed/renamed file '{rel}' — delete it.")
-        continue
-    for lint, cap in sorted(a_base.items()):
-        if lint not in TRACKED_SET:
-            failures.append(f"structure-baseline.json: untracked lint '{lint}' under '{rel}'.")
-        elif cap <= 0:
-            failures.append(f"structure-baseline.json: non-positive allow ceiling ({cap}) for '{rel}::{lint}' — remove it.")
+        failures.append(
+            f"{rel}: #[allow/expect(clippy::{lint})] count={count} forbidden under permanent zero-exemption enforcement. "
+            "Refactor cleanly (extract helper, context struct, or typed enum) instead of adding suppressions."
+        )
 
 total_prod = sum(m["prod_loc"] for m in metrics.values())
 total_test = sum(m["test_loc"] for m in metrics.values())
@@ -479,9 +394,9 @@ if failures:
     sys.exit(1)
 
 print(
-    f"PASS: structural complexity & monotonic ratchet verified "
+    f"PASS: zero-exemption structural complexity gate verified "
     f"(files={len(metrics)}, prod_loc={total_prod}, test_loc={total_test}, "
-    f"grandfathered_files={len(b_files)}, grandfathered_allows={total_allows})"
+    f"exemptions=0, tracked_allows={total_allows})"
 )
 print("STRUCTURE GATE: PASS")
 PY

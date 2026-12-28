@@ -15,7 +15,6 @@ use cprx_media::mixer::{AudioRingStats, MixerCallbacks};
 use cprx_media::screen::ScreenCallbacks;
 use cprx_rtsp::events::ReverseEventSender;
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 pub(super) const HID_WARN_LOG_INTERVAL: Duration = Duration::from_secs(5);
@@ -37,10 +36,14 @@ pub struct HidBridgeSink {
 impl HidOutputSink for HidBridgeSink {
     fn send_touch_report(&self, report: &[u8]) -> bool {
         let sent = self.state.session_ctl.event_sender().is_some_and(|tx| {
-            tx.send_touch_hid_report(HID_TOUCH_UUID, report, self.state.cfg.touch_coalesce)
+            tx.send_touch_hid_report(
+                HID_TOUCH_UUID,
+                report,
+                self.state.cfg.display.touch_coalesce,
+            )
         });
         if sent {
-            if !self.state.hid_first_touch.swap(true, Ordering::AcqRel) {
+            if self.state.hid.mark_first_touch() {
                 cprx_life!("HID_FIRST_TOUCH", "len={}", report.len());
             }
         } else {
@@ -56,7 +59,7 @@ impl HidOutputSink for HidBridgeSink {
             .event_sender()
             .is_some_and(|tx| tx.send_knob_hid_report(HID_KNOB_UUID, report));
         if sent {
-            if !self.state.hid_first_knob.swap(true, Ordering::AcqRel) {
+            if self.state.hid.mark_first_knob() {
                 cprx_life!(
                     "HID_FIRST_KNOB",
                     "btn=0x{:02x} dx={} dy={} wheel={}",
@@ -93,7 +96,7 @@ impl HidOutputSink for HidBridgeSink {
     }
 
     fn take_session_reset(&self) -> bool {
-        self.state.hid_session_reset.swap(false, Ordering::AcqRel)
+        self.state.hid.take_session_reset()
     }
 
     fn on_parse_error(&self, raw: &[u8]) {
@@ -101,7 +104,7 @@ impl HidOutputSink for HidBridgeSink {
     }
 
     fn wake_notifier(&self) -> Option<Arc<WakeNotifier>> {
-        self.state.hid_wake.clone()
+        self.state.hid.wake()
     }
 }
 
@@ -184,7 +187,7 @@ impl ScreenCallbacks for DaemonScreenCallbacks {
         log::emit_boot_stage("first_idr", Some("screen"));
         cprx_life!("SCREEN_FIRST_IDR", "bytes={idr_bytes}");
         self.state.cancel_iap2_defer();
-        if self.state.cfg.wifi_iap2 {
+        if self.state.cfg.iap2.wifi_iap2 {
             self.state.session_ctl.start_wifi_iap2();
         }
     }

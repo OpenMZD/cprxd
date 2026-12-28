@@ -1,0 +1,347 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! Inbound `ContinuityCommand` handlers for `control.sock`.
+
+use super::hid_sink::dispatch_continuity_hid;
+use super::policy::resolve_disconnect_targets;
+use super::telemetry::format_mode_change_request_summary;
+use super::{DEFAULT_PAIRING_MODE_TIMEOUT, SharedRuntimeState};
+use crate::ipc::{
+    ContinuityCommand, ContinuityEvent, Entity, ModeChangeRequest, ModeTransferType,
+    ResourceConstraint, ResourceTransfer, SpeechMode,
+};
+use crate::{cprx_err, cprx_info, cprx_life};
+use cprx_hap::store::is_read_only_fs_error;
+use cprx_iap2::bt_cache::normalize_mac;
+use cprx_rtsp::events::EventPriority;
+use cprx_rtsp::server::build_change_modes_plist;
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
+use std::time::{Duration, Instant};
+
+fn map_resource_transfer(tr: ResourceTransfer) -> (u8, u16, u16) {
+    let tt = match (tr.transfer, tr.entity) {
+        (ModeTransferType::Take, Entity::Controller) => 2, // Untake
+        (ModeTransferType::Take, Entity::Accessory) => 1,  // Take
+        (ModeTransferType::Borrow, _) => 3,
+        (ModeTransferType::Unborrow, _) => 4,
+    };
+    let map_c = |c: Option<ResourceConstraint>| match c {
+        Some(ResourceConstraint::Never) => 1000,
+        Some(ResourceConstraint::UserInitiated) => 500,
+        Some(ResourceConstraint::Anytime) | None => 100,
+    };
+    (tt, map_c(tr.take_constraint), map_c(tr.borrow_constraint))
+}
+
+fn map_optional_entity(e: Option<Entity>) -> u8 {
+    match e {
+        None => 0,
+        Some(Entity::Controller) => 1,
+        Some(Entity::Accessory) => 2,
+    }
+}
+
+fn handle_change_modes(state: &SharedRuntimeState, request: ModeChangeRequest) {
+    let Some(tx) = state.session_ctl.event_sender() else {
+        cprx_life!("CHANGE_MODES_IGNORED", "reason=no_active_session");
+        return;
+    };
+    let summary = format_mode_change_request_summary(&request);
+    let screen = request.screen.map(map_resource_transfer);
+    if matches!(screen, Some((1 | 3, _, _))) {
+        // Host taking or borrowing MainScreen (e.g. Home/Settings or Reverse camera)
+        // -> expect clean Screen TCP EOF right alongside RTSP TEARDOWN streams:[110].
+        state.mark_screen_expect_teardown();
+    }
+    let audio = request.main_audio.map(map_resource_transfer);
+    let tbt = request.turn_by_turn.map(map_optional_entity);
+    let call = request.phone_call.map(map_optional_entity);
+    let speech = request.speech.map(|opt| match opt {
+        None => (0u8, -1i8),
+        Some(s) => (
+            map_optional_entity(Some(s.entity)),
+            match s.mode {
+                SpeechMode::Speaking => 1,
+                SpeechMode::Recognizing => 2,
+            },
+        ),
+    });
+    let pl = build_change_modes_plist(screen, audio, tbt, call, speech);
+    cprx_life!("CHANGE_MODES_TX", "dir=host {summary}");
+    if !tx.send_command("changeModes", pl, EventPriority::Control) {
+        cprx_err!("CHANGE_MODES_DROP: reverse event channel closed {summary}");
+    }
+}
+
+fn handle_request_ui(state: &SharedRuntimeState, url: &str) {
+    match state.session_ctl.event_sender() {
+        Some(tx) => {
+            if !tx.send_request_ui(url) {
+                cprx_err!(
+                    "REQUEST_UI_DROP: reverse event channel closed url_len={}",
+                    url.len()
+                );
+            }
+        }
+        None => {
+            cprx_life!(
+                "REQUEST_UI_IGNORED",
+                "reason=no_active_session url_len={}",
+                url.len()
+            );
+        }
+    }
+}
+
+fn handle_disconnect_session(state: &SharedRuntimeState, clear_flag: bool, bt_mac: Option<String>) {
+    // Record the disconnected peer's BT MAC, HAP controller_id, and live peer IP BEFORE
+    // tearing down the session so a subsequent `ConnectSession(Phone B)` cannot be hijacked
+    // by Phone A still associated on Wi-Fi (even when DisconnectSession arrived with bt_mac=None).
+    let norm_mac = bt_mac.as_deref().and_then(normalize_mac);
+    let active_peer = state.active_session_peer();
+    let mapped_cid = norm_mac
+        .as_deref()
+        .and_then(|m| state.lookup_controller_for_mac(m));
+    let active_mapped_mac = active_peer
+        .as_ref()
+        .and_then(|(cid, _)| state.lookup_mac_for_controller(cid));
+    let targets = resolve_disconnect_targets(norm_mac, mapped_cid, active_peer, active_mapped_mac);
+    let eff_mac = targets.effective_bt_mac;
+    let was_wifi_active = state.session_ctl.is_active();
+    let in_pairing = state.policy.on_disconnect_session_peers(
+        Instant::now(),
+        targets.primary,
+        targets.displaced_active,
+        was_wifi_active,
+    );
+    cprx_life!(
+        "DISCONNECT_SESSION",
+        "reason=ipc_command clear_bt_last={clear_flag} bt_mac={bt_mac:?} pairing_window={in_pairing}"
+    );
+    state.clear_ctrl_inviter_peers();
+    state.send_mdns_goodbye();
+    if clear_flag
+        && let Ok(mut s) = state.store.lock()
+        && let Err(e) = s.clear_last_bt_mac_if_matches(eff_mac.as_deref())
+        && !is_read_only_fs_error(&e)
+    {
+        cprx_err!("DisconnectSession clear_last_bt_mac failed: {e}");
+    }
+    #[cfg(all(target_os = "linux", feature = "bluez-dbus"))]
+    if let Some(ctl) = state.bt_ctl() {
+        ctl.defer_paging(Duration::from_secs(2));
+        if let Some(target_mac) = eff_mac {
+            ctl.request_disconnect(Some(target_mac), clear_flag);
+        } else if !(in_pairing || was_wifi_active) {
+            ctl.request_disconnect(None, clear_flag);
+        }
+    }
+    #[cfg(not(all(target_os = "linux", feature = "bluez-dbus")))]
+    let _ = (bt_mac, eff_mac);
+    state.session_ctl.disconnect_active();
+    state.clear_carplay_incoming();
+    state.restore_bt_coex("disconnect_cmd");
+}
+
+fn handle_connect_session(state: &SharedRuntimeState, bt_mac: Option<String>) {
+    cprx_life!("CONNECT_SESSION", "bt_mac={bt_mac:?}");
+    let norm_target = bt_mac.as_deref().and_then(normalize_mac);
+    let mapped_cid = norm_target
+        .as_deref()
+        .and_then(|m| state.lookup_controller_for_mac(m));
+    if let Some(wifi_priority) = state.policy.begin_connect(
+        Instant::now(),
+        norm_target.as_deref(),
+        mapped_cid.as_deref(),
+        &state.stop,
+    ) {
+        state.emit_radio_priority(wifi_priority);
+    }
+    if norm_target.is_some() {
+        // Evict cached peers from any previously connected phone so we never waste 2 s
+        // inviting a dead or non-target phone during a multi-phone switch.
+        state.clear_ctrl_inviter_peers();
+        state.clear_mdns_peer_cache();
+    }
+    state.clear_ctrl_inviter_pause();
+    #[cfg(all(target_os = "linux", feature = "bluez-dbus"))]
+    if let Some(ctl) = state.bt_ctl() {
+        ctl.trigger_connect(norm_target);
+    }
+    #[cfg(not(all(target_os = "linux", feature = "bluez-dbus")))]
+    let _ = norm_target;
+    #[cfg(target_os = "linux")]
+    if !state.session_ctl.is_active() {
+        state.boost_mdns_discovery();
+    }
+}
+
+fn handle_forget_device(
+    state: &SharedRuntimeState,
+    bt_mac: Option<String>,
+    controller_id: Option<String>,
+) {
+    let active_peer = state.active_session_peer();
+    state.clear_ctrl_inviter_peers();
+    state.send_mdns_goodbye();
+
+    let norm_mac = bt_mac.as_deref().and_then(normalize_mac);
+    let (removed, removed_cid, matched, remaining_controllers, eff_mac) =
+        if let Ok(mut s) = state.store.lock() {
+            s.sync_from_disk();
+            let (out, persist_err) =
+                s.forget_peer_with_persist_status(bt_mac.as_deref(), controller_id.as_deref());
+            if let Some(e) = persist_err
+                && !is_read_only_fs_error(&e)
+            {
+                cprx_err!("ForgetDevice PairingStore update failed: {e}");
+            }
+            (
+                out.removed_controller,
+                out.removed_controller_id,
+                out.matched.as_str(),
+                out.remaining_controllers,
+                out.resolved_bt_mac.or(norm_mac),
+            )
+        } else {
+            (false, None, "error", 0, norm_mac)
+        };
+    if let Ok(mut g) = state.last_bt_peer_mac.lock()
+        && (eff_mac.is_none() || g.as_ref().map(|(m, _)| m.as_str()) == eff_mac.as_deref())
+    {
+        *g = None;
+    }
+    if removed {
+        state.info.invalidate_cache();
+    }
+
+    let active_matches_forget = active_peer.as_ref().is_some_and(|(ac, _)| {
+        removed_cid.as_deref() == Some(ac.as_str())
+            || controller_id.as_deref() == Some(ac.as_str())
+            || remaining_controllers == 0
+    });
+    let forgotten_ip = active_matches_forget
+        .then(|| active_peer.as_ref().map(|(_, ip)| *ip))
+        .flatten();
+    state.policy.on_forget_device(
+        Instant::now(),
+        eff_mac.clone(),
+        removed_cid.or_else(|| controller_id.clone()),
+        forgotten_ip,
+        remaining_controllers,
+        state.session_ctl.is_active(),
+    );
+
+    cprx_life!(
+        "FORGET_DEVICE",
+        "bt_mac={bt_mac:?} controller_id={controller_id:?} hap_removed={removed} matched={matched} remaining_controllers={remaining_controllers}"
+    );
+
+    #[cfg(all(target_os = "linux", feature = "bluez-dbus"))]
+    if let Some(ctl) = state.bt_ctl() {
+        if remaining_controllers == 0 {
+            ctl.reset_for_cleared_pairings(eff_mac);
+        } else {
+            ctl.defer_paging(Duration::from_secs(2));
+            ctl.request_disconnect(eff_mac, true);
+        }
+    }
+    #[cfg(not(all(target_os = "linux", feature = "bluez-dbus")))]
+    let _ = eff_mac;
+    if remaining_controllers == 0 {
+        state.pause_ctrl_inviter(Duration::from_secs(3));
+    }
+    state.session_ctl.disconnect_active();
+    state.clear_carplay_incoming();
+    state.restore_bt_coex("forget_device");
+}
+
+fn handle_clear_pairings(state: &SharedRuntimeState) {
+    cprx_life!("CLEAR_PAIRINGS", "reason=ipc_command");
+    state
+        .policy
+        .on_clear_pairings(state.session_ctl.is_active());
+    state.clear_ctrl_inviter_peers();
+    state.pause_ctrl_inviter(Duration::from_secs(3));
+    state.send_mdns_goodbye();
+    state.clear_carplay_incoming();
+    if let Ok(mut g) = state.last_bt_peer_mac.lock() {
+        *g = None;
+    }
+    if let Ok(mut s) = state.store.lock()
+        && let Err(e) = s.clear_all_pairings()
+        && !is_read_only_fs_error(&e)
+    {
+        cprx_err!("ClearPairings clear_all_pairings failed: {e}");
+    }
+    state.info.invalidate_cache();
+    #[cfg(all(target_os = "linux", feature = "bluez-dbus"))]
+    if let Some(ctl) = state.bt_ctl() {
+        ctl.reset_for_cleared_pairings(None);
+    }
+    state.session_ctl.disconnect_active();
+    state.restore_bt_coex("clear_pairings");
+}
+
+pub(super) fn handle_continuity_command(state: &Arc<SharedRuntimeState>, cmd: ContinuityCommand) {
+    match cmd {
+        ContinuityCommand::SetNightMode { enabled } => {
+            state.night_mode.store(enabled, Ordering::SeqCst);
+            if let Some(tx) = state.session_ctl.event_sender()
+                && !tx.send_night_mode(enabled)
+            {
+                cprx_err!("SET_NIGHT_MODE_DROP: reverse event channel closed enabled={enabled}");
+            }
+            state
+                .continuity_out
+                .push(ContinuityEvent::NightModeAck { enabled });
+        }
+        ContinuityCommand::ChangeModes { request } => handle_change_modes(state, request),
+        ContinuityCommand::RequestUi { url } => handle_request_ui(state, &url),
+        ContinuityCommand::RequestKeyframe => state.request_keyframe(),
+        ContinuityCommand::SendHid { action } => {
+            dispatch_continuity_hid(
+                state.session_ctl.event_sender(),
+                state.hid.pulses_ref(),
+                action,
+                state.cfg.display.soft_home_xy,
+                state.cfg.display.hid_mt,
+            );
+        }
+        ContinuityCommand::SetOemIcons { label, icons } => {
+            state.apply_oem_icons_from_ipc(label, icons);
+        }
+        ContinuityCommand::SendLocation { nmea_sentences, .. } => {
+            state.forward_nmea_sentences("ipc", &nmea_sentences);
+        }
+        ContinuityCommand::SetNavGain { gain_db } => {
+            state.media.set_nav_gain_db(gain_db);
+            if let Some(m) = state.audio_mixer() {
+                m.set_nav_gain_db(gain_db);
+            }
+            cprx_info!("SetNavGain gain_db={gain_db:.1}");
+        }
+        ContinuityCommand::SetNavSplit { enabled, hold } => {
+            state.media.set_nav_split(enabled, hold);
+            if let Some(m) = state.audio_mixer() {
+                m.set_nav_split(enabled, hold);
+            }
+            cprx_life!("SET_NAV_SPLIT", "enabled={enabled} hold={hold}");
+        }
+        ContinuityCommand::SetAudioOutputReady { ready } => state.set_audio_output_ready(ready),
+        ContinuityCommand::DisconnectSession {
+            clear_bt_last,
+            bt_mac,
+        } => handle_disconnect_session(state, clear_bt_last, bt_mac),
+        ContinuityCommand::ConnectSession { bt_mac } => handle_connect_session(state, bt_mac),
+        ContinuityCommand::SetPairingMode { active } => {
+            state.set_pairing_mode_for(active, DEFAULT_PAIRING_MODE_TIMEOUT);
+        }
+        ContinuityCommand::ForgetDevice {
+            bt_mac,
+            controller_id,
+        } => handle_forget_device(state, bt_mac, controller_id),
+        ContinuityCommand::ClearPairings => handle_clear_pairings(state),
+        ContinuityCommand::DumpDiag => state.dump_diag(true),
+    }
+}

@@ -2,41 +2,16 @@
 //! Integration tests for `cprx-control`'s event-driven `poll(2)` loop, session timers, and
 //! clean shutdown `RadioPriority` flushing.
 
-use super::*;
+use super::make_test_state;
 use crate::ipc::ContinuityEvent;
+use crate::session::{CoexEnterOutcome, SharedRuntimeState, spawn_continuity_loop};
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
-
-pub(super) fn make_test_state(tag: &str) -> (PathBuf, Arc<SharedRuntimeState>, Arc<AtomicBool>) {
-    let dir = std::env::temp_dir().join(format!(
-        "cprx-{tag}-{}-{}",
-        std::process::id(),
-        log::mono_us()
-    ));
-    std::fs::create_dir_all(&dir).unwrap();
-    let mut cfg = EnvConfig::from_env();
-    cfg.homekit_path = dir.join("homekit.bin");
-    cfg.bt_cache_path = dir.join("bt-last.txt");
-    cfg.control_sock = dir.join("control.sock");
-    cfg.gps_sock = dir.join("gps.sock");
-    let store = Arc::new(Mutex::new(
-        PairingStore::generate_fresh(cfg.homekit_path.clone()).unwrap(),
-    ));
-    let stop = Arc::new(AtomicBool::new(false));
-    let st = SharedRuntimeState::new(
-        cfg,
-        Arc::clone(&stop),
-        "02:11:22:33:44:60".into(),
-        [2, 0x11, 0x22, 0x33, 0x44, 0x60],
-        "02:11:22:33:44:60".into(),
-        [2, 0x11, 0x22, 0x33, 0x44, 0x60],
-        store,
-        ActiveSessionControl::new(),
-    );
-    (dir, st, stop)
-}
+use std::time::{Duration, Instant};
 
 fn connect_test_control_client(sock: &std::path::Path) -> UnixStream {
     let deadline = Instant::now() + Duration::from_secs(1);
@@ -221,7 +196,7 @@ fn continuity_loop_services_coex_watchdog_deadline_and_emits_radio_priority_with
     st.cancel_iap2_defer();
     assert!(st.next_timer_deadline().is_none());
 
-    // Standard main.rs shutdown sequence while wifi_priority=true MUST flush exactly one final
+    // Standard shutdown sequence while wifi_priority=true MUST flush exactly one final
     // RadioPriority(false) before control.sock closes (idempotent with post-loop flush).
     assert!(matches!(
         st.policy
@@ -251,8 +226,6 @@ fn continuity_loop_services_coex_watchdog_deadline_and_emits_radio_priority_with
 fn shutdown_flushes_radio_priority_false_even_when_control_loop_wakes_before_caller_restore() {
     let (dir, st, stop, ctl_handle, mut reader) = spawn_test_control_loop("sdr");
 
-    // Raise wifi_priority=true, then signal stop+wake WITHOUT calling restore_bt_coex first:
-    // cprx-control's post-loop shutdown flush must restore coex and deliver wifi_priority=false.
     assert!(st.policy.enter_coex_session_live_for_test(&stop));
     st.emit_radio_priority(true);
     stop.store(true, Ordering::SeqCst);
@@ -286,7 +259,6 @@ fn shutdown_emits_radio_priority_false_when_caller_restore_preempted_before_emit
         line.contains(r#""type":"radio_priority","wifi_priority":true"#),
         "expected broadcast RadioPriority(true), got {line:?}"
     );
-    // Simulate caller winning `restore_coex_unconditional()` without yet pushing `RadioPriority(false)`.
     assert!(st1.policy.restore_coex_unconditional("preempted_caller"));
     stop1.store(true, Ordering::SeqCst);
     st1.signal_shutdown_wakes();
@@ -337,8 +309,6 @@ fn shutdown_emits_radio_priority_false_when_caller_restore_preempted_before_emit
 fn stale_generation_timer_arms_cannot_clobber_newer_coex_watchdog_or_iap2_defer() {
     let (dir, st, stop) = make_test_state("tgen");
 
-    // 1) Coex watchdog: g1 enters wifi_priority=true, then g2 supersedes g1 and arms its own
-    //    watchdog. A preempted stale `arm_coex_watchdog(g1, ...)` MUST NOT clobber g2!
     let CoexEnterOutcome::Entered {
         watchdog_gen: Some(g1),
     } = st
@@ -355,20 +325,16 @@ fn stale_generation_timer_arms_cannot_clobber_newer_coex_watchdog_or_iap2_defer(
     st.arm_coex_watchdog(g2, Duration::from_secs(10));
     let g2_deadline = st.next_timer_deadline().expect("g2 deadline armed");
 
-    // Preempted g1 caller tries to arm shorter 1 ms deadline -> rejected, g2 intact!
     st.arm_coex_watchdog(g1, Duration::from_millis(1));
     assert_eq!(st.next_timer_deadline(), Some(g2_deadline));
 
-    // When g2's deadline expires, wifi_priority cleanly restores to false (never stranded!).
     st.poll_session_timers(g2_deadline + Duration::from_millis(1));
     assert!(!st.policy.is_wifi_priority());
     assert!(st.next_timer_deadline().is_none());
 
-    // Stale g2 cannot re-arm after restore_if_gen bumped gen_id either.
     st.arm_coex_watchdog(g2, Duration::from_secs(1));
     assert!(st.next_timer_deadline().is_none());
 
-    // 2) Wi-Fi iAP2 defer timer: stale sess_gen cannot clobber newer session's deadline.
     let s1 = st
         .session_gen
         .fetch_add(1, Ordering::SeqCst)
@@ -394,16 +360,16 @@ fn mark_hid_session_reset_cancels_prior_pulses_synchronously_and_keeps_post_rese
     use cprx_hid::pulse::HidPulseSpec;
 
     let (dir, st, _stop) = make_test_state("hrst");
+    let pulses = st.hid_pulses();
 
-    // Session #1: one holding pulse + one pending pulse.
-    assert!(st.hid_pulses.enqueue(HidPulseSpec::hid_report(
+    assert!(pulses.enqueue(HidPulseSpec::hid_report(
         "s1Hold",
         HID_MEDIA_UUID,
         vec![0x04],
         vec![0x00],
         Duration::from_millis(500),
     )));
-    assert!(st.hid_pulses.enqueue(HidPulseSpec::hid_report(
+    assert!(pulses.enqueue(HidPulseSpec::hid_report(
         "s1Queued",
         HID_MEDIA_UUID,
         vec![0x05],
@@ -412,49 +378,44 @@ fn mark_hid_session_reset_cancels_prior_pulses_synchronously_and_keeps_post_rese
     )));
     let t0 = Instant::now();
     let mut fired = Vec::new();
-    st.hid_pulses.tick(t0, |_step, label, edge| {
+    pulses.tick(t0, |_step, label, edge| {
         fired.push((label, edge));
         true
     });
     assert_eq!(fired, vec![("s1Hold", "down")]);
-    assert!(st.hid_pulses.next_deadline(t0).is_some());
+    assert!(pulses.next_deadline(t0).is_some());
 
-    // Synchronous session reset must cancel both holding and pending Session #1 pulses BEFORE
-    // any worker thread wakes to read `hid_session_reset`.
     st.mark_hid_session_reset();
-    assert!(st.hid_session_reset.load(Ordering::Acquire));
-    assert!(st.hid_pulses.next_deadline(t0).is_none());
+    assert!(st.hid.is_session_reset_pending());
+    assert!(pulses.next_deadline(t0).is_none());
 
     fired.clear();
-    st.hid_pulses
-        .tick(t0 + Duration::from_secs(1), |_step, label, edge| {
-            fired.push((label, edge));
-            true
-        });
+    pulses.tick(t0 + Duration::from_secs(1), |_step, label, edge| {
+        fired.push((label, edge));
+        true
+    });
     assert!(
         fired.is_empty(),
         "stale Session #1 release/pending edges must never fire after mark_hid_session_reset()"
     );
 
-    // Session #2 pulse enqueued before the worker consumes `hid_session_reset` must survive cleanly.
-    assert!(st.hid_pulses.enqueue(HidPulseSpec::hid_report(
+    assert!(pulses.enqueue(HidPulseSpec::hid_report(
         "s2New",
         HID_MEDIA_UUID,
         vec![0x06],
         vec![0x00],
         Duration::from_millis(20),
     )));
-    assert!(st.hid_pulses.next_deadline(t0).is_some());
+    assert!(pulses.next_deadline(t0).is_some());
     let t1 = t0 + Duration::from_secs(1);
-    st.hid_pulses.tick(t1, |_step, label, edge| {
+    pulses.tick(t1, |_step, label, edge| {
         fired.push((label, edge));
         true
     });
-    st.hid_pulses
-        .tick(t1 + Duration::from_millis(25), |_step, label, edge| {
-            fired.push((label, edge));
-            true
-        });
+    pulses.tick(t1 + Duration::from_millis(25), |_step, label, edge| {
+        fired.push((label, edge));
+        true
+    });
     assert_eq!(fired, vec![("s2New", "down"), ("s2New", "up")]);
 
     let _ = std::fs::remove_dir_all(&dir);

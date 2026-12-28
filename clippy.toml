@@ -1,6 +1,5 @@
-# Workspace Clippy structural thresholds (enforced as -D warnings in CI and check-ci-local.sh).
-# Pre-existing grandfathered items carry targeted #[allow(clippy::...)] tracked by
-# scripts/structure-baseline.json so new code must comply immediately and debt shrinks monotonically.
+# Workspace Clippy structural thresholds (enforced as -D warnings in CI and check-ci-local.sh
+# with zero exemptions verified by scripts/check-structure.sh).
 too-many-lines-threshold = 120
 cognitive-complexity-threshold = 25
 max-struct-bools = 3

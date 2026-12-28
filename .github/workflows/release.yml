@@ -38,7 +38,7 @@ jobs:
       - name: Run Clean-Room & Privacy Hygiene Gate
         run: ./scripts/check-hygiene.sh
 
-      - name: Run Structural Complexity & Monotonic Ratchet Gate
+      - name: Run Zero-Exemption Structural Complexity Gate
         run: ./scripts/check-structure.sh
 
       - name: Install Pinned Rust Toolchain (rustfmt, clippy)

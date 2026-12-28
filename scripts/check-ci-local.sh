@@ -52,7 +52,7 @@ done
 echo "=== [1/5] Clean-Room, SPDX, Privacy & Static Hygiene Gate ==="
 ./scripts/check-hygiene.sh
 
-echo "=== [2/5] Structural Complexity & Monotonic Ratchet Gate ==="
+echo "=== [2/5] Zero-Exemption Structural Complexity Gate ==="
 ./scripts/check-structure.sh
 
 echo "=== [3/5] Rust Formatting ==="

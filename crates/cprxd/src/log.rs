@@ -175,15 +175,16 @@ pub fn dump_flight_recorder_to_stderr(live_audio_trims: u32, live_alsa_xruns: u3
 }
 
 /// Returns current `CLOCK_MONOTONIC` uptime in nanoseconds.
-#[allow(clippy::undocumented_unsafe_blocks)]
 pub fn mono_ns() -> u64 {
     #[cfg(unix)]
-    unsafe {
+    {
         let mut ts = libc::timespec {
             tv_sec: 0,
             tv_nsec: 0,
         };
-        if libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) == 0 && ts.tv_sec >= 0 {
+        // SAFETY: `ts` is a valid stack-allocated `libc::timespec` writable by POSIX `clock_gettime`.
+        let rc = unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) };
+        if rc == 0 && ts.tv_sec >= 0 {
             return (ts.tv_sec as u64)
                 .saturating_mul(1_000_000_000)
                 .saturating_add(ts.tv_nsec.max(0) as u64);

@@ -6,7 +6,7 @@ use crate::ipc::ContinuityCommand;
 
 #[test]
 fn forget_other_phone_preserves_primary_last_bt_mac_and_peer_cache_uses_atomic_writes() {
-    let (dir, st, _stop) = super::super::continuity_tests::make_test_state("forget-2phone");
+    let (dir, st, _stop) = super::super::tests::make_test_state("forget-2phone");
     let mac_a = "AA:BB:CC:DD:EE:01";
     let mac_b = "AA:BB:CC:DD:EE:02";
     let cid_a = "11111111-1111-4111-8111-111111111111";
@@ -95,7 +95,7 @@ fn forget_other_phone_preserves_primary_last_bt_mac_and_peer_cache_uses_atomic_w
 
 #[test]
 fn disconnect_session_clear_bt_last_scopes_to_target_phone_and_preserves_other_phone() {
-    let (dir, st, _stop) = super::super::continuity_tests::make_test_state("disc-2phone");
+    let (dir, st, _stop) = super::super::tests::make_test_state("disc-2phone");
     let mac_a = "AA:BB:CC:DD:EE:01";
     let mac_b = "AA:BB:CC:DD:EE:02";
     {
@@ -145,7 +145,7 @@ fn disconnect_session_targeting_other_phone_never_fuses_active_session_identity(
     use std::net::IpAddr;
     use std::time::Instant;
 
-    let (dir, st, _stop) = super::super::continuity_tests::make_test_state("disc-no-fuse");
+    let (dir, st, _stop) = super::super::tests::make_test_state("disc-no-fuse");
     let mac_a = "AA:BB:CC:DD:EE:01";
     let mac_b = "AA:BB:CC:DD:EE:02";
     let cid_a = "11111111-1111-4111-8111-111111111111";
@@ -232,7 +232,7 @@ fn forget_device_on_readonly_store_preserves_outcome_suppression_and_cache_inval
         return;
     }
 
-    let (dir, st, _stop) = super::super::continuity_tests::make_test_state("forget-ro");
+    let (dir, st, _stop) = super::super::tests::make_test_state("forget-ro");
     let mac_a = "AA:BB:CC:DD:EE:01";
     let mac_b = "AA:BB:CC:DD:EE:02";
     let mac_c = "AA:BB:CC:DD:EE:03";
@@ -252,7 +252,7 @@ fn forget_device_on_readonly_store_preserves_outcome_suppression_and_cache_inval
     }
     st.record_active_session_peer(cid_a, ip_a);
     let _ = st.cached_info_bplist_bytes();
-    assert!(st.info_cache.lock().unwrap().is_some());
+    assert!(st.info.has_cached_bplist());
     *st.last_bt_peer_mac.lock().unwrap() = Some((mac_c.into(), Instant::now()));
 
     // Make storage read-only so save fails during ForgetDevice.
@@ -265,7 +265,7 @@ fn forget_device_on_readonly_store_preserves_outcome_suppression_and_cache_inval
         controller_id: None,
     });
     assert!(st.store.lock().unwrap().has_pending_flush());
-    assert!(st.info_cache.lock().unwrap().is_none());
+    assert!(!st.info.has_cached_bplist());
     assert!(st.policy.is_peer_ip_suppressed(ip_a));
     assert!(
         st.policy

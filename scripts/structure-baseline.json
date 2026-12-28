@@ -17,26 +17,26 @@
   ],
   "files": {
     "crates/cprxd/src/config.rs": {
-      "max_prod_loc": 717
+      "max_prod_loc": 601
     },
     "crates/cprxd/src/ipc.rs": {
       "max_prod_loc": 1136,
       "max_test_loc": 1403
     },
     "crates/cprxd/src/main.rs": {
-      "max_prod_loc": 818
+      "max_prod_loc": 798
     },
     "crates/cprxd/src/session/continuity.rs": {
-      "max_prod_loc": 646
+      "max_prod_loc": 637
     },
     "crates/cprxd/src/session/mod.rs": {
-      "max_prod_loc": 2159
+      "max_prod_loc": 2091
     },
     "crates/cprxd/src/session/rtsp_callbacks.rs": {
-      "max_prod_loc": 972
+      "max_prod_loc": 925
     },
     "crates/cprxd/src/session/tests.rs": {
-      "max_test_loc": 3859
+      "max_test_loc": 3819
     },
     "crates/cprxd/src/sim.rs": {
       "max_prod_loc": 1658,
@@ -59,18 +59,10 @@
       "undocumented_unsafe_blocks": 1
     },
     "crates/cprxd/src/main.rs": {
-      "too_many_lines": 1,
-      "undocumented_unsafe_blocks": 1
-    },
-    "crates/cprxd/src/session/coex.rs": {
-      "cognitive_complexity": 1
+      "too_many_lines": 1
     },
     "crates/cprxd/src/session/continuity.rs": {
       "cognitive_complexity": 1,
-      "too_many_lines": 1,
-      "undocumented_unsafe_blocks": 1
-    },
-    "crates/cprxd/src/session/hid_sink.rs": {
       "too_many_lines": 1
     },
     "crates/cprxd/src/session/mod.rs": {

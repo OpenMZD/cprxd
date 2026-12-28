@@ -2,7 +2,7 @@
 //! Public `BluezControl` runtime handle for pairing mode, paging pauses, and ACL disconnects.
 
 use super::BT_CONNECT_TARGET_WINDOW;
-use super::disconnect::{BtAclDisconnectResult, disconnect_peer_sync, dispatch_async_disconnect};
+use super::disconnect::dispatch_async_disconnect;
 use super::shared::BluezShared;
 use crate::bt_cache::{
     bt_rfcomm_channels_path, clear_bt_last, clear_bt_rfcomm_channels, parse_mac, read_bt_last,
@@ -194,9 +194,6 @@ impl BluezControl {
         self.shared
             .wifi_carplay_active
             .store(true, Ordering::SeqCst);
-        self.shared
-            .disable_bt_for_session
-            .store(true, Ordering::SeqCst);
         self.pause_paging_for(Duration::from_secs(10));
         if let Ok(mut pg) = self.shared.pager.lock() {
             pg.defer_at_least(Instant::now(), Duration::from_secs(10));
@@ -204,55 +201,6 @@ impl BluezControl {
         if disconnect_acl {
             self.request_disconnect(mac, false);
         }
-    }
-
-    /// Synchronously disconnects the target peer BT ACL (kernel MGMT primary, BlueZ D-Bus
-    /// fallback) and waits up to `timeout` for disconnect confirmation.
-    pub fn disconnect_and_wait(
-        &self,
-        mac: Option<String>,
-        clear_cache: bool,
-        timeout: Duration,
-    ) -> BtAclDisconnectResult {
-        if clear_cache {
-            clear_bt_last(&self.shared.cfg.bt_cache_path);
-            if let Ok(mut g) = self.shared.last_connected_mac.lock() {
-                *g = None;
-            }
-            self.pause_paging_for(Duration::from_secs(2));
-            if let Ok(mut pg) = self.shared.pager.lock() {
-                pg.defer_at_least(Instant::now(), Duration::from_secs(2));
-            }
-        }
-        let Some(peer_mac) = self.shared.resolve_target_mac(mac) else {
-            return BtAclDisconnectResult {
-                peer_mac: None,
-                confirmed: true,
-                elapsed_ms: 0,
-                via: "none",
-                error: None,
-            };
-        };
-        let already_disc = self
-            .shared
-            .acl_disconnected
-            .lock()
-            .map(|ad| !ad.should_execute_disconnect(&peer_mac))
-            .unwrap_or(false);
-        if already_disc {
-            return BtAclDisconnectResult {
-                peer_mac: Some(peer_mac),
-                confirmed: true,
-                elapsed_ms: 0,
-                via: "skipped_already_disconnected",
-                error: None,
-            };
-        }
-        let res = disconnect_peer_sync(&self.shared.cfg.hci, &peer_mac, timeout);
-        if let Ok(mut ad) = self.shared.acl_disconnected.lock() {
-            ad.record_disconnect_result(&peer_mac, res.confirmed, res.error.is_some());
-        }
-        res
     }
 
     /// Disconnects the target BT peer and arms explicit user-disconnect suppression.

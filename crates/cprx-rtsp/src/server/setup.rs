@@ -4,7 +4,9 @@
 use super::callbacks::{AudioStreamSetup, RtspCallbacks, ScreenStreamSetup};
 use super::control::ActiveSessionControl;
 use crate::bplist::Plist;
-use crate::events::{EventTelemetryCallback, ReverseEventSender, spawn_reverse_event_channel};
+use crate::events::{
+    EventTelemetryCallback, EventTelemetryKind, ReverseEventSender, spawn_reverse_event_channel,
+};
 use crate::rtsp_wire::{SessionLiveness, SessionStopSignal};
 use crate::timesync::{
     TimeSyncBoostHandle, TimeSyncConfig, TimeSyncPeer, spawn_keepalive_sink,
@@ -209,14 +211,12 @@ fn handle_initial_session_setup(
 
     let cb_ev = Arc::clone(ctx.cb);
     let on_event_log: EventTelemetryCallback =
-        Arc::new(move |tag, detail| cb_ev.on_event_telemetry(tag, detail));
+        Arc::new(move |kind, detail| cb_ev.on_event_telemetry(kind, detail));
     let event_port = match spawn_reverse_event_channel(
         ctx.secret,
         ctx.cb.ev_ac_vo(),
-        ctx.cb.ev_stop_wait(),
         Arc::clone(ctx.sess_stop),
         Arc::clone(ctx.liveness),
-        ctx.cb.hid_ack_wake(),
         Some(on_event_log),
     ) {
         Ok((p, tx)) => {
@@ -243,8 +243,10 @@ fn handle_initial_session_setup(
     )
     .unwrap_or(0);
     if timing_port > 0 {
-        ctx.cb
-            .on_event_telemetry("TIMESYNC_CADENCE", &ts_cfg.format_summary());
+        ctx.cb.on_event_telemetry(
+            EventTelemetryKind::TimeSyncCadence,
+            &ts_cfg.format_summary(),
+        );
         ctx.session_ctl.set_timesync_boost(boost.clone());
         *ctx.timesync_boost = Some(boost);
     }

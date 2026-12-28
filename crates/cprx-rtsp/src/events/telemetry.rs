@@ -23,24 +23,6 @@ pub(super) struct InflightState {
     pub(super) closed: bool,
 }
 
-/// Compact in-place shellsort (~80 B codegen vs ~8 KiB driftsort; runs at most once/30s).
-fn shellsort_u32(vals: &mut [u32]) {
-    let n = vals.len();
-    let mut gap = n / 2;
-    while gap > 0 {
-        for i in gap..n {
-            let v = vals[i];
-            let mut j = i;
-            while j >= gap && vals[j - gap] > v {
-                vals[j] = vals[j - gap];
-                j -= gap;
-            }
-            vals[j] = v;
-        }
-        gap /= 2;
-    }
-}
-
 #[inline]
 fn tenths_ms(us: u32) -> (u32, u32) {
     let t = us / 100;
@@ -195,8 +177,8 @@ impl EventTelemetry {
         if self.total_acked() == 0 {
             return None;
         }
-        shellsort_u32(&mut self.q_us);
-        shellsort_u32(&mut self.wire_rtt_us);
+        self.q_us.sort_unstable();
+        self.wire_rtt_us.sort_unstable();
         let (qp50_i, qp50_f) = percentile_tenths_ms(&self.q_us, 50);
         let (qmax_i, qmax_f) = tenths_ms(self.q_max_us);
         let (rp50_i, rp50_f) = percentile_tenths_ms(&self.wire_rtt_us, 50);

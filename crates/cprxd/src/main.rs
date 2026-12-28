@@ -24,7 +24,7 @@ use config::EnvConfig;
 use cprx_hap::aead;
 use cprx_hap::store::PairingStore;
 use cprx_hid::hid_bridge::spawn_hid_bridge;
-use cprx_hid::resampler::TouchResamplerConfig;
+use cprx_hid::touch::TouchConfig;
 use cprx_iap2::bt_cache::parse_mac;
 use cprx_media::mixer::AudioMixerHandle;
 use cprx_mfi::MfiProvider;
@@ -45,44 +45,22 @@ use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
-/// Feature bit `20` (`AUDIO_AAC_LC`): enabled by default alongside `MainHighAudio (102)` so iOS
-/// `mediaserverd` creates both `AudioMain` and `AudioAlt` CarPlay HAL devices; cleared when
-/// `--no-advertise-aac-lc` / `CPRX_ADVERTISE_AAC_LC=0` is set.
-pub const AIRPLAY_FEATURE_AUDIO_AAC_LC: u64 = 1 << 20;
-
-/// Bit 26 (`AUDIO_AES_128_MFI_SAP_V1`) in AirPlay `features`: triggers `POST /auth-setup` MFi-SAP
-/// on reconnect. Enabled by default (`CPRX_MFI_SAP_BIT26=1`); set `CPRX_MFI_SAP_BIT26=0` for A/B
-/// benchmarking of HAP-only reconnect latency.
-pub const AIRPLAY_FEATURE_MFI_SAP_V1: u64 = 1 << 26;
-
 /// Classic Wireless CarPlay HAP 64-bit features bitmask (`0x44540380,0x61`).
 ///
-/// Deliberately omits AirPlay 2 bits `46`/`47`/`48` (which cause iOS 15 CoreUtils to require
-/// AirPlay 2 `psi=` instead of CarPlay `pi=`) and omits `HEVC` (`42`) and `AAC-ELD` (`21`).
-pub const AIRPLAY_FEATURES_BASE: u64 = (1 << 7)   // SCREEN
+/// Advertises both `AUDIO_AAC_LC` (bit 20) and `AUDIO_AES_128_MFI_SAP_V1` (bit 26), while
+/// deliberately omitting AirPlay 2 bits `46`/`47`/`48` (which cause CoreUtils to require
+/// AirPlay 2 `psi=` instead of CarPlay `pi=`), `HEVC` (`42`), and `AAC-ELD` (`21`).
+pub const AIRPLAY_FEATURES: u64 = (1 << 7)   // SCREEN
     | (1 << 8)   // ROTATE
     | (1 << 9)   // AUDIO
     | (1 << 18)  // AUDIO_PCM
-    | AIRPLAY_FEATURE_AUDIO_AAC_LC
+    | (1 << 20)  // AUDIO_AAC_LC
     | (1 << 22)  // AUDIO_UNENCRYPTED
-    | AIRPLAY_FEATURE_MFI_SAP_V1
+    | (1 << 26)  // AUDIO_AES_128_MFI_SAP_V1
     | (1 << 30)  // UNIFIED_BONJOUR
     | (1 << 32)  // CAR
     | (1 << 37)  // CARPLAY_CONTROL
     | (1 << 38); // HK_PAIRING_AND_ENCRYPT
-
-/// Returns the AirPlay `features` bitmask matching `advertise_aac_lc` and `mfi_sap_bit26` so mDNS
-/// TXT records and `GET /info` stay in strict lockstep.
-pub const fn airplay_features_for_config(advertise_aac_lc: bool, mfi_sap_bit26: bool) -> u64 {
-    let mut feats = AIRPLAY_FEATURES_BASE;
-    if !advertise_aac_lc {
-        feats &= !AIRPLAY_FEATURE_AUDIO_AAC_LC;
-    }
-    if !mfi_sap_bit26 {
-        feats &= !AIRPLAY_FEATURE_MFI_SAP_V1;
-    }
-    feats
-}
 
 static SHUTDOWN: AtomicBool = AtomicBool::new(false);
 static DUMP_DIAG: AtomicBool = AtomicBool::new(false);
@@ -95,8 +73,9 @@ extern "C" fn handle_sigusr1(_sig: libc::c_int) {
     DUMP_DIAG.store(true, Ordering::SeqCst);
 }
 
-#[allow(clippy::undocumented_unsafe_blocks)]
 fn install_signal_handlers() {
+    // SAFETY: `handle_signal` and `handle_sigusr1` are async-signal-safe (only performing atomic
+    // stores) and `SIG_IGN` is a valid POSIX signal disposition for `SIGPIPE`.
     unsafe {
         libc::signal(
             libc::SIGTERM,
@@ -281,13 +260,10 @@ fn main() -> ExitCode {
                --control-sock <path>          Unix SOCK_STREAM control socket (default <run-dir>/control.sock)\n\
                --hid-sock <path>              Unix SOCK_DGRAM HID socket (default <run-dir>/hid.sock)\n\
                --gps-sock <path>              Unix SOCK_DGRAM NMEA GPS socket (default <run-dir>/gps.sock)\n\
-               --vpu-sock <path>              H.264 Annex-B video sink socket (e.g. /run/mzd/vpu-stream.sock)\n\
-               --bt-coex-path <auto|none|p>   Wi-Fi/BT coex mode (default auto; use 'none' when host owns sysfs)\n\
+               --vpu-sock <path>              H.264 Annex-B video sink socket (default <run-dir>/vpu-stream.sock)\n\
                --width <px>                   Display width in pixels (320..=3840, default 800)\n\
                --height <px>                  Display height in pixels (240..=2160, default 480)\n\
-               --bose-split / --no-bose-split Enable/disable 20 ms Bose L-nav / R-media split (default off)\n\
-               --advertise-aac-lc             Advertise MainHighAudio stream_type=102 AAC-LC (default on)\n\
-               --no-advertise-aac-lc          Disable MainHighAudio stream_type=102 advertisement (PCM 100 fallback)\n\
+               --bose-split / --no-bose-split Enable/disable 20 ms L-nav / R-media split (default off)\n\
                --start-audio-output-unready   Start with audio_output_ready=false until IPC set_audio_output_ready(true)\n\
                --telephony-aec <on|off>       Enable/disable pure-Rust telephony echo canceller (default on)\n\
                --no-telephony-aec             Disable telephony echo canceller\n\
@@ -358,7 +334,7 @@ fn main() -> ExitCode {
 
     cprx_life!(
         "DAEMON_START",
-        "version={} neon={} bluez_dbus={} iface={} hci={} channel={} ssid={:?} rtsp_port={} geom={}x{} disp_feat=0x{:x} coex={:?} run_dir={} vpu_sock={} primary_input={:?} ev_stop_wait={} touch_resample={} alsa_dev={} aac_lc={} mfi_sap_bit26={} bose_nav_split={} audio_ready={} telephony_aec={} bt_agent={} bt_disc={}",
+        "version={} neon={} bluez_dbus={} iface={} hci={} channel={} ssid={:?} rtsp_port={} geom={}x{} disp_feat=0x{:x} run_dir={} vpu_sock={} primary_input={:?} alsa_dev={} nav_split={} audio_ready={} telephony_aec={}",
         env!("CARGO_PKG_VERSION"),
         aead::neon_enabled(),
         cfg!(all(target_os = "linux", feature = "bluez-dbus")),
@@ -370,20 +346,13 @@ fn main() -> ExitCode {
         cfg.display_width,
         cfg.display_height,
         cfg.display_features,
-        cfg.bt_coex_mode,
         cfg.run_dir.display(),
         cfg.vpu_stream_sock.display(),
         cfg.primary_input,
-        cfg.ev_stop_wait,
-        cfg.touch_resample,
         cfg.alsa_dev,
-        cfg.advertise_aac_lc,
-        cfg.mfi_sap_bit26,
         cfg.bose_nav_split,
         !cfg.start_audio_output_unready,
-        cfg.telephony_aec,
-        cfg.bt_manage_agent,
-        cfg.bt_manage_discoverable
+        cfg.telephony_aec
     );
 
     if let Err(e) = ipc::ensure_run_dir(&cfg.run_dir) {
@@ -448,7 +417,27 @@ fn main() -> ExitCode {
     //    ~5–15 ms of DAEMON_START before mixer/HID/RTSP/mDNS and without waiting on dbus-daemon!)
     #[cfg(all(target_os = "linux", feature = "bluez-dbus"))]
     if let Some(mfi_arc) = mfi.as_ref() {
-        let bt_cfg = cprx_iap2::bluez::dbus_impl::BluezConfig {
+        use cprx_iap2::bluez::dbus_impl::{BluezConfig, BtStatusEvent, spawn_bluez_manager};
+        use cprx_iap2::control::Iap2Event;
+
+        let log_bt_disconnect = |reason: &str,
+                                 peer: &str,
+                                 via: &str,
+                                 confirmed: bool,
+                                 elapsed_ms: u64,
+                                 err: Option<&str>| {
+            if let Some(err) = err {
+                cprx_err!(
+                    "BT_ACL_DISCONNECT: reason={reason} peer={peer} via={via} confirmed={confirmed} elapsed_ms={elapsed_ms} err={err}"
+                );
+            } else {
+                cprx_life!(
+                    "BT_ACL_DISCONNECT",
+                    "reason={reason} peer={peer} via={via} confirmed={confirmed} elapsed_ms={elapsed_ms}"
+                );
+            }
+        };
+        let bt_cfg = BluezConfig {
             hci: cfg.hci.clone(),
             alias: cfg.bt_alias.clone(),
             bt_cache_path: cfg.bt_cache_path.clone(),
@@ -459,17 +448,13 @@ fn main() -> ExitCode {
             wifi_passphrase: cfg.pass.as_str().to_string(),
             wifi_channel: cfg.channel,
             firmware_version: env!("CARGO_PKG_VERSION").to_string(),
-            manage_agent: cfg.bt_manage_agent,
-            manage_discoverable: cfg.bt_manage_discoverable,
+            disconnect_acl_on_bootstrap: cfg.bt_disable_on_iap2,
             audio_output_ready: Arc::clone(&state.audio_output_ready),
         };
         let state_bt = Arc::clone(&state);
-        let ctl = cprx_iap2::bluez::dbus_impl::spawn_bluez_manager(
-            bt_cfg,
-            Arc::clone(mfi_arc),
-            Arc::clone(&stop),
-            move |ev| match ev {
-                cprx_iap2::bluez::dbus_impl::BtStatusEvent::WaitingHci {
+        let ctl = spawn_bluez_manager(bt_cfg, Arc::clone(mfi_arc), Arc::clone(&stop), move |ev| {
+            match ev {
+                BtStatusEvent::WaitingHci {
                     hci,
                     elapsed_s,
                     bluez_online,
@@ -479,26 +464,26 @@ fn main() -> ExitCode {
                         "hci={hci} elapsed_s={elapsed_s} bluez_online={bluez_online}"
                     );
                 }
-                cprx_iap2::bluez::dbus_impl::BtStatusEvent::ProfilesReady => {
+                BtStatusEvent::ProfilesReady => {
                     state_bt.try_persist_mfi_cert_cache();
                     log::emit_boot_stage("bluez_profiles_ready", None);
                 }
-                cprx_iap2::bluez::dbus_impl::BtStatusEvent::AdapterPairingWindow { active } => {
+                BtStatusEvent::AdapterPairingWindow { active } => {
                     state_bt.set_bt_pairing_window(active);
                     cprx_life!("BT_PAIRING_WINDOW", "active={active}");
                 }
-                cprx_iap2::bluez::dbus_impl::BtStatusEvent::HciReady { adapter_mac } => {
+                BtStatusEvent::HciReady { adapter_mac } => {
                     if let Some(bytes) = parse_mac(&adapter_mac) {
                         state_bt.update_bt_adapter_mac(adapter_mac.clone(), bytes);
                     }
                     log::emit_boot_stage("hci0_ready", Some(&adapter_mac));
                     cprx_life!("BT_HCI_READY", "adapter_mac={adapter_mac}");
                 }
-                cprx_iap2::bluez::dbus_impl::BtStatusEvent::PageSent { peer_mac } => {
+                BtStatusEvent::PageSent { peer_mac } => {
                     log::emit_boot_stage("bt_page_sent", Some(&peer_mac));
                     cprx_info!("BT active page sent to {peer_mac}");
                 }
-                cprx_iap2::bluez::dbus_impl::BtStatusEvent::DirectRfcomm {
+                BtStatusEvent::DirectRfcomm {
                     peer_mac,
                     channel,
                     outcome,
@@ -508,7 +493,7 @@ fn main() -> ExitCode {
                         "peer_mac={peer_mac} ch={channel} outcome={outcome}"
                     );
                 }
-                cprx_iap2::bluez::dbus_impl::BtStatusEvent::AclConnected { peer_mac } => {
+                BtStatusEvent::AclConnected { peer_mac } => {
                     state_bt.record_bt_peer_mac(&peer_mac);
                     // iOS `wifid` begins scanning/joining the CarPlay Wi-Fi AP immediately on BT iAP2
                     // connection; boost mDNS right away so `_airplay._tcp` is already cached!
@@ -517,9 +502,10 @@ fn main() -> ExitCode {
                     log::emit_boot_stage("bt_acl_connected", Some(&peer_mac));
                     cprx_life!("BT_IAP2_CONNECTED", "peer_mac={peer_mac}");
                 }
-                cprx_iap2::bluez::dbus_impl::BtStatusEvent::RfcommClosed {
+                BtStatusEvent::BtBootstrapComplete {
                     peer_mac,
                     wifi_creds_sent,
+                    disconnect,
                     close_reason,
                     elapsed_ms,
                     unacked,
@@ -529,72 +515,74 @@ fn main() -> ExitCode {
                         "peer_mac={peer_mac} wifi_creds_sent={wifi_creds_sent} close_reason={} elapsed_ms={elapsed_ms} unacked={unacked}",
                         close_reason.as_str()
                     );
-                    state_bt.on_bt_rfcomm_closed();
-                    if wifi_creds_sent {
-                        state_bt.notify_post_creds_rfcomm_closed();
+                    if let Some(res) = disconnect {
+                        log_bt_disconnect(
+                            "post_wifi_creds",
+                            &format!("{:?}", res.peer_mac),
+                            res.via,
+                            res.confirmed,
+                            res.elapsed_ms,
+                            res.error.as_deref(),
+                        );
                     }
+                    state_bt.on_bt_bootstrap_complete(wifi_creds_sent);
                 }
-                cprx_iap2::bluez::dbus_impl::BtStatusEvent::AclDisconnected {
+                BtStatusEvent::AclDisconnected {
                     peer_mac,
                     confirmed,
                     elapsed_ms,
                     via,
                     error,
                 } => {
-                    if let Some(err) = error {
-                        cprx_err!(
-                            "BT_ACL_DISCONNECT: reason=async_request peer={peer_mac} via={via} confirmed={confirmed} elapsed_ms={elapsed_ms} err={err}"
-                        );
-                    } else {
-                        cprx_life!(
-                            "BT_ACL_DISCONNECT",
-                            "reason=async_request peer={peer_mac} via={via} confirmed={confirmed} elapsed_ms={elapsed_ms}"
-                        );
-                    }
+                    log_bt_disconnect(
+                        "async_request",
+                        &peer_mac,
+                        via,
+                        confirmed,
+                        elapsed_ms,
+                        error.as_deref(),
+                    );
                 }
-                cprx_iap2::bluez::dbus_impl::BtStatusEvent::Iap2Event { peer_mac, event } => {
+                BtStatusEvent::Iap2Event { peer_mac, event } => {
                     match event {
-                        cprx_iap2::control::Iap2Event::Authenticated => {
+                        Iap2Event::Authenticated => {
                             log::emit_boot_stage("iap2_auth_ok", Some(&peer_mac));
                         }
-                        cprx_iap2::control::Iap2Event::BtCallActivity { active } => {
+                        Iap2Event::BtCallActivity { active } => {
                             state_bt.set_bt_call_active(active);
                         }
-                        cprx_iap2::control::Iap2Event::WifiCredentialsDeferred { call_active } => {
+                        Iap2Event::WifiCredentialsDeferred { call_active } => {
                             cprx_life!(
                                 "CALL_HIJACK_DEFER",
                                 "stage=bt_wifi_creds peer_mac={peer_mac} call_active={call_active}"
                             );
                         }
-                        cprx_iap2::control::Iap2Event::WifiCredentialsSent => {
+                        Iap2Event::WifiCredentialsSent => {
                             state_bt.clear_bt_call_active();
                             state_bt.record_bt_peer_mac(&peer_mac);
                             state_bt.touch_carplay_incoming();
                             log::emit_boot_stage("iap2_wifi_sent", Some(&peer_mac));
-                            // Pause BT paging (45 s unpaired / 20 s paired), boost mDNS, wait
-                            // directly for RFCOMM close (15 ms acked / 550 ms cap), then
-                            // immediately disconnect BT ACL via kernel `MGMT_OP_DISCONNECT`
-                            // (~16–155 ms) BEFORE dropping bt_coex=0!
-                            state_bt.schedule_post_creds_handoff(Some(peer_mac.clone()));
+                            // Pause BT paging (45 s unpaired / 20 s paired), boost mDNS, and defer
+                            // `wifi_priority=true` until `cprx-iap2-bt` finishes RFCOMM close +
+                            // sequential ACL disconnect and emits `BtBootstrapComplete`.
+                            let _ = state_bt.begin_post_creds_handoff(Some(peer_mac.clone()));
                         }
                         _ => {}
                     }
                     cprx_life!("BT_IAP2_EVENT", "peer_mac={peer_mac} event={event:?}");
                 }
-                cprx_iap2::bluez::dbus_impl::BtStatusEvent::Error(msg) => {
-                    cprx_err!("BT_ERROR: {msg}");
-                }
-            },
-        );
+                BtStatusEvent::Error(msg) => cprx_err!("BT_ERROR: {msg}"),
+            }
+        });
         if let Ok(mut g) = state.bt_ctl.lock() {
             *g = Some(ctl);
         }
     }
 
     // 2. Start Control NDJSON IPC server loop (/run/cprxd/control.sock, 0660)
-    spawn_continuity_loop(Arc::clone(&state), Arc::clone(&stop));
+    let control_handle = spawn_continuity_loop(Arc::clone(&state), Arc::clone(&stop));
 
-    // 1a. Start shared 48 kHz stereo real-time ALSA mixer (lazy open/close + AltAudioState + Bose L/R split)
+    // 1a. Start shared 48 kHz stereo real-time ALSA mixer (lazy open/close + AltAudioState + L/R nav split)
     #[cfg(target_os = "linux")]
     {
         let sink = cprx_media::alsa::linux::LazyAlsaPlayback::new(&cfg.alsa_dev);
@@ -638,40 +626,39 @@ fn main() -> ExitCode {
         state.set_audio_mixer(mixer);
     }
 
-    // 1b. Start Unix SOCK_DGRAM HID bridge (/run/cprxd/hid.sock, 0660) with 50->60 Hz
-    //     PLL-locked PWL-EMA touch resampler
-    let rs_cfg = TouchResamplerConfig {
-        enabled: cfg.touch_resample,
+    // 1b. Start Unix SOCK_DGRAM HID bridge (/run/cprxd/hid.sock, 0660) with direct multi-touch
+    //     passthrough, pipelined rotary knob, and queued synthetic HID pulses.
+    let touch_cfg = TouchConfig {
         multitouch: cfg.hid_mt,
-        latency_us: cfg.touch_rs_latency_us,
-        max_pred_us: cfg.touch_rs_max_pred_us,
         display_width: cfg.display_width,
         display_height: cfg.display_height,
     };
-    if let Err(e) = spawn_hid_bridge(
+    let hid_handle = match spawn_hid_bridge(
         &cfg.hid_sock,
-        rs_cfg,
-        cfg.touch_rs_phase_us,
-        Arc::clone(&state.pll),
+        touch_cfg,
+        Arc::clone(&state.hid_pulses),
         HidBridgeSink {
             state: Arc::clone(&state),
         },
         Arc::clone(&stop),
     ) {
-        cprx_err!("HID bridge bind failed on {}: {e}", cfg.hid_sock.display());
-    } else {
-        cprx_life!(
-            "HID_LISTENING",
-            "unix={} geom={}x{} resample={} mt={} coalesce={} knob_pipelined={}",
-            cfg.hid_sock.display(),
-            cfg.display_width,
-            cfg.display_height,
-            cfg.touch_resample,
-            cfg.hid_mt,
-            cfg.touch_coalesce,
-            !cfg.ev_stop_wait
-        );
-    }
+        Ok(h) => {
+            cprx_life!(
+                "HID_LISTENING",
+                "unix={} geom={}x{} mt={} coalesce={}",
+                cfg.hid_sock.display(),
+                cfg.display_width,
+                cfg.display_height,
+                cfg.hid_mt,
+                cfg.touch_coalesce
+            );
+            Some(h)
+        }
+        Err(e) => {
+            cprx_err!("HID bridge bind failed on {}: {e}", cfg.hid_sock.display());
+            None
+        }
+    };
 
     // 2. Start AirPlay CarPlay RTSP/1.0 TCP server on [::]:7000 (lock-free sysfs ifindex, zero rtnl_lock!)
     let iface_index = read_iface_index_sysfs(&cfg.iface);
@@ -704,19 +691,7 @@ fn main() -> ExitCode {
             session_ctl.clone(),
             Arc::clone(&stop),
             move || state_for_inviter.should_suppress_ctrl_invite(),
-            move |msg| {
-                if msg.starts_with("CARPLAY_CTRL_INVITE_ERR:") {
-                    cprx_err!("{msg}");
-                } else {
-                    if msg.contains("CARPLAY_CTRL_INVITE:")
-                        && msg.contains("200")
-                        && !invite_logged_c.swap(true, Ordering::Relaxed)
-                    {
-                        log::emit_boot_stage("ctrl_invite_ok", None);
-                    }
-                    cprx_life!("CARPLAY_CTRL", "{msg}");
-                }
-            },
+            move |ev| SharedRuntimeState::log_ctrl_invite_event(ev, &invite_logged_c),
         );
         state.set_ctrl_inviter(inviter.clone());
         let (pi_uuid, pk_hex) = {
@@ -729,7 +704,7 @@ fn main() -> ExitCode {
             host_label: "cprxd".into(),
             port: cfg.rtsp_port,
             device_id_mac: wifi_mac_upper,
-            features: airplay_features_for_config(cfg.advertise_aac_lc, cfg.mfi_sap_bit26),
+            features: AIRPLAY_FEATURES,
             flags: 0x04,
             model: "CarPlay".into(),
             srcvers: "320.20".into(),
@@ -813,6 +788,11 @@ fn main() -> ExitCode {
     session_ctl.disconnect_for_shutdown();
     state.clear_carplay_incoming();
     state.restore_bt_coex("shutdown");
-    std::thread::sleep(std::time::Duration::from_millis(200));
+    if let Some(h) = hid_handle {
+        let _ = h.join();
+    }
+    if let Some(h) = control_handle {
+        let _ = h.join();
+    }
     ExitCode::SUCCESS
 }

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! BlueZ D-Bus signal and method-call handlers (`NameOwnerChanged`, `PropertiesChanged`,
-//! `Agent1`, and `Profile1.NewConnection`).
+//! and `Profile1.NewConnection`).
 
 use super::dbus_ops::{
     BluezOwnerAction, BluezOwnerTracker, IAP2_CLIENT_PROFILE_PATH, device_path_to_mac,
@@ -93,8 +93,7 @@ pub(super) fn register_properties_watcher(
             let iface_name = iter.read::<&str>().unwrap_or("");
             if iface_name == "org.bluez.Device1" {
                 handle_device_properties_changed(&msg, &mut iter, &shared_sig, &tracker_sig);
-            } else if !shared_sig.cfg.manage_discoverable
-                && iface_name == "org.bluez.Adapter1"
+            } else if iface_name == "org.bluez.Adapter1"
                 && msg.path().is_some_and(|p| *p == adapter_path_sig)
             {
                 handle_adapter_properties_changed(&mut iter, &shared_sig, &tracker_sig);
@@ -223,8 +222,8 @@ fn handle_adapter_properties_changed(
     }
 }
 
-/// Registers the incoming D-Bus method-call handler for `Agent1` and `Profile1` strictly BEFORE
-/// calling `ProfileManager1.RegisterProfile`.
+/// Registers the incoming D-Bus method-call handler for `Profile1` strictly BEFORE calling
+/// `ProfileManager1.RegisterProfile`.
 pub(super) fn register_method_call_handler(
     conn: &Connection,
     shared: &Arc<BluezShared>,
@@ -237,9 +236,7 @@ pub(super) fn register_method_call_handler(
         Box::new(move |msg, conn| {
             let iface = msg.interface().map(|i| i.to_string()).unwrap_or_default();
             let member = msg.member().map(|m| m.to_string()).unwrap_or_default();
-            if iface == "org.bluez.Agent1" {
-                handle_agent_call(&msg, conn, &member, &shared_c);
-            } else if iface == "org.bluez.Profile1" {
+            if iface == "org.bluez.Profile1" {
                 if member == "NewConnection" {
                     handle_profile_new_connection(&msg, conn, &shared_c, &tracker_c);
                 } else if conn.send(msg.method_return()).is_err() {
@@ -251,19 +248,6 @@ pub(super) fn register_method_call_handler(
             true
         }),
     );
-}
-
-fn handle_agent_call(msg: &Message, conn: &Connection, member: &str, shared: &BluezShared) {
-    let reply = match member {
-        "RequestPinCode" => msg.method_return().append1("0000"),
-        "RequestPasskey" => msg.method_return().append1(0u32),
-        _ => msg.method_return(),
-    };
-    if conn.send(reply).is_err() {
-        shared.emit(BtStatusEvent::Error(format!(
-            "D-Bus Agent1.{member} reply send failed"
-        )));
-    }
 }
 
 fn handle_profile_new_connection(

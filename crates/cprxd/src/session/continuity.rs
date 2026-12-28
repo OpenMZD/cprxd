@@ -21,7 +21,7 @@ use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Thread-safe outbound Continuity event queue flushed by the event-driven Control IPC thread.
 #[derive(Clone)]
@@ -172,8 +172,8 @@ pub(super) fn handle_continuity_command(state: &Arc<SharedRuntimeState>, cmd: Co
         ContinuityCommand::SendHid { action } => {
             dispatch_continuity_hid(
                 state.session_ctl.event_sender(),
+                &state.hid_pulses,
                 action,
-                state.cfg.ac_home_mode,
                 state.cfg.soft_home_xy,
                 state.cfg.hid_mt,
             );
@@ -522,50 +522,35 @@ pub(super) fn handle_continuity_command(state: &Arc<SharedRuntimeState>, cmd: Co
 
 /// Spawns the event-driven Control NDJSON IPC server thread (`cprxd` binds `/run/cprxd/control.sock`
 /// `0660`), blocking in `poll(2)` over `[outbox_wake_fd, listener_fd, client_fds...]` for sub-ms
-/// command/event dispatch and zero idle polling wakeups.
-#[allow(clippy::undocumented_unsafe_blocks)]
-pub fn spawn_continuity_loop(state: Arc<SharedRuntimeState>, stop: Arc<AtomicBool>) {
-    if let Err(e) = thread::Builder::new()
+/// command/event dispatch, session deadline timers, and zero idle polling wakeups.
+pub fn spawn_continuity_loop(
+    state: Arc<SharedRuntimeState>,
+    stop: Arc<AtomicBool>,
+) -> Option<thread::JoinHandle<()>> {
+    thread::Builder::new()
         .name("cprx-control".into())
         .spawn(move || {
-            let mut server = match ControlServer::bind(&state.cfg.control_sock) {
-                Ok(s) => {
-                    cprx_life!(
-                        "CONTROL_LISTENING",
-                        "path={}",
-                        state.cfg.control_sock.display()
-                    );
-                    Some(s)
-                }
-                Err(e) => {
-                    cprx_err!(
-                        "Control IPC bind failed on {}: {e}",
-                        state.cfg.control_sock.display()
-                    );
-                    None
-                }
-            };
-
-            let mut gps_server = match GpsDgramServer::bind(&state.cfg.gps_sock) {
-                Ok(g) => {
-                    cprx_life!("GPS_LISTENING", "unix={}", state.cfg.gps_sock.display());
-                    Some(g)
-                }
-                Err(e) => {
-                    cprx_err!(
-                        "GPS datagram bind failed on {}: {e}",
-                        state.cfg.gps_sock.display()
-                    );
-                    None
-                }
-            };
+            let ctl_path = &state.cfg.control_sock;
+            let mut server = ControlServer::bind(ctl_path)
+                .inspect(|_| cprx_life!("CONTROL_LISTENING", "path={}", ctl_path.display()))
+                .inspect_err(|e| {
+                    cprx_err!("Control IPC bind failed on {}: {e}", ctl_path.display())
+                })
+                .ok();
+            let gps_path = &state.cfg.gps_sock;
+            let mut gps_server = GpsDgramServer::bind(gps_path)
+                .inspect(|_| cprx_life!("GPS_LISTENING", "unix={}", gps_path.display()))
+                .inspect_err(|e| {
+                    cprx_err!("GPS datagram bind failed on {}: {e}", gps_path.display());
+                })
+                .ok();
 
             let wake = state.continuity_out.wake_notifier();
             let mut pfds: Vec<libc::pollfd> = Vec::with_capacity(12);
 
             while !stop.load(Ordering::Acquire) {
-                // Drain wake fd strictly BEFORE checking inbound sockets & outbound queue so any
-                // concurrent outbox push or shutdown leaves wake fd readable (zero lost wakeups).
+                // Drain wake fd strictly BEFORE checking inbound sockets, timers, & outbound queue
+                // so any concurrent outbox push, timer arm, or shutdown leaves wake fd readable.
                 if let Some(ref w) = wake {
                     w.drain();
                 }
@@ -577,14 +562,16 @@ pub fn spawn_continuity_loop(state: Arc<SharedRuntimeState>, stop: Arc<AtomicBoo
                     }
                 }
 
-                // 1. Poll inbound commands first: immediately reaps disconnected peers (freeing
-                //    client slots before accept_pending) and ensures synchronous replies such as
-                //    NightModeAck / DumpDiag flush in the very same tick!
+                // 1. Poll inbound commands first: immediately reaps disconnected peers and ensures
+                //    synchronous replies such as NightModeAck / DumpDiag flush in the same tick.
                 if let Some(ref mut srv) = server {
                     for cmd in srv.poll_commands() {
                         state.handle_continuity_command(cmd);
                     }
                 }
+
+                // 1b. Service due session deadlines before flushing outbound events.
+                state.poll_session_timers(Instant::now());
 
                 // 2. Accept pending connections lazily (zero allocs/locks when no peer is pending)
                 if let Some(ref mut srv) = server
@@ -610,6 +597,11 @@ pub fn spawn_continuity_loop(state: Arc<SharedRuntimeState>, stop: Arc<AtomicBoo
                 if !state.continuity_out.is_empty() {
                     continue;
                 }
+                let Some(timeout_ms) =
+                    state.control_poll_timeout_ms(Instant::now(), wake.is_some())
+                else {
+                    continue;
+                };
 
                 pfds.clear();
                 if let Some(ref w) = wake {
@@ -631,16 +623,15 @@ pub fn spawn_continuity_loop(state: Arc<SharedRuntimeState>, stop: Arc<AtomicBoo
                 }
 
                 if pfds.is_empty() {
-                    thread::sleep(Duration::from_millis(100));
+                    thread::sleep(Duration::from_millis(timeout_ms.min(100) as u64));
                 } else {
-                    let timeout_ms: libc::c_int = if wake.is_some() { 500 } else { 20 };
+                    // SAFETY: `pfds` contains valid open file descriptors for the duration of `poll(2)`.
                     let _ = unsafe {
                         libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, timeout_ms)
                     };
                 }
             }
         })
-    {
-        cprx_err!("spawn cprx-control thread failed: {e}");
-    }
+        .inspect_err(|e| cprx_err!("spawn cprx-control thread failed: {e}"))
+        .ok()
 }

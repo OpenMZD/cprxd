@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! BlueZ D-Bus ownership tracking, adapter configuration, and profile/agent registration.
+//! BlueZ D-Bus ownership tracking, adapter readiness probing, and profile registration.
 
 #[cfg(feature = "bluez-dbus")]
-use super::shared::{BluezConfig, BtStatusEvent};
+use super::shared::BtStatusEvent;
 #[cfg(feature = "bluez-dbus")]
 use crate::bt_cache::parse_mac;
 #[cfg(feature = "bluez-dbus")]
@@ -31,8 +31,6 @@ pub(super) const IAP2_SERVER_PROFILE_PATH: &str = "/org/bluez/iap_server";
 pub(super) const IAP2_CLIENT_PROFILE_PATH: &str = "/org/bluez/iap_client";
 #[cfg(feature = "bluez-dbus")]
 pub(super) const CARPLAY_EIR_PROFILE_PATH: &str = "/org/cprxd/carplay_eir";
-#[cfg(feature = "bluez-dbus")]
-pub(super) const AGENT_PATH: &str = "/org/cprxd/agent";
 
 #[cfg(feature = "bluez-dbus")]
 const IAP2_SDP_XML: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
@@ -164,7 +162,7 @@ pub(super) fn get_bluez_owner(conn: &Connection) -> Option<String> {
 }
 
 #[cfg(feature = "bluez-dbus")]
-pub(super) fn set_adapter_bool(
+fn set_adapter_bool(
     proxy: &dbus::blocking::Proxy<'_, &Connection>,
     prop: &str,
     val: bool,
@@ -178,94 +176,30 @@ pub(super) fn set_adapter_bool(
 }
 
 #[cfg(feature = "bluez-dbus")]
-fn set_adapter_string(
-    proxy: &dbus::blocking::Proxy<'_, &Connection>,
-    prop: &str,
-    val: &str,
-    on_status: &dyn Fn(BtStatusEvent),
-) {
-    if let Err(e) = proxy.set("org.bluez.Adapter1", prop, val.to_string()) {
-        on_status(BtStatusEvent::Error(format!(
-            "Adapter1.Set({prop}={val:?}) failed: {e}"
-        )));
-    }
-}
-
-#[cfg(feature = "bluez-dbus")]
 pub(super) fn probe_and_configure_adapter(
     conn: &Connection,
     adapter_path: &str,
-    cfg: &BluezConfig,
-    wifi_active: bool,
     on_status: &dyn Fn(BtStatusEvent),
 ) -> Option<(String, bool, bool)> {
     let proxy = conn.with_proxy("org.bluez", adapter_path, Duration::from_secs(2));
-    // Single D-Bus `Properties.GetAll("org.bluez.Adapter1")` round-trip instead of 4 sequential calls.
+    // Single D-Bus `Properties.GetAll("org.bluez.Adapter1")` round-trip instead of sequential calls.
     let props = proxy.get_all("org.bluez.Adapter1").ok()?;
     let addr = prop_cast::<String>(&props, "Address")?.clone();
     parse_mac(&addr)?;
     let already_powered = prop_cast::<bool>(&props, "Powered")
         .copied()
         .unwrap_or(false);
-    let cur_alias = prop_cast::<String>(&props, "Alias").map(String::as_str);
-    let mut d = prop_cast::<bool>(&props, "Discoverable")
+    let d = prop_cast::<bool>(&props, "Discoverable")
         .copied()
         .unwrap_or(false);
-    let mut p = prop_cast::<bool>(&props, "Pairable")
+    let p = prop_cast::<bool>(&props, "Pairable")
         .copied()
         .unwrap_or(false);
 
     if !already_powered {
         set_adapter_bool(&proxy, "Powered", true, on_status);
     }
-    if cfg.manage_discoverable {
-        if cur_alias != Some(cfg.alias.as_str()) {
-            set_adapter_string(&proxy, "Alias", &cfg.alias, on_status);
-        }
-        let want_open = !wifi_active;
-        if p != want_open {
-            set_adapter_bool(&proxy, "Pairable", want_open, on_status);
-            p = want_open;
-        }
-        if d != want_open {
-            set_adapter_bool(&proxy, "Discoverable", want_open, on_status);
-            d = want_open;
-        }
-    }
     Some((addr.to_ascii_uppercase(), d, p))
-}
-
-#[cfg(feature = "bluez-dbus")]
-fn register_ssp_agent(
-    bluez_root: &dbus::blocking::Proxy<'_, &Connection>,
-    on_status: &dyn Fn(BtStatusEvent),
-) -> bool {
-    let Ok(agent_path) = dbus::Path::new(AGENT_PATH) else {
-        return true;
-    };
-    let mut ok = true;
-    if let Err(e) = bluez_root.method_call::<(), _, _, _>(
-        "org.bluez.AgentManager1",
-        "RegisterAgent",
-        (agent_path.clone(), "NoInputNoOutput"),
-    ) && !is_bluez_already_exists_err(e.name(), &e.to_string())
-    {
-        ok = false;
-        on_status(BtStatusEvent::Error(format!(
-            "AgentManager1.RegisterAgent failed: {e}"
-        )));
-    }
-    if let Err(e) = bluez_root.method_call::<(), _, _, _>(
-        "org.bluez.AgentManager1",
-        "RequestDefaultAgent",
-        (agent_path,),
-    ) {
-        ok = false;
-        on_status(BtStatusEvent::Error(format!(
-            "AgentManager1.RequestDefaultAgent failed: {e}"
-        )));
-    }
-    ok
 }
 
 #[cfg(feature = "bluez-dbus")]
@@ -297,17 +231,10 @@ fn register_profile_endpoint(
 #[cfg(feature = "bluez-dbus")]
 pub(super) fn register_bluez_profiles(
     conn: &Connection,
-    cfg: &BluezConfig,
     on_status: &dyn Fn(BtStatusEvent),
 ) -> bool {
     let bluez_root = conn.with_proxy("org.bluez", "/org/bluez", Duration::from_secs(3));
     let mut all_ok = true;
-
-    // Register SSP Agent1 only when explicitly opted in (`CPRX_BT_MANAGE_AGENT=1`)
-    // so the host supervisor stays the sole default BlueZ pairing agent.
-    if cfg.manage_agent {
-        all_ok &= register_ssp_agent(&bluez_root, on_status);
-    }
 
     // Register iAP2 Accessory Server Profile (inbound from iPhone, ch 19 + SDP XML).
     let mut srv_opts: PropMap = HashMap::new();

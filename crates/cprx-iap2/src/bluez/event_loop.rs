@@ -2,9 +2,7 @@
 //! BlueZ D-Bus manager thread entry point, adapter readiness wait, and bounded reconnect loop.
 
 use super::control::BluezControl;
-use super::dbus_ops::{
-    bluez_has_owner, probe_and_configure_adapter, register_bluez_profiles, set_adapter_bool,
-};
+use super::dbus_ops::{bluez_has_owner, probe_and_configure_adapter, register_bluez_profiles};
 use super::disconnect::dispatch_async_disconnect;
 use super::handlers::{
     register_method_call_handler, register_owner_watcher, register_properties_watcher,
@@ -28,7 +26,7 @@ use std::time::{Duration, Instant};
 use super::rfcomm::run_direct_rfcomm_boot_fast_path;
 
 /// Starts the Direct-RFCOMM cold-boot fast path AND the BlueZ D-Bus manager thread
-/// (profile + EIR + SSP agent + bounded reconnect pager, tolerant of deferred D-Bus startup).
+/// (profile + EIR + bounded reconnect pager, tolerant of deferred D-Bus startup).
 pub fn spawn_bluez_manager<F>(
     cfg: BluezConfig,
     mfi: Arc<dyn MfiProvider>,
@@ -97,13 +95,8 @@ fn wait_for_adapter_ready(
         }
         let bluez_online = bluez_has_owner(conn);
         if bluez_online
-            && let Some(found) = probe_and_configure_adapter(
-                conn,
-                adapter_path,
-                &shared.cfg,
-                shared.wifi_carplay_active.load(Ordering::Relaxed),
-                shared.on_status.as_ref(),
-            )
+            && let Some(found) =
+                probe_and_configure_adapter(conn, adapter_path, shared.on_status.as_ref())
         {
             return Some(found);
         }
@@ -133,7 +126,6 @@ fn wait_for_adapter_ready(
 struct LoopTickState {
     completed_rereg_seq: u32,
     prev_wifi_active: bool,
-    prev_explicit_pairing: bool,
     next_rereg_try: Instant,
     rereg_wait_start: Option<Instant>,
     next_rereg_warn_at: Option<Instant>,
@@ -145,7 +137,6 @@ impl LoopTickState {
         Self {
             completed_rereg_seq: initial_rereg_seq,
             prev_wifi_active: initial_wifi_active,
-            prev_explicit_pairing: false,
             next_rereg_try: Instant::now(),
             rereg_wait_start: None,
             next_rereg_warn_at: None,
@@ -179,24 +170,18 @@ impl LoopTickState {
         }
         let online_now = bluez_has_owner(conn);
         if online_now
-            && let Some((new_mac, new_disc, new_pair)) = probe_and_configure_adapter(
-                conn,
-                adapter_path,
-                &shared.cfg,
-                shared.wifi_carplay_active.load(Ordering::Relaxed),
-                shared.on_status.as_ref(),
-            )
+            && let Some((new_mac, new_disc, new_pair)) =
+                probe_and_configure_adapter(conn, adapter_path, shared.on_status.as_ref())
         {
             if let Ok(mut g) = shared.adapter_mac_state.lock() {
                 *g = (new_mac.clone(), parse_mac(&new_mac).unwrap_or([0u8; 6]));
             }
-            if !shared.cfg.manage_discoverable
-                && let Ok(mut tr) = pairing_tracker.lock()
+            if let Ok(mut tr) = pairing_tracker.lock()
                 && let Some(active) = tr.update(Some(new_disc), Some(new_pair))
             {
                 shared.emit(BtStatusEvent::AdapterPairingWindow { active });
             }
-            if register_bluez_profiles(conn, &shared.cfg, shared.on_status.as_ref()) {
+            if register_bluez_profiles(conn, shared.on_status.as_ref()) {
                 shared.emit(BtStatusEvent::ProfilesReady);
                 shared.emit(BtStatusEvent::HciReady {
                     adapter_mac: new_mac,
@@ -227,56 +212,11 @@ impl LoopTickState {
         }
     }
 
-    fn sync_adapter_modes(
-        &mut self,
-        conn: &Connection,
-        adapter_path: &str,
-        shared: &BluezShared,
-        bluez_ready: bool,
-        pairing_now: bool,
-    ) {
-        if pairing_now != self.prev_explicit_pairing {
-            self.prev_explicit_pairing = pairing_now;
-            if shared.cfg.manage_discoverable && bluez_ready {
-                let adapter_proxy =
-                    conn.with_proxy("org.bluez", adapter_path, Duration::from_secs(1));
-                set_adapter_bool(&adapter_proxy, "Pairable", true, shared.on_status.as_ref());
-                set_adapter_bool(
-                    &adapter_proxy,
-                    "Discoverable",
-                    pairing_now || !shared.wifi_carplay_active.load(Ordering::Relaxed),
-                    shared.on_status.as_ref(),
-                );
-            }
-        }
-
+    fn sync_wifi_active(&mut self, shared: &BluezShared) {
         let wifi_now = shared.wifi_carplay_active.load(Ordering::Relaxed);
-        let disable_bt_edge = shared.disable_bt_for_session.swap(false, Ordering::SeqCst);
-        if wifi_now != self.prev_wifi_active || disable_bt_edge {
-            let wifi_changed = wifi_now != self.prev_wifi_active;
+        if wifi_now != self.prev_wifi_active {
             self.prev_wifi_active = wifi_now;
-            if shared.cfg.manage_discoverable && bluez_ready {
-                let adapter_proxy =
-                    conn.with_proxy("org.bluez", adapter_path, Duration::from_secs(1));
-                // Drop BT inquiry/page scan while Wi-Fi CarPlay is live (and explicitly on
-                // iOS `disableBluetooth`) to preserve 2.4 GHz airtime; restore on session end.
-                set_adapter_bool(
-                    &adapter_proxy,
-                    "Discoverable",
-                    !wifi_now,
-                    shared.on_status.as_ref(),
-                );
-                set_adapter_bool(
-                    &adapter_proxy,
-                    "Pairable",
-                    !wifi_now,
-                    shared.on_status.as_ref(),
-                );
-            }
-            if wifi_changed
-                && !wifi_now
-                && let Ok(mut pg) = shared.pager.lock()
-            {
+            if !wifi_now && let Ok(mut pg) = shared.pager.lock() {
                 pg.reset_and_arm(Instant::now(), Duration::from_millis(300));
             }
         }
@@ -308,7 +248,7 @@ fn run_bluez_loop(shared: Arc<BluezShared>) {
     };
 
     let pairing_tracker = Arc::new(Mutex::new(AdapterPairingTracker::new(init_disc, init_pair)));
-    if !shared.cfg.manage_discoverable && init_disc {
+    if init_disc {
         shared.emit(BtStatusEvent::AdapterPairingWindow { active: true });
     }
     if let Ok(mut g) = shared.adapter_mac_state.lock() {
@@ -325,7 +265,7 @@ fn run_bluez_loop(shared: Arc<BluezShared>) {
     register_method_call_handler(&conn, &shared, &pairing_tracker);
 
     let initial_rereg_seq = rereg_seq.load(Ordering::Acquire);
-    if register_bluez_profiles(&conn, &shared.cfg, shared.on_status.as_ref()) {
+    if register_bluez_profiles(&conn, shared.on_status.as_ref()) {
         shared.emit(BtStatusEvent::ProfilesReady);
         shared.emit(BtStatusEvent::HciReady {
             adapter_mac: initial_mac,
@@ -356,7 +296,7 @@ fn run_bluez_loop(shared: Arc<BluezShared>) {
             .lock()
             .map(|h| h.is_explicit_pairing_active(now))
             .unwrap_or(false);
-        tick.sync_adapter_modes(&conn, &adapter_path, &shared, bluez_ready, pairing_now);
+        tick.sync_wifi_active(&shared);
         drain_disconnect_requests(&shared);
         maybe_launch_page_attempt(&shared, &pairing_tracker, bluez_ready, pairing_now);
     }

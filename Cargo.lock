@@ -106,7 +106,6 @@ name = "cprx-media"
 version = "0.4.3"
 dependencies = [
  "cprx-hap",
- "cprx-hid",
  "libc",
  "opus-pure",
  "symphonia-codec-aac",

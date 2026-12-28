@@ -207,6 +207,33 @@ pub(super) fn dispatch_async_disconnect(shared: &Arc<BluezShared>, mac: String) 
 }
 
 #[cfg(feature = "bluez-dbus")]
+pub(super) fn disconnect_peer_sync_cached(
+    shared: &BluezShared,
+    peer_mac: &str,
+    timeout: Duration,
+) -> BtAclDisconnectResult {
+    let already_disc = shared
+        .acl_disconnected
+        .lock()
+        .map(|ad| !ad.should_execute_disconnect(peer_mac))
+        .unwrap_or(false);
+    if already_disc {
+        return BtAclDisconnectResult {
+            peer_mac: Some(peer_mac.to_string()),
+            confirmed: true,
+            elapsed_ms: 0,
+            via: "skipped_already_disconnected",
+            error: None,
+        };
+    }
+    let res = disconnect_peer_sync(&shared.cfg.hci, peer_mac, timeout);
+    if let Ok(mut ad) = shared.acl_disconnected.lock() {
+        ad.record_disconnect_result(peer_mac, res.confirmed, res.error.is_some());
+    }
+    res
+}
+
+#[cfg(feature = "bluez-dbus")]
 pub(super) fn disconnect_peer_sync(
     hci: &str,
     peer_mac: &str,

@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 #[test]
 fn alt_audio_101_supports_fullband_opus_48k_end_to_end() {
     let (mixer_stop, mixer) = spawn_dummy_mixer();
-    let logs = Arc::new(Mutex::new(Vec::<String>::new()));
+    let logs = Arc::new(Mutex::new(Vec::<RtpAudioEvent>::new()));
     let logs_c = Arc::clone(&logs);
 
     let secret = [0x33u8; 32];
@@ -29,8 +29,8 @@ fn alt_audio_101_supports_fullband_opus_48k_end_to_end() {
     enc48.encode(&pcm48_mono, &mut opus_payload).unwrap();
 
     let cfg_opus = base_stream_cfg(101, conn_id_opus, 1 << 30, "default", 960, secret);
-    let (ports_opus, handle_opus) = spawn_rtp_audio_stream(cfg_opus, mixer, move |msg| {
-        logs_c.lock().unwrap().push(msg.to_string());
+    let (ports_opus, handle_opus) = spawn_rtp_audio_stream(cfg_opus, mixer, move |ev| {
+        logs_c.lock().unwrap().push(ev);
     })
     .expect("spawn AltAudio 101 Opus 48k stream");
 
@@ -68,18 +68,19 @@ fn alt_audio_101_supports_fullband_opus_48k_end_to_end() {
     assert_eq!(snap_opus.decrypt_errs, 0);
     assert_eq!(snap_opus.decode_errs, 0);
     let got = logs.lock().unwrap();
-    assert!(got.iter().any(|l| {
-        l.contains("CARPLAY_AUDIO_RX_ACTIVE: stream_type=101")
-            && l.contains("codec=Opus")
-            && l.contains("rate=48000 dec_rate=48000")
-            && l.contains("samples=960")
+    assert!(got.iter().any(|ev| {
+        matches!(ev, RtpAudioEvent::Life { tag: "CARPLAY_AUDIO_RX_ACTIVE", detail }
+            if detail.contains("stream_type=101")
+                && detail.contains("codec=Opus")
+                && detail.contains("rate=48000 dec_rate=48000")
+                && detail.contains("samples=960"))
     }));
 }
 
 #[test]
 fn alt_audio_101_supports_fullband_pcm_48k_stereo_end_to_end() {
     let (mixer_stop, mixer) = spawn_dummy_mixer();
-    let logs_pcm = Arc::new(Mutex::new(Vec::<String>::new()));
+    let logs_pcm = Arc::new(Mutex::new(Vec::<RtpAudioEvent>::new()));
     let logs_pcm_c = Arc::clone(&logs_pcm);
     let secret = [0x33u8; 32];
     let conn_id_pcm = 0x8877_6655_4433_2211u64;
@@ -93,8 +94,8 @@ fn alt_audio_101_supports_fullband_pcm_48k_stereo_end_to_end() {
     encode_i16_to_l16_be(&pcm48_stereo, &mut l16_payload);
 
     let cfg_pcm = base_stream_cfg(101, conn_id_pcm, 1 << 15, "default", 480, secret);
-    let (ports_pcm, handle_pcm) = spawn_rtp_audio_stream(cfg_pcm, mixer, move |msg| {
-        logs_pcm_c.lock().unwrap().push(msg.to_string());
+    let (ports_pcm, handle_pcm) = spawn_rtp_audio_stream(cfg_pcm, mixer, move |ev| {
+        logs_pcm_c.lock().unwrap().push(ev);
     })
     .expect("spawn AltAudio 101 PCM 48k stereo stream");
 
@@ -133,11 +134,12 @@ fn alt_audio_101_supports_fullband_pcm_48k_stereo_end_to_end() {
     assert_eq!(snap_pcm.decode_errs, 0);
     assert!(snap_pcm.max_peak_i16 > 10_000);
     let got_pcm = logs_pcm.lock().unwrap();
-    assert!(got_pcm.iter().any(|l| {
-        l.contains("CARPLAY_AUDIO_RX_ACTIVE: stream_type=101")
-            && l.contains("codec=L16Be")
-            && l.contains("rate=48000 dec_rate=48000 ch=2 samples=960")
-            && l.contains("lane=AltPrompt")
+    assert!(got_pcm.iter().any(|ev| {
+        matches!(ev, RtpAudioEvent::Life { tag: "CARPLAY_AUDIO_RX_ACTIVE", detail }
+            if detail.contains("stream_type=101")
+                && detail.contains("codec=L16Be")
+                && detail.contains("rate=48000 dec_rate=48000 ch=2 samples=960")
+                && detail.contains("lane=AltPrompt"))
     }));
 }
 
@@ -291,11 +293,11 @@ fn wire_packet_type_for_log_preserves_8bit_rtcp_and_masks_rtp_marker() {
     assert_eq!(wire_packet_type_for_log(RTCP_PT_AUDIO_SYNC, true), 0xD4);
 
     let (mixer_stop, mixer) = spawn_dummy_mixer();
-    let logs: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let logs: Arc<Mutex<Vec<RtpAudioEvent>>> = Arc::new(Mutex::new(Vec::new()));
     let logs_c = Arc::clone(&logs);
     let cfg = base_stream_cfg(102, 2201, 1 << 22, "media", 1024, [0x11u8; 32]);
-    let (ports, handle) = spawn_rtp_audio_stream(cfg, mixer, move |msg| {
-        logs_c.lock().unwrap().push(msg.to_string());
+    let (ports, handle) = spawn_rtp_audio_stream(cfg, mixer, move |ev| {
+        logs_c.lock().unwrap().push(ev);
     })
     .expect("spawn MainHighAudio 102");
     let ctrl_port = ports.control_port.expect("MainHighAudio 102 controlPort");
@@ -317,10 +319,11 @@ fn wire_packet_type_for_log_preserves_8bit_rtcp_and_masks_rtp_marker() {
     mixer_stop.store(true, Ordering::SeqCst);
 
     let got = logs.lock().unwrap();
-    assert!(got.iter().any(|l| {
-        l.contains("AUDIO_RX_ERR: stream_type=102 kind=decrypt from_rtx=true")
-            && l.contains("pt=0xd6")
-            && !l.contains("pt=0x56")
+    assert!(got.iter().any(|ev| {
+        matches!(ev, RtpAudioEvent::Error(l)
+            if l.contains("AUDIO_RX_ERR: stream_type=102 kind=decrypt from_rtx=true")
+                && l.contains("pt=0xd6")
+                && !l.contains("pt=0x56"))
     }));
 }
 
@@ -399,11 +402,11 @@ fn telephony_aec_handover_reclaims_ring_across_async_prior_guard_drop() {
 
     // Case (a): Prior telephony guard dropped asynchronously at +18 ms (inside 60 ms window)
     let prior_a = aec_ring.try_activate().expect("acquire prior guard A");
-    let logs_a: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let logs_a: Arc<Mutex<Vec<RtpAudioEvent>>> = Arc::new(Mutex::new(Vec::new()));
     let logs_a_c = Arc::clone(&logs_a);
     let (_ports_a, handle_a) =
-        spawn_rtp_audio_stream(make_tel_cfg(5001), mixer.clone(), move |m| {
-            logs_a_c.lock().unwrap().push(m.to_string());
+        spawn_rtp_audio_stream(make_tel_cfg(5001), mixer.clone(), move |ev| {
+            logs_a_c.lock().unwrap().push(ev);
         })
         .expect("spawn telephony A");
     let drop_a = thread::spawn(move || {
@@ -412,12 +415,9 @@ fn telephony_aec_handover_reclaims_ring_across_async_prior_guard_drop() {
     });
     let mut saw_aec_on = false;
     for _ in 0..80 {
-        if logs_a
-            .lock()
-            .unwrap()
-            .iter()
-            .any(|l| l.contains("CARPLAY_MIC_TX_ACTIVE:") && l.contains("aec=on"))
-        {
+        if logs_a.lock().unwrap().iter().any(|ev| {
+            matches!(ev, RtpAudioEvent::Life { tag: "CARPLAY_MIC_TX_ACTIVE", detail } if detail.contains("aec=on"))
+        }) {
             saw_aec_on = true;
             break;
         }
@@ -431,10 +431,10 @@ fn telephony_aec_handover_reclaims_ring_across_async_prior_guard_drop() {
 
     // Case (b): Prior telephony guard held past 60 ms window (+95 ms) -> lazy loop claims AEC!
     let prior_b = aec_ring.try_activate().expect("acquire prior guard B");
-    let logs_b: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let logs_b: Arc<Mutex<Vec<RtpAudioEvent>>> = Arc::new(Mutex::new(Vec::new()));
     let logs_b_c = Arc::clone(&logs_b);
-    let (_ports_b, handle_b) = spawn_rtp_audio_stream(make_tel_cfg(5002), mixer, move |m| {
-        logs_b_c.lock().unwrap().push(m.to_string());
+    let (_ports_b, handle_b) = spawn_rtp_audio_stream(make_tel_cfg(5002), mixer, move |ev| {
+        logs_b_c.lock().unwrap().push(ev);
     })
     .expect("spawn telephony B");
     let drop_b = thread::spawn(move || {
@@ -444,9 +444,9 @@ fn telephony_aec_handover_reclaims_ring_across_async_prior_guard_drop() {
     let mut saw_late_or_on = false;
     for _ in 0..100 {
         let g = logs_b.lock().unwrap();
-        if g.iter().any(|l| {
-            (l.contains("CARPLAY_MIC_AEC_ACTIVE:") && l.contains("late=true"))
-                || (l.contains("CARPLAY_MIC_TX_ACTIVE:") && l.contains("aec=on"))
+        if g.iter().any(|ev| {
+            matches!(ev, RtpAudioEvent::Life { tag: "CARPLAY_MIC_AEC_ACTIVE", detail } if detail.contains("late=true"))
+                || matches!(ev, RtpAudioEvent::Life { tag: "CARPLAY_MIC_TX_ACTIVE", detail } if detail.contains("aec=on"))
         }) {
             saw_late_or_on = true;
             break;

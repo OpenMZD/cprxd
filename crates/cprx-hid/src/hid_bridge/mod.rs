@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Unix `SOCK_DGRAM` (`/run/cprxd/hid.sock`, mode `0660`) HID bridge parser and
-//! 60 Hz PLL-locked touch/knob worker (`docs/IPC_V1.md` §§4–6).
+//! event-driven touch, knob, and synthetic pulse worker (`docs/IPC_V1.md` §§4–6).
 
 #[cfg(test)]
 mod tests;
@@ -10,7 +10,8 @@ pub use worker::spawn_hid_bridge;
 
 use crate::descriptors::{DISPLAY_HEIGHT, DISPLAY_WIDTH};
 use crate::knob::KnobButtons;
-use crate::resampler::TouchContact;
+use crate::pulse::HidPulseStep;
+use crate::touch::TouchContact;
 use crate::wake::WakeNotifier;
 use std::fs;
 use std::io;
@@ -115,7 +116,7 @@ pub fn parse_hid_datagram(raw: &str) -> Option<HidDatagram> {
     parse_hid_datagram_bounds(raw, DISPLAY_WIDTH, DISPLAY_HEIGHT)
 }
 
-/// Sink trait delivering resampled touch/knob reports to the AirPlay session.
+/// Sink trait delivering touch, knob, and synthetic pulse reports to the AirPlay session.
 pub trait HidOutputSink: Send + 'static {
     /// Queues a touch HID report onto an active session channel.
     /// Returns `true` iff queued onto an open session channel (`false` if dropped).
@@ -125,26 +126,29 @@ pub trait HidOutputSink: Send + 'static {
     /// Returns `true` iff queued onto an open session channel (`false` if dropped).
     #[must_use]
     fn send_knob_report(&self, report: &[u8; 4]) -> bool;
-    /// Returns monotonic count of acknowledged outbound rotary **knob** HID commands
-    /// (strictly isolated from touch ACKs for stop-and-wait fallback mode).
-    fn hid_ack_counter(&self) -> u32;
-    /// Returns `true` for strict 1-in-flight stop-and-wait knob pacing (`CPRX_EV_STOP_WAIT=1`),
-    /// or `false` (default, matching `RtspCallbacks::ev_stop_wait()`) when Reverse Event
-    /// `POST /command` is pipelined and discrete `±1` detents should be dispatched directly.
-    fn knob_stop_and_wait(&self) -> bool {
+    /// Dispatches one synthetic pulse edge (`down` or `up`) from [`crate::pulse::HidPulseQueue`].
+    /// Returns `true` iff queued onto an open session channel (`false` if dropped).
+    #[must_use]
+    fn send_pulse_step(
+        &self,
+        _step: &HidPulseStep,
+        _label: &'static str,
+        _edge: &'static str,
+    ) -> bool {
         false
     }
-    /// Returns true if the session was reset since last check (resets resampler & knob state).
+    /// Returns true if the session was reset since last check (resets touch, knob, and pulse state).
     fn take_session_reset(&self) -> bool;
     /// Called when an incoming HID datagram fails UTF-8 or grammar/bounds validation.
     fn on_parse_error(&self, _raw: &[u8]) {}
-    /// Optional pollable wakeup handle signaled on HID ACK, session reset, or shutdown so
-    /// `hid_bridge` blocks in `poll`/`ppoll` with zero periodic ACK polling overhead.
+    /// Optional pollable wakeup handle signaled on synthetic pulse enqueue, session reset, or
+    /// shutdown so `hid_bridge` blocks in `poll`/`ppoll` with zero idle polling overhead.
     fn wake_notifier(&self) -> Option<Arc<WakeNotifier>> {
         None
     }
 }
 
+#[cfg(test)]
 pub(super) fn mono_us() -> u64 {
     let mut ts = libc::timespec {
         tv_sec: 0,

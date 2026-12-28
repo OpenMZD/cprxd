@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Shared BlueZ runtime state, configuration, status events, and RAII concurrency guards.
 
-use super::disconnect::AclDisconnectTracker;
+use super::disconnect::{AclDisconnectTracker, BtAclDisconnectResult};
 use super::pager::{BtPagerState, RefusedRfcommCache};
 use super::policy::{AdapterPairingTracker, BtHoldState, PagingPause};
 use crate::bt_cache::{format_mac, parse_mac, read_bt_last};
@@ -33,9 +33,10 @@ pub enum BtStatusEvent {
     AclConnected {
         peer_mac: String,
     },
-    RfcommClosed {
+    BtBootstrapComplete {
         peer_mac: String,
         wifi_creds_sent: bool,
+        disconnect: Option<BtAclDisconnectResult>,
         close_reason: RfcommCloseReason,
         elapsed_ms: u64,
         unacked: usize,
@@ -73,12 +74,9 @@ pub struct BluezConfig {
     pub wifi_passphrase: String,
     pub wifi_channel: u8,
     pub firmware_version: String,
-    /// Opt-in BlueZ SSP Agent registration (`CPRX_BT_MANAGE_AGENT=1`).
-    /// Default `false` so the host supervisor remains the sole default pairing agent.
-    pub manage_agent: bool,
-    /// Opt-in BlueZ `Adapter1.Discoverable`/`Pairable` management (`CPRX_BT_MANAGE_DISCOVERABLE=1`).
-    /// Default `false` so the host supervisor owns bounded discoverability & 2.4 GHz coex.
-    pub manage_discoverable: bool,
+    /// When `true`, `cprx-iap2-bt` synchronously tears down the peer BR/EDR ACL immediately after
+    /// closing RFCOMM on `WifiCredentialsSent` before emitting [`BtStatusEvent::BtBootstrapComplete`].
+    pub disconnect_acl_on_bootstrap: bool,
     /// Shared host audio-output readiness flag (`true` = speakers powered / normal boot,
     /// `false` = silent pre-wake where BT iAP2 probes `0x4154`/`0x4155` and defers `0x5703`
     /// during an active phone call).
@@ -117,7 +115,6 @@ pub(super) struct BluezShared {
     pub hold: Mutex<BtHoldState>,
     pub disconnect_req: DisconnectReqSlot,
     pub acl_disconnected: Mutex<AclDisconnectTracker>,
-    pub disable_bt_for_session: AtomicBool,
     pub adapter_mac_state: Mutex<(String, [u8; 6])>,
     pub active_rfcomm: AtomicBool,
     pub page_in_flight: AtomicBool,
@@ -150,7 +147,6 @@ impl BluezShared {
             hold: Mutex::new(BtHoldState::default()),
             disconnect_req: Mutex::new(None),
             acl_disconnected: Mutex::new(AclDisconnectTracker::default()),
-            disable_bt_for_session: AtomicBool::new(false),
             adapter_mac_state: Mutex::new(initial_adapter_mac),
             active_rfcomm: AtomicBool::new(false),
             page_in_flight: AtomicBool::new(false),
@@ -186,7 +182,7 @@ impl BluezShared {
     }
 
     pub fn is_external_pairing_active(&self, tracker: &Mutex<AdapterPairingTracker>) -> bool {
-        !self.cfg.manage_discoverable && tracker.lock().map(|t| t.is_active()).unwrap_or(false)
+        tracker.lock().map(|t| t.is_active()).unwrap_or(false)
     }
 
     #[cfg(target_os = "linux")]

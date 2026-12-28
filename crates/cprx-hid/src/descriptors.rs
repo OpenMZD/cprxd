@@ -11,12 +11,6 @@ pub const HID_AC_HOME_UUID: &str = "9a2b3c4d-1111-4222-8333-000000000005";
 pub const DISPLAY_WIDTH: u16 = 800;
 pub const DISPLAY_HEIGHT: u16 = 480;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum KnobProfile {
-    Full,
-    AppleSpecDial,
-}
-
 /// Builds the 67-byte single finger logical collection for an arbitrary display width/height.
 fn finger_collection(width: u16, height: u16) -> [u8; 67] {
     let w = width.max(1).to_le_bytes();
@@ -73,20 +67,14 @@ pub fn single_touch_descriptor() -> Vec<u8> {
 }
 
 /// 72-byte byte-aligned Rotary Commander Knob descriptor (4-byte input report).
-pub fn knob_descriptor(profile: KnobProfile) -> [u8; 72] {
-    let mut desc: [u8; 72] = [
+pub fn knob_descriptor() -> [u8; 72] {
+    [
         0x05, 0x01, 0x09, 0x08, 0xA1, 0x01, 0x05, 0x09, 0x09, 0x01, 0x15, 0x00, 0x25, 0x01, 0x75,
         0x01, 0x95, 0x01, 0x81, 0x02, 0x05, 0x0C, 0x0A, 0x23, 0x02, 0x0A, 0x24, 0x02, 0x95, 0x02,
         0x81, 0x02, 0x75, 0x05, 0x95, 0x01, 0x81, 0x01, 0x05, 0x01, 0x09, 0x01, 0xA1, 0x00, 0x09,
         0x30, 0x09, 0x31, 0x15, 0x81, 0x25, 0x7F, 0x75, 0x08, 0x95, 0x02, 0x81, 0x02, 0xC0, 0x09,
         0x38, 0x15, 0x81, 0x25, 0x7F, 0x75, 0x08, 0x95, 0x01, 0x81, 0x06, 0xC0,
-    ];
-    if profile == KnobProfile::AppleSpecDial {
-        desc[49] = 0xFF; // Logical Min -1
-        desc[51] = 0x01; // Logical Max +1
-        desc[60] = 0x37; // Usage Dial
-    }
-    desc
+    ]
 }
 
 /// 28-byte Dedicated AC Home / Menu Consumer Control descriptor (1-byte input report).
@@ -182,16 +170,9 @@ mod tests {
         let st = single_touch_descriptor();
         assert_eq!(validate_hid_descriptor(&st), Ok(5));
 
-        let k_full = knob_descriptor(KnobProfile::Full);
-        assert_eq!(k_full.len(), 72);
-        assert_eq!(validate_hid_descriptor(&k_full), Ok(4));
-
-        let k_dial = knob_descriptor(KnobProfile::AppleSpecDial);
-        assert_eq!(k_dial.len(), 72);
-        assert_eq!(k_dial[49], 0xFF);
-        assert_eq!(k_dial[51], 0x01);
-        assert_eq!(k_dial[60], 0x37);
-        assert_eq!(validate_hid_descriptor(&k_dial), Ok(4));
+        let knob = knob_descriptor();
+        assert_eq!(knob.len(), 72);
+        assert_eq!(validate_hid_descriptor(&knob), Ok(4));
 
         assert_eq!(validate_hid_descriptor(&AC_HOME_DESCRIPTOR), Ok(1));
         assert_eq!(validate_hid_descriptor(&MEDIA_DESCRIPTOR), Ok(1));

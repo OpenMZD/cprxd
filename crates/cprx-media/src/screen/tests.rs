@@ -7,7 +7,6 @@ use super::socket::{query_screen_tcp_metrics, tune_screen_socket};
 use super::*;
 use cprx_hap::aead::{self, TAG_LEN, hap_counter_nonce};
 use cprx_hap::hkdf::derive_data_stream_keys;
-use cprx_hid::pll::VideoFramePll;
 use std::io::Write;
 use std::net::TcpStream;
 use std::os::unix::io::AsRawFd;
@@ -308,7 +307,6 @@ fn screen_frame_boundary_eof_reports_clean_close_while_mid_frame_truncation_erro
             vpu_stream_sock: vpu_path.clone(),
             screen_rcvbuf: 0,
         },
-        Arc::new(VideoFramePll::new()),
         RecordingScreenCb {
             accepted: Arc::clone(&accepted_lines),
             closed: Arc::clone(&closed_reasons),
@@ -347,7 +345,6 @@ fn screen_frame_boundary_eof_reports_clean_close_while_mid_frame_truncation_erro
             vpu_stream_sock: vpu_path,
             screen_rcvbuf: 0,
         },
-        Arc::new(VideoFramePll::new()),
         RecordingScreenCb {
             accepted: Arc::new(Mutex::new(Vec::new())),
             closed: Arc::clone(&closed2),
@@ -524,7 +521,6 @@ fn screen_receiver_stop_before_accept_exits_cleanly_without_callbacks() {
                 .join(format!("cprx-scr-no-vpu-{}.sock", std::process::id())),
             screen_rcvbuf: 0,
         },
-        Arc::new(VideoFramePll::new()),
         RecordingScreenCb {
             accepted: Arc::clone(&accepted),
             closed: Arc::clone(&closed),

@@ -15,33 +15,20 @@ use cprx_hid::descriptors::{
     single_touch_descriptor_sized,
 };
 
-fn build_audio_tables(cfg: &AccessoryInfoConfig) -> (Vec<Plist>, Vec<Plist>) {
+fn build_audio_tables() -> (Vec<Plist>, Vec<Plist>) {
     let pcm_stereo = FMT_PCM_48000_STEREO | FMT_PCM_44100_STEREO; // 0x8800
     let pcm_compat_in = FMT_PCM_8000_MONO | FMT_PCM_16000_MONO | FMT_PCM_24000_MONO; // 0x54
     let pcm_compat_out = pcm_stereo | pcm_compat_in; // 0x8854
     let pcm_16_24 = FMT_PCM_16000_MONO | FMT_PCM_24000_MONO; // 0x50
     let pcm_tel = pcm_16_24 | FMT_PCM_32000_MONO; // 0x150
-
-    let opus_16_24 = if cfg.audio_codecs.opus {
-        FMT_OPUS_16000_MONO | FMT_OPUS_24000_MONO
-    } else {
-        0
-    };
-    let opus_48 = if cfg.audio_codecs.opus {
-        FMT_OPUS_48000_MONO
-    } else {
-        0
-    };
-    let aac_lc = if cfg.audio_codecs.aac_lc {
-        FMT_AAC_LC_48000_STEREO | FMT_AAC_LC_44100_STEREO
-    } else {
-        0
-    };
+    let opus_16_24 = FMT_OPUS_16000_MONO | FMT_OPUS_24000_MONO;
+    let opus_48 = FMT_OPUS_48000_MONO;
+    let aac_lc = FMT_AAC_LC_48000_STEREO | FMT_AAC_LC_44100_STEREO;
 
     // Exact 9-entry per-(type, audioType) audioFormats table:
-    // - At most ONE compressed codec family per entry (prevents iOS "Multiple compression formats")
+    // - At most ONE compressed codec family per entry (prevents "Multiple compression formats")
     // - Omit "audioInputFormats" completely on output-only entries (never emit 0!)
-    let mut audio_formats = vec![
+    let audio_formats = vec![
         Plist::dict(vec![
             ("type", Plist::UInt(100)),
             ("audioType", Plist::String("compatibility".into())),
@@ -86,10 +73,15 @@ fn build_audio_tables(cfg: &AccessoryInfoConfig) -> (Vec<Plist>, Vec<Plist>) {
             ("audioType", Plist::String("default".into())),
             ("audioOutputFormats", Plist::UInt(pcm_stereo | opus_48)),
         ]),
+        Plist::dict(vec![
+            ("type", Plist::UInt(102)),
+            ("audioType", Plist::String("media".into())),
+            ("audioOutputFormats", Plist::UInt(aac_lc)),
+        ]),
     ];
 
     // Exact 9-entry audioLatencies table (omit "inputLatencyMicros" on output-only entries!)
-    let mut audio_latencies = vec![
+    let audio_latencies = vec![
         latency_entry(100, None, Some(0), 0),
         latency_entry(100, Some("default"), Some(0), 0),
         latency_entry(100, Some("media"), None, 0),
@@ -98,16 +90,8 @@ fn build_audio_tables(cfg: &AccessoryInfoConfig) -> (Vec<Plist>, Vec<Plist>) {
         latency_entry(100, Some("alert"), None, 0),
         latency_entry(101, None, None, 0),
         latency_entry(101, Some("default"), None, 0),
+        latency_entry(102, Some("media"), None, 0),
     ];
-
-    if cfg.audio_codecs.aac_lc {
-        audio_formats.push(Plist::dict(vec![
-            ("type", Plist::UInt(102)),
-            ("audioType", Plist::String("media".into())),
-            ("audioOutputFormats", Plist::UInt(aac_lc)),
-        ]));
-        audio_latencies.push(latency_entry(102, Some("media"), None, 0));
-    }
 
     (audio_formats, audio_latencies)
 }
@@ -130,7 +114,7 @@ fn build_hid_devices(cfg: &AccessoryInfoConfig, disp_w: u16, disp_h: u16) -> Vec
     } else {
         single_touch_descriptor_sized(disp_w, disp_h)
     };
-    let knob_desc = knob_descriptor(cfg.knob_profile);
+    let knob_desc = knob_descriptor();
     vec![
         hid_entry(HID_TOUCH_UUID, "Touchscreen", 0x1001, touch_desc),
         hid_entry(HID_KNOB_UUID, "Knob", 0x1002, knob_desc.to_vec()),
@@ -234,7 +218,7 @@ fn build_display_entry(cfg: &AccessoryInfoConfig, disp_w: u16, disp_h: u16) -> P
 }
 
 pub fn build_info_plist(cfg: &AccessoryInfoConfig) -> Plist {
-    let (audio_formats, audio_latencies) = build_audio_tables(cfg);
+    let (audio_formats, audio_latencies) = build_audio_tables();
     let disp_w = if cfg.display_width > 0 {
         cfg.display_width
     } else {

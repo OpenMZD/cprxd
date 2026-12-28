@@ -61,7 +61,7 @@ fn adapter_pairing_state_transitions_cover_idle_discoverable_and_post_ssp_grace(
 
 #[test]
 fn hold_bounded_pairing_and_pair_new_phone_window() {
-    let mut hold = DisconnectHoldState::default();
+    let mut hold = BtHoldPolicy::default();
     let t0 = Instant::now();
     let pair_dur = Duration::from_secs(180);
 
@@ -103,7 +103,7 @@ fn hold_bounded_pairing_and_pair_new_phone_window() {
 
 #[test]
 fn hold_indefinite_user_disconnect_and_clear_pairings() {
-    let mut hold = DisconnectHoldState::default();
+    let mut hold = BtHoldPolicy::default();
     let t0 = Instant::now();
     let pair_dur = Duration::from_secs(180);
     let after_25s = t0 + Duration::from_secs(26);
@@ -215,7 +215,7 @@ fn bt_hold_policy_variants_are_mutually_exclusive_across_transitions() {
 
 #[test]
 fn inbound_profile_connection_allows_same_phone_repairing_and_post_clear_pairings() {
-    let mut hold = DisconnectHoldState::default();
+    let mut hold = BtHoldPolicy::default();
     let t0 = Instant::now();
     let pair_dur = Duration::from_secs(180);
 
@@ -269,7 +269,7 @@ fn inbound_profile_connection_allows_same_phone_repairing_and_post_clear_pairing
 
 #[test]
 fn connect_target_pins_bt_paging_and_rejects_displaced_peer_inbound_and_post_pairing_exit() {
-    let mut hold = DisconnectHoldState::default();
+    let mut hold = BtHoldPolicy::default();
     let t0 = Instant::now();
     let mac_a = "02:AA:BB:CC:DD:01";
     let mac_b = "02:AA:BB:CC:DD:02";
@@ -298,7 +298,7 @@ fn connect_target_pins_bt_paging_and_rejects_displaced_peer_inbound_and_post_pai
 
     // 2) Pairing mode displaces Phone A -> premature exit_pairing_mode() (`clear_pairing`)
     //    keeps Phone A out of background paging & unsolicited reconnects while allowing Phone B.
-    let mut hold2 = DisconnectHoldState::default();
+    let mut hold2 = BtHoldPolicy::default();
     hold2.arm_pairing(Some(mac_a), t0, Duration::from_secs(180));
     hold2.clear_pairing();
     assert!(!hold2.is_paging_suppressed(t1));
@@ -320,7 +320,7 @@ fn connect_target_pins_bt_paging_and_rejects_displaced_peer_inbound_and_post_pai
 
 #[test]
 fn walkup8_pairing_hijack_regression_phone_a_never_paged_or_released() {
-    let mut hold = DisconnectHoldState::default();
+    let mut hold = BtHoldPolicy::default();
     let t0 = Instant::now();
     let phone_a = "02:AA:BB:CC:DD:01";
     let phone_b = "02:AA:BB:CC:DD:02";
@@ -379,7 +379,7 @@ fn walkup8_pairing_hijack_regression_phone_a_never_paged_or_released() {
 #[test]
 fn real_hardware_pairing_device_connected_then_inbound_rfcomm_preserves_displaced_phone_and_pins_target()
  {
-    let mut hold = DisconnectHoldState::default();
+    let mut hold = BtHoldPolicy::default();
     let t0 = Instant::now();
     let phone_a = "02:AA:BB:CC:DD:01";
     let phone_b = "02:AA:BB:CC:DD:02";
@@ -414,7 +414,7 @@ fn real_hardware_pairing_device_connected_then_inbound_rfcomm_preserves_displace
     );
 
     // 6) Same-phone re-pairing inside pairing window STILL clears Phone A cleanly.
-    let mut same_hold = DisconnectHoldState::default();
+    let mut same_hold = BtHoldPolicy::default();
     same_hold.arm_pairing(Some(phone_a), t0, Duration::from_secs(180));
     same_hold.clear_pairing();
     assert_eq!(same_hold.suppressed_mac(), Some(phone_a));
@@ -424,7 +424,7 @@ fn real_hardware_pairing_device_connected_then_inbound_rfcomm_preserves_displace
 
 #[test]
 fn post_creds_paging_pause_survives_same_mac_device_connected_and_short_generic_pause() {
-    let mut pause = PagingPauseState::default();
+    let mut pause = PagingPause::default();
     let t0 = Instant::now();
     let phone_b = "02:AA:BB:CC:DD:02";
     let phone_c = "02:AA:BB:CC:DD:03";

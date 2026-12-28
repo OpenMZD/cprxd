@@ -39,9 +39,6 @@ pub enum BtHoldPolicy {
     },
 }
 
-/// Backward-compatible alias for [`BtHoldPolicy`].
-pub type DisconnectHoldState = BtHoldPolicy;
-
 impl Default for BtHoldPolicy {
     fn default() -> Self {
         Self::Open {

@@ -10,12 +10,13 @@ use crate::ipc::{
 };
 use crate::log;
 use crate::{cprx_err, cprx_info, cprx_life};
-use cprx_hid::wake::WakeNotifier;
 use cprx_iap2::control::{Iap2Event, Iap2SessionConfig, Iap2TransportMode, LocationMask};
 use cprx_media::mixer::MixerLane;
-use cprx_media::rtp_audio::{RtpAudioStatsSnapshot, RtpAudioStreamConfig, spawn_rtp_audio_stream};
+use cprx_media::rtp_audio::{
+    RtpAudioEvent, RtpAudioStatsSnapshot, RtpAudioStreamConfig, spawn_rtp_audio_stream,
+};
 use cprx_media::screen::{ScreenStreamConfig, spawn_screen_receiver};
-use cprx_rtsp::events::ReverseEventSender;
+use cprx_rtsp::events::{EventTelemetryKind, ReverseEventSender};
 use cprx_rtsp::info::AccessoryInfoConfig;
 use cprx_rtsp::rtsp_wire::SessionLivenessSnapshot;
 use cprx_rtsp::server::{
@@ -26,17 +27,7 @@ use std::io;
 use std::net::IpAddr;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
-use std::thread;
 use std::time::Duration;
-
-/// Classifies `spawn_rtp_audio_stream` callback strings that represent runtime errors/warnings
-/// and MUST route to `cprx_err!` (incrementing `ERR_COUNT` / `DiagDump` health counters).
-pub(super) fn is_audio_stream_error_msg(msg: &str) -> bool {
-    msg.starts_with("AUDIO_RX_ERR:")
-        || msg.starts_with("CARPLAY_MIC_TX_ERR:")
-        || msg.starts_with("CARPLAY_MIC_CAP_ERR:")
-        || msg.starts_with("CARPLAY_MIC_TX_WARN:")
-}
 
 pub(super) fn snapshot_from_wire_modes(
     m: &WireModesState,
@@ -199,20 +190,12 @@ impl RtspCallbacks for DaemonRtspCallbacks {
         self.state.cfg.ev_ac_vo
     }
 
-    fn ev_stop_wait(&self) -> bool {
-        self.state.cfg.ev_stop_wait
-    }
-
     fn timesync_config(&self) -> TimeSyncConfig {
         self.state.cfg.timesync_cfg
     }
 
     fn oem_return_take_screen(&self) -> bool {
         self.state.cfg.oem_return_take_screen
-    }
-
-    fn hid_ack_wake(&self) -> Option<Arc<WakeNotifier>> {
-        self.state.hid_wake.clone()
     }
 
     fn should_suppress_incoming_session(&self) -> bool {
@@ -328,7 +311,7 @@ impl RtspCallbacks for DaemonRtspCallbacks {
         self.state.reset_location_forwarder();
         self.state.consume_bt_handoff_on_session_live();
         self.state.clear_bt_call_active();
-        self.state.post_creds_rfcomm.notify_all();
+        self.state.cancel_coex_watchdog();
         self.state
             .disconnect_cmd_active
             .store(false, Ordering::SeqCst);
@@ -351,36 +334,16 @@ impl RtspCallbacks for DaemonRtspCallbacks {
                 bt_mac,
             });
         // Defer Wi-Fi iAP2 (`start_wifi_iap2`) until AFTER `SCREEN_FIRST_IDR` (with a 600 ms
-        // fallback if Screen stream doesn't open) so MFi I2C + `accessoryd` XPC never contend
-        // with `SETUP Screen` / first H.264 IDR frame!
+        // deadline fallback serviced by `cprx-control`'s `poll(2)` loop if Screen stream doesn't
+        // open) so MFi I2C never contends with `SETUP Screen` / first H.264 IDR frame.
         let sess_gen = self
             .state
             .session_gen
             .fetch_add(1, Ordering::SeqCst)
             .wrapping_add(1);
         if self.state.cfg.wifi_iap2 {
-            let st_fb = Arc::clone(&self.state);
-            if let Err(e) = thread::Builder::new()
-                .name("cprx-iap2-defer".into())
-                .spawn(move || {
-                    for _ in 0..12 {
-                        thread::sleep(Duration::from_millis(50));
-                        if st_fb.session_gen.load(Ordering::SeqCst) != sess_gen
-                            || !st_fb.session_ctl.is_active()
-                        {
-                            return;
-                        }
-                    }
-                    if st_fb.session_gen.load(Ordering::SeqCst) == sess_gen
-                        && st_fb.session_ctl.is_active()
-                    {
-                        st_fb.session_ctl.start_wifi_iap2();
-                    }
-                })
-            {
-                cprx_err!("spawn cprx-iap2-defer failed (starting Wi-Fi iAP2 directly): {e}");
-                self.state.session_ctl.start_wifi_iap2();
-            }
+            self.state
+                .arm_iap2_defer(sess_gen, Duration::from_millis(600));
         }
     }
 
@@ -402,6 +365,7 @@ impl RtspCallbacks for DaemonRtspCallbacks {
 
     fn on_session_ended(&self, reason: &str) {
         self.state.session_gen.fetch_add(1, Ordering::SeqCst);
+        self.state.cancel_iap2_defer();
         let (trims, xruns, ring) = self
             .state
             .audio_mixer()
@@ -426,7 +390,6 @@ impl RtspCallbacks for DaemonRtspCallbacks {
             *g = LocationMask::default();
         }
         self.state.reset_location_forwarder();
-        self.state.pll.reset();
         self.state.reset_hid_session_flags();
         self.state.mark_hid_session_reset();
         let drained_streams: Vec<_> = self
@@ -501,7 +464,6 @@ impl RtspCallbacks for DaemonRtspCallbacks {
         };
         let (port, handle) = spawn_screen_receiver(
             scfg,
-            Arc::clone(&self.state.pll),
             DaemonScreenCallbacks {
                 state: Arc::clone(&self.state),
             },
@@ -554,14 +516,9 @@ impl RtspCallbacks for DaemonRtspCallbacks {
             mic_tx_sndbuf: self.state.cfg.mic_tx_sndbuf,
             telephony_aec: self.state.cfg.telephony_aec,
         };
-        let (ports, handle) = spawn_rtp_audio_stream(rtp_cfg, mixer, |msg| {
-            if is_audio_stream_error_msg(msg) {
-                cprx_err!("{msg}");
-            } else if msg.starts_with("CARPLAY_AUDIO_") || msg.starts_with("CARPLAY_MIC_") {
-                cprx_life!("AUDIO_DATA", "{msg}");
-            } else {
-                cprx_err!("AUDIO_STREAM: {msg}");
-            }
+        let (ports, handle) = spawn_rtp_audio_stream(rtp_cfg, mixer, |ev| match ev {
+            RtpAudioEvent::Life { tag, detail } => cprx_life!(tag, "{detail}"),
+            RtpAudioEvent::Error(msg) => cprx_err!("{msg}"),
         })?;
         let all_keys = setup.raw_keys.join(",");
         cprx_life!(
@@ -701,11 +658,7 @@ impl RtspCallbacks for DaemonRtspCallbacks {
             .take(64)
             .map(|c| if c.is_ascii_graphic() { c } else { '.' })
             .collect();
-        cprx_life!(
-            "DISABLE_BLUETOOTH",
-            "device_id={safe_id} action={action} manage_disc={}",
-            self.state.cfg.bt_manage_discoverable
-        );
+        cprx_life!("DISABLE_BLUETOOTH", "device_id={safe_id} action={action}");
         self.state.pause_bt_paging(Duration::from_secs(10));
         #[cfg(all(target_os = "linux", feature = "bluez-dbus"))]
         if let Ok(g) = self.state.bt_ctl.lock()
@@ -910,8 +863,8 @@ impl RtspCallbacks for DaemonRtspCallbacks {
         cprx_err!("{msg}");
     }
 
-    fn on_event_telemetry(&self, tag: &str, detail: &str) {
-        cprx_life!(tag, "{detail}");
+    fn on_event_telemetry(&self, kind: EventTelemetryKind, detail: &str) {
+        cprx_life!(kind.as_tag(), "{detail}");
     }
 }
 

@@ -7,9 +7,9 @@ use super::wire::{
 };
 use super::{
     AUDIO_RX_ERR_LOG_INTERVAL, AudioRxErrLimiter, RTCP_PT_AUDIO_SYNC, RTCP_PT_RETRANSMIT_RESP,
-    RTP_AAC_MAX_CONCEAL, RTP_MIN_ENC_PACKET_LEN, ReorderAction, ReorderDeltas, RtpReorderBuffer,
-    encode_rtcp_retransmit_request, format_hex_prefix, peak_abs_i16, rtp_seq_advance,
-    synthesize_aac_concealment_pcm, wire_packet_type_for_log,
+    RTP_AAC_MAX_CONCEAL, RTP_MIN_ENC_PACKET_LEN, ReorderAction, ReorderDeltas, RtpAudioEvent,
+    RtpReorderBuffer, encode_rtcp_retransmit_request, format_hex_prefix, peak_abs_i16,
+    rtp_seq_advance, synthesize_aac_concealment_pcm, wire_packet_type_for_log,
 };
 use crate::codecs::{AudioCodecKind, AudioFormatSpec, DownlinkDecoder, Stereo48kResampler};
 use crate::mixer::{AudioMixerHandle, MixerLane};
@@ -20,7 +20,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
-pub(super) struct RxThreadParams<FLog: Fn(&str)> {
+pub(super) struct RxThreadParams<FEvent: Fn(RtpAudioEvent)> {
     pub(super) stype: u8,
     pub(super) spec: AudioFormatSpec,
     pub(super) spf: u32,
@@ -37,7 +37,7 @@ pub(super) struct RxThreadParams<FLog: Fn(&str)> {
     pub(super) closed_notified: Arc<AtomicBool>,
     pub(super) stats: Arc<RtpAudioStats>,
     pub(super) mixer: AudioMixerHandle,
-    pub(super) log: Arc<FLog>,
+    pub(super) on_event: Arc<FEvent>,
 }
 
 #[derive(Default)]
@@ -47,7 +47,7 @@ struct RxLogMilestones {
     ctrl_rx_logged: bool,
 }
 
-struct RtpRxWorker<FLog: Fn(&str)> {
+struct RtpRxWorker<FEvent: Fn(RtpAudioEvent)> {
     stype: u8,
     spec: AudioFormatSpec,
     dec_rate: u32,
@@ -59,7 +59,7 @@ struct RtpRxWorker<FLog: Fn(&str)> {
     peer_ctrl_addr: Option<SocketAddr>,
     mixer: AudioMixerHandle,
     stats: Arc<RtpAudioStats>,
-    log: Arc<FLog>,
+    on_event: Arc<FEvent>,
     decoder: DownlinkDecoder,
     resampler: Stereo48kResampler,
     pcm_raw: Vec<i16>,
@@ -75,7 +75,7 @@ struct RtpRxWorker<FLog: Fn(&str)> {
     decode_err_lim: AudioRxErrLimiter,
 }
 
-impl<FLog: Fn(&str)> RtpRxWorker<FLog> {
+impl<FEvent: Fn(RtpAudioEvent)> RtpRxWorker<FEvent> {
     fn maybe_latch_peer_ctrl_addr(&mut self, src: SocketAddr, ctrl_is_v6: bool) {
         if self.peer_ctrl_addr.is_some()
             || src.port() == 0
@@ -123,23 +123,29 @@ impl<FLog: Fn(&str)> RtpRxWorker<FLog> {
                     if pkt_peak > 0 {
                         self.logged.signal_logged = true;
                     }
-                    (self.log)(&format!(
-                        "CARPLAY_AUDIO_RX_ACTIVE: stream_type={} codec={:?} rate={} dec_rate={} ch={} samples={} peak_i16={} lane={:?}",
-                        self.stype,
-                        self.spec.codec,
-                        self.spec.sample_rate,
-                        self.dec_rate,
-                        self.spec.channels,
-                        self.pcm_raw.len(),
-                        pkt_peak,
-                        self.lane
-                    ));
+                    (self.on_event)(RtpAudioEvent::Life {
+                        tag: "CARPLAY_AUDIO_RX_ACTIVE",
+                        detail: format!(
+                            "stream_type={} codec={:?} rate={} dec_rate={} ch={} samples={} peak_i16={} lane={:?}",
+                            self.stype,
+                            self.spec.codec,
+                            self.spec.sample_rate,
+                            self.dec_rate,
+                            self.spec.channels,
+                            self.pcm_raw.len(),
+                            pkt_peak,
+                            self.lane
+                        ),
+                    });
                 } else if !self.logged.signal_logged && pkt_peak > 0 {
                     self.logged.signal_logged = true;
-                    (self.log)(&format!(
-                        "CARPLAY_AUDIO_RX_SIGNAL: stream_type={} peak_i16={pkt_peak} after_pkts={rx_pkts} lane={:?}",
-                        self.stype, self.lane
-                    ));
+                    (self.on_event)(RtpAudioEvent::Life {
+                        tag: "CARPLAY_AUDIO_RX_SIGNAL",
+                        detail: format!(
+                            "stream_type={} peak_i16={pkt_peak} after_pkts={rx_pkts} lane={:?}",
+                            self.stype, self.lane
+                        ),
+                    });
                 }
                 self.resampler.process(&self.pcm_raw, &mut self.pcm_48k);
                 self.mixer.push_pcm(self.lane, &self.pcm_48k);
@@ -149,12 +155,12 @@ impl<FLog: Fn(&str)> RtpRxWorker<FLog> {
                 self.stats.inc_decode_err();
                 if let Some(suppressed) = self.decode_err_lim.record(Instant::now()) {
                     let hex_prefix = format_hex_prefix(payload, 16);
-                    (self.log)(&format!(
+                    (self.on_event)(RtpAudioEvent::Error(format!(
                         "AUDIO_RX_ERR: stream_type={} kind=decode codec={:?} payload_len={} hex_prefix={hex_prefix} err={e} suppressed={suppressed}",
                         self.stype,
                         self.spec.codec,
                         payload.len()
-                    ));
+                    )));
                 }
             }
         }
@@ -216,11 +222,11 @@ impl<FLog: Fn(&str)> RtpRxWorker<FLog> {
             let hdr1 = raw_pkt.get(1).copied().unwrap_or(0);
             let pt = wire_packet_type_for_log(hdr1, from_rtx);
             let hex_prefix = format_hex_prefix(raw_pkt, 16);
-            (self.log)(&format!(
+            (self.on_event)(RtpAudioEvent::Error(format!(
                 "AUDIO_RX_ERR: stream_type={} kind=decrypt from_rtx={from_rtx} pkt_len={} hdr0=0x{hdr0:02x} pt=0x{pt:02x} hex_prefix={hex_prefix} suppressed={suppressed}",
                 self.stype,
                 raw_pkt.len(),
-            ));
+            )));
         }
     }
 
@@ -309,10 +315,13 @@ impl<FLog: Fn(&str)> RtpRxWorker<FLog> {
                     if !self.logged.ctrl_rx_logged {
                         self.logged.ctrl_rx_logged = true;
                         let hex_prefix = format_hex_prefix(&ctrl_buf[..n], 16);
-                        (self.log)(&format!(
-                            "CARPLAY_AUDIO_CTRL_RX: stream_type={} len={n} hdr0=0x{hdr0:02x} pt=0x{pt:02x} hex_prefix={hex_prefix}",
-                            self.stype
-                        ));
+                        (self.on_event)(RtpAudioEvent::Life {
+                            tag: "CARPLAY_AUDIO_CTRL_RX",
+                            detail: format!(
+                                "stream_type={} len={n} hdr0=0x{hdr0:02x} pt=0x{pt:02x} hex_prefix={hex_prefix}",
+                                self.stype
+                            ),
+                        });
                     }
                     if n >= 20 && (hdr0 >> 6) == 2 && pt == RTCP_PT_AUDIO_SYNC {
                         self.maybe_latch_peer_ctrl_addr(src_addr, ctrl_is_v6);
@@ -360,16 +369,16 @@ fn elevate_audio_rx_priority() {
     }
 }
 
-pub(super) fn run_downlink_rx_loop<FLog: Fn(&str)>(params: RxThreadParams<FLog>) {
+pub(super) fn run_downlink_rx_loop<FEvent: Fn(RtpAudioEvent)>(params: RxThreadParams<FEvent>) {
     elevate_audio_rx_priority();
 
     let decoder = match DownlinkDecoder::new(params.spec, params.spf) {
         Ok(d) => d,
         Err(e) => {
-            (params.log)(&format!(
+            (params.on_event)(RtpAudioEvent::Error(format!(
                 "audio rx stream {} decoder init failed: {e}",
                 params.stype
-            ));
+            )));
             if !params.closed_notified.swap(true, Ordering::AcqRel) {
                 params.mixer.on_stream_closed(params.lane);
             }
@@ -389,7 +398,7 @@ pub(super) fn run_downlink_rx_loop<FLog: Fn(&str)>(params: RxThreadParams<FLog>)
         peer_ctrl_addr: params.peer_ctrl_addr,
         mixer: params.mixer.clone(),
         stats: params.stats,
-        log: params.log,
+        on_event: params.on_event,
         decoder,
         resampler: Stereo48kResampler::new(dec_rate, params.spec.channels),
         pcm_raw: Vec::with_capacity(4096),
@@ -459,10 +468,10 @@ pub(super) fn run_downlink_rx_loop<FLog: Fn(&str)>(params: RxThreadParams<FLog>)
                         ) => {}
                     Err(e) => {
                         if !params.stop.load(Ordering::Relaxed) {
-                            (worker.log)(&format!(
+                            (worker.on_event)(RtpAudioEvent::Error(format!(
                                 "AUDIO_RX_ERR: stream_type={} kind=recv err={e}",
                                 params.stype
-                            ));
+                            )));
                         }
                         break;
                     }

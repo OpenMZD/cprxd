@@ -18,6 +18,27 @@ use std::time::{Duration, Instant};
 
 type StalePortCallback = Arc<dyn Fn(&str, u16) + Send + Sync>;
 
+/// Structured lifecycle event emitted by [`CarPlayCtrlInviter`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CtrlInviteEvent {
+    Invited {
+        peer: String,
+        addr: SocketAddr,
+        dev_id: u64,
+        status: String,
+        accepted: bool,
+    },
+    Error {
+        peer: String,
+        addr: Option<SocketAddr>,
+        error: String,
+    },
+    StalePortEvicted {
+        peer: String,
+        port: u16,
+    },
+}
+
 struct DuePeer {
     key: String,
     instance: String,
@@ -48,7 +69,7 @@ impl PassOutcome {
     }
 }
 
-struct InviterWorker<FSup, FLog> {
+struct InviterWorker<FSup, FEvent> {
     peers: Arc<(Mutex<HashMap<String, PeerRecord>>, Condvar)>,
     iface_state: Arc<Mutex<([u8; 6], u32)>>,
     pause_until: Arc<Mutex<Option<Instant>>>,
@@ -58,17 +79,17 @@ struct InviterWorker<FSup, FLog> {
     fallback_mac: [u8; 6],
     fallback_if_index: u32,
     should_suppress: FSup,
-    on_log: Arc<Mutex<FLog>>,
+    on_event: Arc<Mutex<FEvent>>,
 }
 
-impl<FSup, FLog> InviterWorker<FSup, FLog>
+impl<FSup, FEvent> InviterWorker<FSup, FEvent>
 where
     FSup: Fn() -> bool,
-    FLog: Fn(&str),
+    FEvent: Fn(CtrlInviteEvent),
 {
-    fn log(&self, msg: &str) {
-        if let Ok(f) = self.on_log.lock() {
-            f(msg);
+    fn emit(&self, ev: CtrlInviteEvent) {
+        if let Ok(f) = self.on_event.lock() {
+            f(ev);
         }
     }
 
@@ -96,10 +117,11 @@ where
     ) {
         for (faddr, ferr) in errs {
             pass.record_failure(faddr.ip(), &ferr);
-            self.log(&format!(
-                "CARPLAY_CTRL_INVITE_ERR: peer={} addr={} err={}",
-                peer_instance, faddr, ferr.message
-            ));
+            self.emit(CtrlInviteEvent::Error {
+                peer: peer_instance.to_string(),
+                addr: Some(faddr),
+                error: ferr.message,
+            });
         }
     }
 
@@ -156,25 +178,27 @@ where
                     self.record_batch_failures(&due.instance, failures, &mut pass);
                     match send_invite_on_stream(stream, addr, due.port, cur_mac) {
                         Ok(status) => {
-                            if status.contains("200") {
+                            let accepted = status.contains("200");
+                            if accepted {
                                 pass.got_200 = true;
                                 pass.succeeded_ip = Some(addr.ip());
                             }
-                            self.log(&format!(
-                                "CARPLAY_CTRL_INVITE: peer={} addr={} dev_id={} status=\"{}\"",
-                                due.instance,
+                            self.emit(CtrlInviteEvent::Invited {
+                                peer: due.instance.clone(),
                                 addr,
-                                mac_bytes_to_u48_decimal(cur_mac),
-                                status
-                            ));
+                                dev_id: mac_bytes_to_u48_decimal(cur_mac),
+                                status,
+                                accepted,
+                            });
                             break;
                         }
                         Err(err) => {
                             pass.record_failure(addr.ip(), &err);
-                            self.log(&format!(
-                                "CARPLAY_CTRL_INVITE_ERR: peer={} addr={} err={}",
-                                due.instance, addr, err.message
-                            ));
+                            self.emit(CtrlInviteEvent::Error {
+                                peer: due.instance.clone(),
+                                addr: Some(addr),
+                                error: err.message,
+                            });
                         }
                     }
                 }
@@ -217,10 +241,10 @@ where
             stale_evicted = outcome.stale_port_evicted;
         }
         if stale_evicted {
-            self.log(&format!(
-                "CARPLAY_CTRL_STALE_PORT: peer={} port={} action=evict_and_browse",
-                due.instance, due.port
-            ));
+            self.emit(CtrlInviteEvent::StalePortEvicted {
+                peer: due.instance.clone(),
+                port: due.port,
+            });
             let cb = self.on_stale_port.lock().ok().and_then(|g| g.clone());
             if let Some(cb) = cb {
                 cb(&due.instance, due.port);
@@ -269,24 +293,24 @@ pub struct CarPlayCtrlInviter {
 }
 
 impl CarPlayCtrlInviter {
-    pub fn spawn<FSup, FLog>(
+    pub fn spawn<FSup, FEvent>(
         receiver_mac: [u8; 6],
         if_index: u32,
         session_ctl: ActiveSessionControl,
         stop: Arc<AtomicBool>,
         should_suppress: FSup,
-        on_log: FLog,
+        on_event: FEvent,
     ) -> Self
     where
         FSup: Fn() -> bool + Send + 'static,
-        FLog: Fn(&str) + Send + 'static,
+        FEvent: Fn(CtrlInviteEvent) + Send + 'static,
     {
         let peers: Arc<(Mutex<HashMap<String, PeerRecord>>, Condvar)> =
             Arc::new((Mutex::new(HashMap::new()), Condvar::new()));
         let iface_state = Arc::new(Mutex::new((receiver_mac, if_index)));
         let pause_until: Arc<Mutex<Option<Instant>>> = Arc::new(Mutex::new(None));
         let on_stale_port: Arc<Mutex<Option<StalePortCallback>>> = Arc::new(Mutex::new(None));
-        let on_log = Arc::new(Mutex::new(on_log));
+        let on_event = Arc::new(Mutex::new(on_event));
 
         let worker = InviterWorker {
             peers: Arc::clone(&peers),
@@ -298,17 +322,19 @@ impl CarPlayCtrlInviter {
             fallback_mac: receiver_mac,
             fallback_if_index: if_index,
             should_suppress,
-            on_log: Arc::clone(&on_log),
+            on_event: Arc::clone(&on_event),
         };
 
         if let Err(e) = thread::Builder::new()
             .name("cprx-cp-ctrl".into())
             .spawn(move || worker.run())
-            && let Ok(f) = on_log.lock()
+            && let Ok(f) = on_event.lock()
         {
-            f(&format!(
-                "CARPLAY_CTRL_INVITE_ERR: failed to spawn cprx-cp-ctrl thread: {e}"
-            ));
+            f(CtrlInviteEvent::Error {
+                peer: "cprx-cp-ctrl".into(),
+                addr: None,
+                error: format!("failed to spawn cprx-cp-ctrl thread: {e}"),
+            });
         }
 
         Self {

@@ -17,7 +17,7 @@ use std::time::Duration;
 
 pub use connect::send_connect_invite;
 pub use health::{PeerIpHealth, ordered_peer_addrs, prioritized_peer_addrs};
-pub use inviter::CarPlayCtrlInviter;
+pub use inviter::{CarPlayCtrlInviter, CtrlInviteEvent};
 
 /// Bounded per-batch TCP connect timeout for local 1-hop AP `_carplay-ctrl._tcp` invites.
 /// Because `connect_parallel_race()` already races IPv6 (`fe80::`) and IPv4 simultaneously at

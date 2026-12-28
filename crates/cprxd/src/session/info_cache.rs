@@ -2,14 +2,12 @@
 //! `/info` binary plist cache and validated OEM return icon loading (`--oem-icon-dir` / IPC).
 
 use super::SharedRuntimeState;
-use crate::airplay_features_for_config;
-use crate::config::KnobMode;
+use crate::AIRPLAY_FEATURES;
 use crate::ipc::OemIconDescriptor;
 use crate::oem_icons::{load_oem_icon_file, load_oem_icons_from_dir_with_errors};
 use crate::{cprx_err, cprx_life};
-use cprx_hid::descriptors::KnobProfile;
 use cprx_rtsp::bplist;
-use cprx_rtsp::info::{AccessoryInfoConfig, AudioCodecCaps, OemIconInfo, build_info_plist};
+use cprx_rtsp::info::{AccessoryInfoConfig, OemIconInfo, build_info_plist};
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -55,10 +53,7 @@ impl SharedRuntimeState {
         AccessoryInfoConfig {
             device_id_mac: wifi_mac,
             bt_mac,
-            features: airplay_features_for_config(
-                self.cfg.advertise_aac_lc,
-                self.cfg.mfi_sap_bit26,
-            ),
+            features: AIRPLAY_FEATURES,
             status_flags: 0x04,
             model: "CarPlay".into(),
             name: self.cfg.bt_alias.clone(),
@@ -74,17 +69,8 @@ impl SharedRuntimeState {
             max_fps: self.cfg.max_fps,
             primary_input_device: self.cfg.primary_input as u8,
             hid_multitouch: self.cfg.hid_mt,
-            knob_profile: match self.cfg.knob_mode {
-                KnobMode::Full => KnobProfile::Full,
-                KnobMode::AppleDial => KnobProfile::AppleSpecDial,
-            },
             oem_icon_label: oem_label,
             oem_icons,
-            // 100% GPL-3.0 codec stack: L16 BE PCM + Opus (BSD-3-Clause) + opt-in AAC-LC (MPL-2.0)
-            audio_codecs: AudioCodecCaps {
-                aac_lc: self.cfg.advertise_aac_lc,
-                opus: true,
-            },
         }
     }
 

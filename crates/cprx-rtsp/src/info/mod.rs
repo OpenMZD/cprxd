@@ -7,8 +7,6 @@ mod tests;
 
 pub use plist_builder::{build_info_plist, encode_airplay_txt_record};
 
-use cprx_hid::descriptors::KnobProfile;
-
 // AudioFormat bit indices (docs/WIRE_SPEC.md §8.2)
 pub const FMT_PCM_8000_MONO: u64 = 1 << 2;
 pub const FMT_PCM_16000_MONO: u64 = 1 << 4;
@@ -29,13 +27,6 @@ pub const DISPLAY_FEATURE_HIGHFI_TOUCH: u32 = 1 << 3; // 0x08
 /// Default `displays[0].features` bitmask: `KNOBS (0x02) | HIGHFI_TOUCH (0x08) = 0x0A` (10).
 /// Omits conflicting `LOWFI_TOUCH (0x04)` so iOS classifies touch input strictly as high-fidelity.
 pub const DISPLAY_FEATURES_DEFAULT: u32 = DISPLAY_FEATURE_KNOBS | DISPLAY_FEATURE_HIGHFI_TOUCH;
-
-/// Compressed audio codec advertisement flags for `GET /info`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct AudioCodecCaps {
-    pub aac_lc: bool,
-    pub opus: bool,
-}
 
 #[derive(Debug, Clone)]
 pub struct OemIconInfo {
@@ -65,8 +56,6 @@ pub struct AccessoryInfoConfig {
     pub max_fps: u8,
     pub primary_input_device: u8,
     pub hid_multitouch: bool,
-    pub knob_profile: KnobProfile,
     pub oem_icon_label: String,
     pub oem_icons: Vec<OemIconInfo>,
-    pub audio_codecs: AudioCodecCaps,
 }

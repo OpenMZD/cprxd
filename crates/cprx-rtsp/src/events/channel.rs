@@ -4,8 +4,8 @@
 use super::queue::ReverseEventSender;
 use super::telemetry::{EventTelemetry, InflightEntry, InflightState};
 use super::{
-    EVENT_READ_TIMEOUT, EVENT_WRITE_TIMEOUT, EventCommandKind, EventTelemetryCallback,
-    OutboundCommand, event_max_inflight,
+    EVENT_PIPELINE_MAX_INFLIGHT, EVENT_READ_TIMEOUT, EVENT_WRITE_TIMEOUT, EventCommandKind,
+    EventTelemetryCallback, EventTelemetryKind, OutboundCommand,
 };
 use crate::bplist::{self, Plist};
 use crate::rtsp_wire::{
@@ -15,7 +15,6 @@ use crate::rtsp_wire::{
 use cprx_hap::HapError;
 use cprx_hap::hkdf::derive_event_keys;
 use cprx_hap::stream::HapStreamCipher;
-use cprx_hid::wake::WakeNotifier;
 use std::collections::VecDeque;
 use std::io;
 use std::net::{Shutdown, TcpListener, TcpStream};
@@ -127,7 +126,6 @@ struct EventReader {
     stop: Arc<SessionStopSignal>,
     liveness: Arc<SessionLiveness>,
     sender: ReverseEventSender,
-    ev_stop_wait: bool,
     on_event_log: Option<EventTelemetryCallback>,
     telemetry: EventTelemetry,
 }
@@ -173,7 +171,7 @@ impl EventReader {
                 .telemetry
                 .flush_cadence(now, coalesced, backpressure, tcp)
             {
-                log_cb("HID_EVENT_CADENCE", &line);
+                log_cb(EventTelemetryKind::HidEventCadence, &line);
             }
         }
     }
@@ -189,14 +187,14 @@ impl EventReader {
         let Some(entry) = entry else {
             return;
         };
-        self.sender.record_ack(entry.kind, self.ev_stop_wait);
+        self.sender.record_ack(entry.kind);
         if let Some(ref log_cb) = self.on_event_log {
             let fd = self.read_conn.raw_fd();
             if let Some(slow_line) = self
                 .telemetry
                 .record_ack(entry, acked_at, || query_event_tcp_info(fd))
             {
-                log_cb("HID_SLOW_ACK", &slow_line);
+                log_cb(EventTelemetryKind::HidSlowAck, &slow_line);
             }
             if self.telemetry.should_flush(acked_at) {
                 let bp = self.take_backpressure_waits();
@@ -261,14 +259,13 @@ struct EventWriter {
     inflight: Arc<(Mutex<InflightState>, Condvar)>,
     stop: Arc<SessionStopSignal>,
     sender: ReverseEventSender,
-    max_inflight: usize,
 }
 
 impl EventWriter {
     fn wait_for_inflight_slot(&self) -> bool {
         // Wait for an open inflight slot BEFORE popping from the priority queue so
         // high-priority HID reports and in-place touch drag coalescing always win
-        // while backpressured at `max_inflight`.
+        // while backpressured at `EVENT_PIPELINE_MAX_INFLIGHT`.
         let mut hit_full_window = false;
         let Ok(mut st) = self.inflight.0.lock() else {
             return false;
@@ -277,7 +274,7 @@ impl EventWriter {
             if st.closed || self.stop.is_stopped() {
                 return false;
             }
-            if st.pending.len() < self.max_inflight {
+            if st.pending.len() < EVENT_PIPELINE_MAX_INFLIGHT {
                 if hit_full_window && self.sender.queued_count() > 0 {
                     st.backpressure_waits = st.backpressure_waits.saturating_add(1);
                 }
@@ -361,18 +358,15 @@ impl EventWriter {
 pub fn spawn_reverse_event_channel(
     shared_secret: [u8; 32],
     ac_vo_enabled: bool,
-    ev_stop_wait: bool,
     stop: Arc<SessionStopSignal>,
     liveness: Arc<SessionLiveness>,
-    hid_ack_wake: Option<Arc<WakeNotifier>>,
     on_event_log: Option<EventTelemetryCallback>,
 ) -> io::Result<(u16, ReverseEventSender)> {
     let listener = bind_dual_stack_tcp_qos(0, ac_vo_enabled.then_some(0xC0))?;
     let port = listener.local_addr()?.port();
     listener.set_nonblocking(true)?;
 
-    let max_inflight = event_max_inflight(ev_stop_wait);
-    let sender = ReverseEventSender::new_with_wake(hid_ack_wake);
+    let sender = ReverseEventSender::new();
     let sender_t = sender.clone();
 
     thread::Builder::new()
@@ -399,7 +393,7 @@ pub fn spawn_reverse_event_channel(
 
             let inflight = Arc::new((
                 Mutex::new(InflightState {
-                    pending: VecDeque::with_capacity(max_inflight),
+                    pending: VecDeque::with_capacity(EVENT_PIPELINE_MAX_INFLIGHT),
                     backpressure_waits: 0,
                     closed: false,
                 }),
@@ -412,7 +406,6 @@ pub fn spawn_reverse_event_channel(
                 stop: Arc::clone(&stop),
                 liveness,
                 sender: sender_t.clone(),
-                ev_stop_wait,
                 on_event_log,
                 telemetry: EventTelemetry::new(Instant::now()),
             };
@@ -430,7 +423,6 @@ pub fn spawn_reverse_event_channel(
                 inflight,
                 stop,
                 sender: sender_t,
-                max_inflight,
             };
             writer.run(reader_handle);
         })?;

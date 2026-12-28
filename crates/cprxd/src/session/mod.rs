@@ -36,7 +36,7 @@ use crate::oem_icons::ValidatedOemIcon;
 use crate::{cprx_err, cprx_life};
 use cprx_hap::store::PairingStore;
 use cprx_hid::descriptors::DISPLAY_MAIN_UUID;
-use cprx_hid::pll::VideoFramePll;
+use cprx_hid::pulse::HidPulseQueue;
 use cprx_hid::wake::WakeNotifier;
 use cprx_iap2::bt_cache::{format_mac, parse_mac, read_bt_last};
 use cprx_iap2::control::LocationMask;
@@ -44,13 +44,14 @@ use cprx_media::mixer::AudioMixerHandle;
 use cprx_media::rtp_audio::RtpAudioStreamHandle;
 use cprx_media::screen::ScreenStreamHandle;
 use cprx_rtsp::carplay_ctrl::CarPlayCtrlInviter;
+#[cfg(target_os = "linux")]
+use cprx_rtsp::carplay_ctrl::CtrlInviteEvent;
 use cprx_rtsp::mdns::CarPlayCtrlPeer;
 use cprx_rtsp::rtsp_wire::normalize_ip;
 use cprx_rtsp::server::{ActiveSessionControl, WireModesState};
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
-use std::thread;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 type InfoCacheEntry = ((bool, String, String, String, u32), Arc<[u8]>);
@@ -143,9 +144,11 @@ pub const CONNECT_TARGET_WINDOW: Duration = Duration::from_secs(120);
 pub const POST_CREDS_PAUSE_UNPAIRED: Duration = Duration::from_secs(45);
 /// Post-`WifiCredentialsSent` outbound BT paging pause for an already-HAP-paired phone.
 pub const POST_CREDS_PAUSE_PAIRED: Duration = Duration::from_secs(20);
-/// Number of 200 ms ticks (`10 s`) before `cprx-coex-handoff` calmly restores `bt_coex_state=1`
-/// if Wi-Fi CarPlay has not started yet (without waking or re-triggering BT paging).
-const POST_CREDS_CONNECT_WATCHDOG_TICKS: u32 = 50;
+/// Connect watchdog restoring balanced radio priority if Wi-Fi CarPlay never opens after mDNS/RTSP.
+const CONNECT_WATCHDOG_DUR: Duration = Duration::from_secs(8);
+/// Post-`WifiCredentialsSent` connect watchdog restoring balanced radio priority if Wi-Fi CarPlay
+/// never opens after Bluetooth bootstrap completes.
+const POST_CREDS_CONNECT_WATCHDOG_DUR: Duration = Duration::from_secs(10);
 
 /// Selects the post-`WifiCredentialsSent` BT paging pause duration:
 /// `45 s` for first-time unpaired phones (protecting iOS's `"Use CarPlay?"` modal),
@@ -293,91 +296,49 @@ impl PeerAccessPolicy {
     }
 }
 
+/// Deadline-driven timers serviced inside `cprx-control`'s existing `poll(2)` loop, replacing
+/// polling watchdog and deferred-startup worker threads.
 #[derive(Default)]
-struct PostCredsRfcommState {
-    armed_gen: Option<u32>,
-    closed: bool,
+struct SessionTimers {
+    coex_watchdog: Option<(u32, Instant)>,
+    iap2_defer: Option<(u32, Instant)>,
 }
 
-/// Generation-keyed `Condvar` rendezvous synchronizing `cprx-iap2-bt`'s RFCOMM close with
-/// `cprx-coex-handoff`'s BlueZ `Device1.Disconnect()` call (eliminates blind sleep coupling).
-#[derive(Default)]
-pub(crate) struct PostCredsRfcommWaiter {
-    state: Mutex<PostCredsRfcommState>,
-    cvar: Condvar,
-}
-
-impl PostCredsRfcommWaiter {
-    pub fn arm(&self, gen_id: u32) {
-        if let Ok(mut g) = self.state.lock() {
-            g.armed_gen = Some(gen_id);
-            g.closed = false;
-            self.cvar.notify_all();
+impl SessionTimers {
+    fn next_deadline(&self) -> Option<Instant> {
+        match (self.coex_watchdog, self.iap2_defer) {
+            (Some((_, a)), Some((_, b))) => Some(a.min(b)),
+            (Some((_, a)), None) | (None, Some((_, a))) => Some(a),
+            (None, None) => None,
         }
     }
 
-    pub fn notify_closed(&self) {
-        if let Ok(mut g) = self.state.lock() {
-            g.closed = true;
-            self.cvar.notify_all();
+    fn poll_timeout_ms(&self, now: Instant, base_ms: libc::c_int) -> Option<libc::c_int> {
+        match self.next_deadline() {
+            Some(deadline) if deadline <= now => None,
+            Some(deadline) => {
+                let rem_ms = deadline.saturating_duration_since(now).as_millis();
+                Some(rem_ms.clamp(1, base_ms as u128) as libc::c_int)
+            }
+            None => Some(base_ms),
         }
     }
 
-    pub fn notify_all(&self) {
-        if let Ok(_g) = self.state.lock() {
-            self.cvar.notify_all();
-        }
-    }
-
-    /// Waits up to `cap` for the RFCOMM channel armed at `my_gen` to close, or until
-    /// `should_abort()` becomes `true`. Returns `true` iff close was explicitly signaled.
-    pub fn wait_until_closed<F>(&self, my_gen: u32, cap: Duration, mut should_abort: F) -> bool
-    where
-        F: FnMut() -> bool,
-    {
-        let start = Instant::now();
-        let Ok(mut g) = self.state.lock() else {
-            return false;
+    fn take_due(&mut self, now: Instant) -> (Option<u32>, Option<u32>) {
+        let coex = if self
+            .coex_watchdog
+            .is_some_and(|(_, deadline)| now >= deadline)
+        {
+            self.coex_watchdog.take().map(|(gen_id, _)| gen_id)
+        } else {
+            None
         };
-        loop {
-            if g.armed_gen == Some(my_gen) && g.closed {
-                return true;
-            }
-            if g.armed_gen != Some(my_gen) || should_abort() {
-                return false;
-            }
-            let rem = cap.saturating_sub(start.elapsed());
-            if rem.is_zero() {
-                return false;
-            }
-            let step = rem.min(Duration::from_millis(50));
-            let Ok((next_g, _)) = self.cvar.wait_timeout(g, step) else {
-                return false;
-            };
-            g = next_g;
-        }
-    }
-}
-
-/// RAII guard tracking active `post_wifi_creds` BT RFCOMM-close / ACL `LMP_DETACH` teardown.
-/// Uses a reference-counted `AtomicU32` (never 64-bit) so overlapping handoffs or panic-unwind
-/// paths can never prematurely clear another active detach or leave the guard stuck.
-#[allow(dead_code)]
-pub(crate) struct PostCredsDetachGuard {
-    counter: Arc<AtomicU32>,
-}
-
-impl PostCredsDetachGuard {
-    #[allow(dead_code)]
-    fn acquire(counter: Arc<AtomicU32>) -> Self {
-        counter.fetch_add(1, Ordering::AcqRel);
-        Self { counter }
-    }
-}
-
-impl Drop for PostCredsDetachGuard {
-    fn drop(&mut self) {
-        self.counter.fetch_sub(1, Ordering::AcqRel);
+        let iap2 = if self.iap2_defer.is_some_and(|(_, deadline)| now >= deadline) {
+            self.iap2_defer.take().map(|(sess_gen, _)| sess_gen)
+        } else {
+            None
+        };
+        (coex, iap2)
     }
 }
 
@@ -385,8 +346,8 @@ impl Drop for PostCredsDetachGuard {
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[allow(dead_code)]
 pub struct MdnsCtrlHandoffAction {
-    /// `true` when `mdns_ctrl_found` deferred `bt_coex_state=0` and skipped duplicate
-    /// `Device1.Disconnect()` because `post_wifi_creds` is actively awaiting `LMP_DETACH`.
+    /// `true` when `mdns_ctrl_found` deferred `wifi_priority=true` and skipped duplicate
+    /// ACL disconnect because Bluetooth bootstrap is actively finishing RFCOMM close / `LMP_DETACH`.
     pub deferred_for_post_creds_detach: bool,
     /// `Some(mac_opt)` when an async `disconnect_bt_acl_keep_cache(mac_opt)` was dispatched;
     /// `None` when skipped (deferred, throttled, BT disconnect disabled, or suppressed-peer guard).
@@ -488,8 +449,8 @@ pub struct SharedRuntimeState {
     location_fwd: Mutex<LocationForwarder>,
     #[cfg(test)]
     pub(super) location_tx_hook: Mutex<Option<LocationTxHook>>,
-    pub pll: Arc<VideoFramePll>,
     pub hid_wake: Option<Arc<WakeNotifier>>,
+    pub hid_pulses: Arc<HidPulseQueue>,
     pub hid_session_reset: AtomicBool,
     hid_first_touch: AtomicBool,
     hid_first_knob: AtomicBool,
@@ -511,8 +472,8 @@ pub struct SharedRuntimeState {
     pub mdns_ctl: Mutex<Option<cprx_rtsp::mdns::MdnsControl>>,
     pub ctrl_inviter: Mutex<Option<CarPlayCtrlInviter>>,
     bt_coex: BtCoexController,
-    pub(crate) post_creds_rfcomm: PostCredsRfcommWaiter,
-    bt_post_creds_detach_in_flight: Arc<AtomicU32>,
+    pending_bootstrap_gen: Mutex<Option<u32>>,
+    timers: Mutex<SessionTimers>,
     last_ctrl_bt_disc: Mutex<Option<Instant>>,
     last_detach_defer_log: Mutex<Option<Instant>>,
     disconnect_cmd_active: AtomicBool,
@@ -546,7 +507,6 @@ impl SharedRuntimeState {
         session_ctl: ActiveSessionControl,
     ) -> Arc<Self> {
         let oem_label = cfg.oem_icon_label.clone();
-        let coex_mode = cfg.bt_coex_mode.clone();
         let init_nav_split = cfg.bose_nav_split;
         let init_audio_output_ready = !cfg.start_audio_output_unready;
         let map_path = map_path_for_homekit(&cfg.homekit_path);
@@ -567,6 +527,7 @@ impl SharedRuntimeState {
                 None
             }
         };
+        let hid_pulses = Arc::new(HidPulseQueue::new(hid_wake.clone()));
         Arc::new(Self {
             cfg,
             stop,
@@ -586,8 +547,8 @@ impl SharedRuntimeState {
             location_fwd: Mutex::new(LocationForwarder::default()),
             #[cfg(test)]
             location_tx_hook: Mutex::new(None),
-            pll: Arc::new(VideoFramePll::new()),
             hid_wake,
+            hid_pulses,
             hid_session_reset: AtomicBool::new(false),
             hid_first_touch: AtomicBool::new(false),
             hid_first_knob: AtomicBool::new(false),
@@ -608,9 +569,9 @@ impl SharedRuntimeState {
             #[cfg(target_os = "linux")]
             mdns_ctl: Mutex::new(None),
             ctrl_inviter: Mutex::new(None),
-            bt_coex: BtCoexController::new(coex_mode),
-            post_creds_rfcomm: PostCredsRfcommWaiter::default(),
-            bt_post_creds_detach_in_flight: Arc::new(AtomicU32::new(0)),
+            bt_coex: BtCoexController::new(),
+            pending_bootstrap_gen: Mutex::new(None),
+            timers: Mutex::new(SessionTimers::default()),
             last_ctrl_bt_disc: Mutex::new(None),
             last_detach_defer_log: Mutex::new(None),
             disconnect_cmd_active: AtomicBool::new(false),
@@ -723,22 +684,84 @@ impl SharedRuntimeState {
         }
     }
 
-    /// Wakes all eventfd/pipe/condvar-blocked worker loops (`cprx-hid-dgram`, `cprx-control`,
-    /// `cprx-alsa-mix`, `cprx-coex-handoff`) immediately after `stop` is raised during shutdown.
+    /// Wakes all eventfd/pipe-blocked worker loops (`cprx-hid-dgram`, `cprx-control`,
+    /// `cprx-alsa-mix`) immediately after `stop` is raised during shutdown.
     pub fn signal_shutdown_wakes(&self) {
         if let Some(ref w) = self.hid_wake {
             w.signal();
         }
         self.continuity_out.signal_wake();
-        self.post_creds_rfcomm.notify_all();
         if let Some(m) = self.audio_mixer() {
             m.signal_wake();
         }
     }
 
-    #[allow(dead_code)]
-    pub fn notify_post_creds_rfcomm_closed(&self) {
-        self.post_creds_rfcomm.notify_closed();
+    pub(super) fn arm_coex_watchdog(&self, gen_id: u32, dur: Duration) {
+        if let Ok(mut t) = self.timers.lock() {
+            t.coex_watchdog = Some((gen_id, Instant::now() + dur));
+        }
+        self.continuity_out.signal_wake();
+    }
+
+    pub(super) fn cancel_coex_watchdog(&self) {
+        if let Ok(mut t) = self.timers.lock() {
+            t.coex_watchdog = None;
+        }
+    }
+
+    pub(super) fn arm_iap2_defer(&self, sess_gen: u32, dur: Duration) {
+        if let Ok(mut t) = self.timers.lock() {
+            t.iap2_defer = Some((sess_gen, Instant::now() + dur));
+        }
+        self.continuity_out.signal_wake();
+    }
+
+    pub(super) fn cancel_iap2_defer(&self) {
+        if let Ok(mut t) = self.timers.lock() {
+            t.iap2_defer = None;
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn next_timer_deadline(&self) -> Option<Instant> {
+        self.timers.lock().ok().and_then(|t| t.next_deadline())
+    }
+
+    /// Computes the `poll(2)` timeout in milliseconds capped to the earliest armed session timer
+    /// deadline, or `None` if a deadline is already due and the loop should service timers immediately.
+    pub(super) fn control_poll_timeout_ms(
+        &self,
+        now: Instant,
+        has_wake: bool,
+    ) -> Option<libc::c_int> {
+        let base_ms: libc::c_int = if has_wake { 500 } else { 20 };
+        self.timers
+            .lock()
+            .ok()
+            .map_or(Some(base_ms), |t| t.poll_timeout_ms(now, base_ms))
+    }
+
+    pub(super) fn poll_session_timers(&self, now: Instant) {
+        let (coex_due, iap2_due) = match self.timers.lock() {
+            Ok(mut t) => t.take_due(now),
+            Err(_) => return,
+        };
+        if let Some(my_gen) = coex_due
+            && !self.stop.load(Ordering::SeqCst)
+            && self
+                .bt_coex
+                .restore_if_gen(my_gen, "connect_watchdog", || self.is_session_active())
+        {
+            log::inc_coex_watchdog();
+            self.emit_radio_priority(false);
+        }
+        if let Some(sess_gen) = iap2_due
+            && !self.stop.load(Ordering::SeqCst)
+            && self.session_gen.load(Ordering::SeqCst) == sess_gen
+            && self.session_ctl.is_active()
+        {
+            self.session_ctl.start_wifi_iap2();
+        }
     }
 
     /// Records the most recently active Bluetooth peer MAC so the subsequent HAP Pair-Verify
@@ -1320,27 +1343,13 @@ impl SharedRuntimeState {
         let _ = peer_mac;
     }
 
-    /// Returns `true` while a `post_wifi_creds` BT RFCOMM-close / ACL `LMP_DETACH` teardown is
-    /// actively in flight (keeps `bt_coex_state=1` enabled and prevents duplicate disconnects).
-    pub fn is_post_creds_detach_in_flight(&self) -> bool {
-        self.bt_post_creds_detach_in_flight.load(Ordering::Acquire) > 0
-    }
-
-    #[allow(dead_code)]
-    pub(crate) fn acquire_post_creds_detach_guard(&self) -> PostCredsDetachGuard {
-        PostCredsDetachGuard::acquire(Arc::clone(&self.bt_post_creds_detach_in_flight))
-    }
-
-    #[allow(dead_code)]
-    fn has_bt_acl_disconnect_ctl(&self) -> bool {
-        #[cfg(all(target_os = "linux", feature = "bluez-dbus"))]
-        {
-            self.cfg.bt_disable_on_iap2 && self.bt_ctl.lock().ok().is_some_and(|g| g.is_some())
-        }
-        #[cfg(not(all(target_os = "linux", feature = "bluez-dbus")))]
-        {
-            false
-        }
+    /// Returns `true` while a `post_wifi_creds` Bluetooth RFCOMM-close / ACL `LMP_DETACH`
+    /// bootstrap teardown is actively finishing sequentially on `cprx-iap2-bt`.
+    pub fn is_bt_bootstrap_in_flight(&self) -> bool {
+        self.pending_bootstrap_gen
+            .lock()
+            .ok()
+            .is_some_and(|g| g.is_some())
     }
 
     /// Touches the head-unit-agnostic `<run_dir>/carplay-incoming` wake hint file
@@ -1365,43 +1374,6 @@ impl SharedRuntimeState {
     /// Removes `<run_dir>/carplay-incoming` when CarPlay disconnects or shuts down.
     pub fn clear_carplay_incoming(&self) {
         let _ = std::fs::remove_file(self.cfg.run_dir.join("carplay-incoming"));
-    }
-
-    #[allow(dead_code)]
-    pub fn disconnect_bt_acl_sync_keep_cache(&self, peer_mac: Option<String>, timeout: Duration) {
-        #[cfg(all(target_os = "linux", feature = "bluez-dbus"))]
-        {
-            if !self.cfg.bt_disable_on_iap2 {
-                return;
-            }
-            let ctl_opt = self.bt_ctl.lock().ok().and_then(|g| g.clone());
-            if let Some(ctl) = ctl_opt {
-                let _detach_guard = self.acquire_post_creds_detach_guard();
-                let res = ctl.disconnect_and_wait(peer_mac, false, timeout);
-                if let Some(err) = res.error {
-                    cprx_err!(
-                        "BT_ACL_DISCONNECT: reason=post_wifi_creds peer={:?} via={} confirmed={} elapsed_ms={} err={err}",
-                        res.peer_mac,
-                        res.via,
-                        res.confirmed,
-                        res.elapsed_ms
-                    );
-                } else {
-                    cprx_life!(
-                        "BT_ACL_DISCONNECT",
-                        "reason=post_wifi_creds peer={:?} via={} confirmed={} elapsed_ms={}",
-                        res.peer_mac,
-                        res.via,
-                        res.confirmed,
-                        res.elapsed_ms
-                    );
-                }
-            }
-        }
-        #[cfg(not(all(target_os = "linux", feature = "bluez-dbus")))]
-        {
-            let _ = (peer_mac, timeout);
-        }
     }
 
     fn emit_radio_priority(&self, wifi_priority: bool) {
@@ -1641,8 +1613,12 @@ impl SharedRuntimeState {
     }
 
     /// Always restores balanced Wi-Fi/BT coex (`wifi_priority=false`) and cancels any pending
-    /// handoff delay or 8 s connect watchdog. Safe to call from any lifecycle exit or shutdown path.
+    /// handoff or connect watchdog. Safe to call from any lifecycle exit or shutdown path.
     pub fn restore_bt_coex(&self, reason: &str) {
+        self.cancel_coex_watchdog();
+        if let Ok(mut g) = self.pending_bootstrap_gen.lock() {
+            *g = None;
+        }
         if self.bt_coex.restore_unconditional(reason) {
             self.emit_radio_priority(false);
         }
@@ -1651,6 +1627,12 @@ impl SharedRuntimeState {
     /// Updates BlueZ `Adapter1` pairing-window state (`Discoverable` / post-SSP `Pairable` grace).
     #[allow(dead_code)]
     pub fn set_bt_pairing_window(&self, active: bool) {
+        if active {
+            self.cancel_coex_watchdog();
+            if let Ok(mut g) = self.pending_bootstrap_gen.lock() {
+                *g = None;
+            }
+        }
         if let Some(wifi_priority) = self.bt_coex.set_bt_pairing(active, &self.stop) {
             self.emit_radio_priority(wifi_priority);
         }
@@ -1669,6 +1651,10 @@ impl SharedRuntimeState {
                 "active=true timeout_s={} pairing_mode=true: suppressing CarPlay auto-reconnect",
                 timeout.as_secs()
             );
+            self.cancel_coex_watchdog();
+            if let Ok(mut g) = self.pending_bootstrap_gen.lock() {
+                *g = None;
+            }
             if let Some(wifi_priority) =
                 self.bt_coex.set_explicit_pairing(true, timeout, &self.stop)
             {
@@ -1846,14 +1832,29 @@ impl SharedRuntimeState {
         self.bt_call_active.store(false, Ordering::Release);
     }
 
-    /// Clears Bluetooth active-call state when BT RFCOMM closes without a prior `0x4155 Disconnected`
-    /// (e.g., peer walked out of BT range during an active call), releasing any deferred CarPlay
-    /// handoff so future Wi-Fi reconnects or other paired phones are never wedged.
+    /// Handles sequential Bluetooth bootstrap completion (`BtStatusEvent::BtBootstrapComplete`):
+    /// 1) Clears Bluetooth active-call state when BT RFCOMM closes without a prior `0x4155
+    ///    Disconnected`, releasing any call-hijack deferral so Wi-Fi reconnects never wedge.
+    /// 2) Pops any pending `post_wifi_creds` generation armed by [`begin_post_creds_handoff`].
+    ///    When `wifi_creds_sent == true`, transitions `wifi_priority=true`, re-boosts mDNS into
+    ///    the now-clear 2.4 GHz radio, and arms the 10 s connect watchdog on `cprx-control`.
     #[allow(dead_code)]
-    pub fn on_bt_rfcomm_closed(&self) {
+    pub fn on_bt_bootstrap_complete(&self, wifi_creds_sent: bool) {
         let was_deferred = self.is_call_hijack_deferred();
         self.bt_call_active.store(false, Ordering::Release);
         self.on_call_hijack_transition(was_deferred, "bt_rfcomm_closed");
+
+        let pending_gen = self
+            .pending_bootstrap_gen
+            .lock()
+            .ok()
+            .and_then(|mut g| g.take());
+        if wifi_creds_sent
+            && let Some(my_gen) = pending_gen
+            && self.finish_post_creds_coex_off(my_gen)
+        {
+            self.arm_coex_watchdog(my_gen, POST_CREDS_CONNECT_WATCHDOG_DUR);
+        }
     }
 
     /// Returns `true` when `_carplay-ctrl` auto-invites, incoming RTSP auto-reconnects, and
@@ -1875,18 +1876,18 @@ impl SharedRuntimeState {
 
     /// Coordinates Wi-Fi/BT radio handoff when mDNS discovers a `_carplay-ctrl._tcp` peer.
     ///
-    /// While `post_wifi_creds` is actively awaiting BT RFCOMM close / ACL `LMP_DETACH`
-    /// (`is_post_creds_detach_in_flight()`), defers `enter_wifi_coex_off("mdns_ctrl_found")`
-    /// and skips firing a duplicate async `Device1.Disconnect()` so `bt_coex_state=1` stays
-    /// enabled until `LMP_DETACH` finishes cleanly (still pausing BT paging for 6 s so outbound
-    /// pages do not race the incoming Wi-Fi CarPlay invite).
+    /// While `post_wifi_creds` is actively finishing BT RFCOMM close / ACL `LMP_DETACH` on
+    /// `cprx-iap2-bt` (`is_bt_bootstrap_in_flight()`), defers `enter_wifi_coex_off("mdns_ctrl_found")`
+    /// and skips firing a duplicate async ACL disconnect so balanced coex stays active until
+    /// `LMP_DETACH` finishes cleanly (still pausing BT paging for 6 s so outbound pages do not
+    /// race the incoming Wi-Fi CarPlay invite).
     #[allow(dead_code)]
     pub fn prepare_mdns_ctrl_handoff(
         self: &Arc<Self>,
         peer: &CarPlayCtrlPeer,
     ) -> MdnsCtrlHandoffAction {
         self.pause_bt_paging(Duration::from_secs(6));
-        if self.is_post_creds_detach_in_flight() {
+        if self.is_bt_bootstrap_in_flight() {
             let should_log = self
                 .last_detach_defer_log
                 .lock()
@@ -1954,11 +1955,11 @@ impl SharedRuntimeState {
     }
 
     /// Immediately sets `wifi_priority=true` (if not already set), emits `RadioPriority`, and arms
-    /// an 8 s connect watchdog that automatically restores `wifi_priority=false` if RTSP never
-    /// reaches `RECORD`. Defers cleanly (without mutating `bt_coex` or bumping its generation)
-    /// while `post_wifi_creds` is actively awaiting BT ACL `LMP_DETACH`.
+    /// an 8 s connect watchdog deadline on `cprx-control` that automatically restores
+    /// `wifi_priority=false` if RTSP never reaches `RECORD`. Defers cleanly (without mutating
+    /// `bt_coex` or bumping its generation) while Bluetooth bootstrap is finishing `LMP_DETACH`.
     pub fn enter_wifi_coex_off(self: &Arc<Self>, reason: &str) {
-        if self.is_post_creds_detach_in_flight() {
+        if self.is_bt_bootstrap_in_flight() {
             cprx_life!(
                 "BT_COEX_DEFERRED",
                 "reason={reason} detail=post_wifi_creds_detach_in_flight"
@@ -1971,40 +1972,8 @@ impl SharedRuntimeState {
         if transitioned {
             self.emit_radio_priority(true);
         }
-        let Some(my_gen) = wd_gen_opt else {
-            return;
-        };
-        let st_wd = Arc::clone(self);
-        if let Err(e) = thread::Builder::new()
-            .name("cprx-coex-wd".into())
-            .spawn(move || {
-                for _ in 0..40 {
-                    thread::sleep(Duration::from_millis(200));
-                    if st_wd.stop.load(Ordering::SeqCst)
-                        || st_wd.bt_coex.current_gen() != my_gen
-                        || st_wd.session_ctl.is_active()
-                    {
-                        return;
-                    }
-                }
-                if st_wd
-                    .bt_coex
-                    .restore_if_gen(my_gen, "connect_watchdog", || st_wd.session_ctl.is_active())
-                {
-                    log::inc_coex_watchdog();
-                    st_wd.emit_radio_priority(false);
-                }
-            })
-        {
-            cprx_err!("spawn cprx-coex-wd thread failed: {e}");
-            if self
-                .bt_coex
-                .restore_if_gen(my_gen, "watchdog_spawn_failed", || {
-                    self.session_ctl.is_active()
-                })
-            {
-                self.emit_radio_priority(false);
-            }
+        if let Some(my_gen) = wd_gen_opt {
+            self.arm_coex_watchdog(my_gen, CONNECT_WATCHDOG_DUR);
         }
     }
 
@@ -2016,17 +1985,17 @@ impl SharedRuntimeState {
         self.session_ctl.is_active()
     }
 
-    /// Applies `BT_COEX: state=0` (`wifi_priority=true`) for `my_gen` immediately after
-    /// `PostCredsDetachGuard` drops — including when an RTSP session already completed
-    /// `pair_verify_ok` (`session_ctl.is_active() == true`) while `LMP_DETACH` was in flight and
-    /// deferred `enter_wifi_coex_off("pair_verify_ok")`.
+    /// Applies `wifi_priority=true` for `my_gen` immediately after Bluetooth bootstrap finishes —
+    /// including when an RTSP session already completed `pair_verify_ok`
+    /// (`session_ctl.is_active() == true`) while `LMP_DETACH` was in flight and deferred
+    /// `enter_wifi_coex_off("pair_verify_ok")`.
     ///
-    /// Returns `true` iff the caller should run the 8 s connect watchdog (i.e. `wifi_priority` is
-    /// now `true` under `my_gen` and no RTSP session is installed yet).
+    /// Returns `true` iff the caller should arm the connect watchdog (i.e. `wifi_priority` is now
+    /// `true` under `my_gen` and no RTSP session is installed yet).
     pub(crate) fn apply_post_creds_coex_off(&self, my_gen: u32) -> bool {
         if self.stop.load(Ordering::SeqCst)
             || self.bt_coex.current_gen() != my_gen
-            || self.is_post_creds_detach_in_flight()
+            || self.is_bt_bootstrap_in_flight()
         {
             return false;
         }
@@ -2041,10 +2010,10 @@ impl SharedRuntimeState {
         run_wd
     }
 
-    /// Completes the post-`WifiCredentialsSent` transition to `wifi_priority=true`
-    /// (`BT_COEX: state=0`) and immediately re-boosts mDNS discovery into the now-clear wireless
-    /// radio when idle and not autoconnect-suppressed (so discovery never waits on a stale
-    /// pre-coex burst that expired while Bluetooth coex was still active).
+    /// Completes the post-`WifiCredentialsSent` transition to `wifi_priority=true` and immediately
+    /// re-boosts mDNS discovery into the now-clear wireless radio when idle and not
+    /// autoconnect-suppressed (so discovery never waits on a stale pre-coex burst that expired
+    /// while Bluetooth coex was still active).
     pub(crate) fn finish_post_creds_coex_off(&self, my_gen: u32) -> bool {
         if !self.apply_post_creds_coex_off(my_gen) {
             return false;
@@ -2055,27 +2024,18 @@ impl SharedRuntimeState {
         true
     }
 
-    /// Scheduled right after BT iAP2 `WifiCredentialsSent`:
-    /// 1) Immediately pauses BT paging (`45 s` unpaired / `20 s` paired, guarded against same-MAC
-    ///    `Device1.Connected` reset) + boosts mDNS discovery + arms `post_creds_rfcomm`.
-    /// 2) Waits directly for `cprx-iap2-bt` to close RFCOMM (`BtStatusEvent::RfcommClosed`, bounded
-    ///    by `POST_WIFI_CREDS_CLOSE_WAIT_CAP = 550 ms`), eliminating blind sleep coupling.
-    /// 3) Synchronously disconnects BT ACL and waits up to `POST_WIFI_DISCONNECT_WAIT` (`3,000 ms`,
-    ///    returning immediately once `Device1.Connected=false`) while `bt_coex_state=1` is still
-    ///    active so `LMP_DETACH` finishes cleanly over the air. Holds `PostCredsDetachGuard`
-    ///    across RFCOMM close + `LMP_DETACH` so early `mdns_ctrl_found` / `rtsp_accept` /
-    ///    `pair_verify_ok` events never prematurely cut `bt_coex_state=0` or fire a duplicate
-    ///    `Device1.Disconnect()`.
-    /// 4) Immediately AFTER `PostCredsDetachGuard` drops, applies `wifi_priority=true`
-    ///    (`bt_coex_state=0` / `RadioPriority { wifi_priority: true }`), EVEN IF RTSP already
-    ///    passed `pair_verify_ok` (`session_ctl.is_active() == true`) while detach was in flight.
-    /// 5) When no RTSP session is installed yet, guards with a `10 s` connect watchdog restoring
-    ///    `wifi_priority=false` calmly if RTSP never opens (without waking BT paging).
+    /// Starts the sequential post-`WifiCredentialsSent` handoff without spawning a coordination
+    /// thread:
+    /// 1) Validates targeted multi-phone affinity and updates `peer_access` (`bt_handoff_auth_until`
+    ///    and `connect_target`).
+    /// 2) Pauses outbound BT paging (`45 s` unpaired / `20 s` paired), clears autoconnect/pairing
+    ///    suppression, and boosts mDNS discovery.
+    /// 3) Allocates a `bt_coex` handoff generation and stores it in `pending_bootstrap_gen` so
+    ///    early `mdns_ctrl_found` / `rtsp_accept` / `pair_verify_ok` events defer switching
+    ///    `wifi_priority=true` until `cprx-iap2-bt` finishes RFCOMM close + sequential `LMP_DETACH`
+    ///    and calls [`on_bt_bootstrap_complete`].
     #[allow(dead_code)]
-    pub fn schedule_post_creds_handoff(self: &Arc<Self>, peer_mac: Option<String>) {
-        // Fresh BT iAP2 WifiCredentialsSent clears any prior DisconnectSession / pairing suppression,
-        // EXCEPT if an explicit connect_target is pinned to a *different* phone outside pairing mode
-        // (defense-in-depth against a displaced phone hijacking a targeted 2-phone switch!).
+    pub fn begin_post_creds_handoff(&self, peer_mac: Option<String>) -> Option<u32> {
         let norm_mac = peer_mac
             .as_deref()
             .and_then(parse_mac)
@@ -2086,7 +2046,7 @@ impl SharedRuntimeState {
             .and_then(|m| self.lookup_controller_for_mac(m));
         let rejected_target = {
             let Ok(mut policy) = self.peer_access.lock() else {
-                return;
+                return None;
             };
             policy.prune_expired();
             if !in_pairing
@@ -2113,7 +2073,7 @@ impl SharedRuntimeState {
                 "BT_PEER_MISMATCH_IGNORED",
                 "peer_mac={m} target_mac={target_mac} source=wifi_creds_sent"
             );
-            return;
+            return None;
         }
         let is_hap_paired = mapped_cid.is_some();
         let pause_dur = post_creds_paging_pause_duration(is_hap_paired);
@@ -2129,68 +2089,10 @@ impl SharedRuntimeState {
         self.pause_bt_paging_post_creds(norm_mac.as_deref(), pause_dur);
         self.boost_mdns_discovery();
         let my_gen = self.bt_coex.allocate_handoff_gen();
-        self.post_creds_rfcomm.arm(my_gen);
-        let detach_guard = self
-            .has_bt_acl_disconnect_ctl()
-            .then(|| self.acquire_post_creds_detach_guard());
-        let st = Arc::clone(self);
-        if let Err(e) = thread::Builder::new()
-            .name("cprx-coex-handoff".into())
-            .spawn(move || {
-                let _rfcomm_closed = st.post_creds_rfcomm.wait_until_closed(
-                    my_gen,
-                    cprx_iap2::rfcomm_runner::POST_WIFI_CREDS_CLOSE_WAIT_CAP,
-                    || {
-                        st.stop.load(Ordering::SeqCst)
-                            || st.bt_coex.current_gen() != my_gen
-                            || st.is_session_active()
-                    },
-                );
-                if st.stop.load(Ordering::SeqCst) || st.bt_coex.current_gen() != my_gen {
-                    return;
-                }
-                if st.is_session_active() {
-                    drop(detach_guard);
-                    let _ = st.apply_post_creds_coex_off(my_gen);
-                    return;
-                }
-                // Synchronously finish BT ACL disconnect (`LMP_DETACH`) BEFORE dropping BT coex!
-                st.disconnect_bt_acl_sync_keep_cache(
-                    peer_mac,
-                    cprx_iap2::bluez::POST_WIFI_DISCONNECT_WAIT,
-                );
-                drop(detach_guard);
-                if !st.finish_post_creds_coex_off(my_gen) {
-                    return;
-                }
-                for _ in 0..POST_CREDS_CONNECT_WATCHDOG_TICKS {
-                    thread::sleep(Duration::from_millis(200));
-                    if st.stop.load(Ordering::SeqCst)
-                        || st.bt_coex.current_gen() != my_gen
-                        || st.is_session_active()
-                    {
-                        return;
-                    }
-                }
-                if st
-                    .bt_coex
-                    .restore_if_gen(my_gen, "connect_watchdog", || st.is_session_active())
-                {
-                    log::inc_coex_watchdog();
-                    st.emit_radio_priority(false);
-                }
-            })
-        {
-            cprx_err!("spawn cprx-coex-handoff thread failed: {e}");
-            if self
-                .bt_coex
-                .restore_if_gen(my_gen, "handoff_spawn_failed", || {
-                    self.session_ctl.is_active()
-                })
-            {
-                self.emit_radio_priority(false);
-            }
+        if let Ok(mut g) = self.pending_bootstrap_gen.lock() {
+            *g = Some(my_gen);
         }
+        Some(my_gen)
     }
 
     pub fn set_audio_mixer(&self, mixer: AudioMixerHandle) {
@@ -2226,5 +2128,39 @@ impl SharedRuntimeState {
 
     pub fn handle_continuity_command(self: &Arc<Self>, cmd: ContinuityCommand) {
         continuity::handle_continuity_command(self, cmd);
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn log_ctrl_invite_event(ev: CtrlInviteEvent, invite_logged: &AtomicBool) {
+        match ev {
+            CtrlInviteEvent::Invited {
+                peer,
+                addr,
+                dev_id,
+                status,
+                accepted,
+            } => {
+                if accepted && !invite_logged.swap(true, Ordering::Relaxed) {
+                    log::emit_boot_stage("ctrl_invite_ok", None);
+                }
+                cprx_life!(
+                    "CARPLAY_CTRL_INVITE",
+                    "peer={peer} addr={addr} dev_id={dev_id} status={status:?}"
+                );
+            }
+            CtrlInviteEvent::Error { peer, addr, error } => {
+                if let Some(addr) = addr {
+                    cprx_err!("CARPLAY_CTRL_INVITE_ERR: peer={peer} addr={addr} err={error}");
+                } else {
+                    cprx_err!("CARPLAY_CTRL_INVITE_ERR: peer={peer} err={error}");
+                }
+            }
+            CtrlInviteEvent::StalePortEvicted { peer, port } => {
+                cprx_life!(
+                    "CARPLAY_CTRL_STALE_PORT",
+                    "peer={peer} port={port} action=evict_and_refresh_mdns"
+                );
+            }
+        }
     }
 }

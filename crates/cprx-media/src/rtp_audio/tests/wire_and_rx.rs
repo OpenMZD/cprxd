@@ -155,12 +155,12 @@ fn rtp_audio_stream_logs_decrypt_and_decode_errors_instead_of_swallowing() {
     let (mixer_stop, mixer) = spawn_dummy_mixer();
     let secret = [0x33u8; 32];
     let conn_id = 42u64;
-    let logs: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let logs: Arc<Mutex<Vec<RtpAudioEvent>>> = Arc::new(Mutex::new(Vec::new()));
     let logs_c = Arc::clone(&logs);
 
     let cfg = base_stream_cfg(102, conn_id, 1 << 22, "media", 1024, secret);
-    let (ports, handle) = spawn_rtp_audio_stream(cfg, mixer, move |msg| {
-        logs_c.lock().unwrap().push(msg.to_string());
+    let (ports, handle) = spawn_rtp_audio_stream(cfg, mixer, move |ev| {
+        logs_c.lock().unwrap().push(ev);
     })
     .expect("spawn rtp audio stream");
     assert!(ports.control_port.is_some());
@@ -192,8 +192,10 @@ fn rtp_audio_stream_logs_decrypt_and_decode_errors_instead_of_swallowing() {
 
     for _ in 0..40 {
         let g = logs.lock().unwrap();
-        if g.iter().any(|l| l.contains("kind=decrypt"))
-            && g.iter().any(|l| l.contains("kind=decode"))
+        if g.iter()
+            .any(|ev| matches!(ev, RtpAudioEvent::Error(l) if l.contains("kind=decrypt")))
+            && g.iter()
+                .any(|ev| matches!(ev, RtpAudioEvent::Error(l) if l.contains("kind=decode")))
         {
             break;
         }
@@ -205,12 +207,11 @@ fn rtp_audio_stream_logs_decrypt_and_decode_errors_instead_of_swallowing() {
     mixer_stop.store(true, Ordering::SeqCst);
 
     let got = logs.lock().unwrap();
-    assert!(
-        got.iter()
-            .any(|l| l.contains("AUDIO_RX_ERR: stream_type=102 kind=decrypt"))
-    );
-    assert!(got.iter().any(|l| {
-        l.contains("AUDIO_RX_ERR: stream_type=102 kind=decode") && l.contains("hex_prefix=2100")
+    assert!(got.iter().any(|ev| {
+        matches!(ev, RtpAudioEvent::Error(l) if l.contains("AUDIO_RX_ERR: stream_type=102 kind=decrypt"))
+    }));
+    assert!(got.iter().any(|ev| {
+        matches!(ev, RtpAudioEvent::Error(l) if l.contains("AUDIO_RX_ERR: stream_type=102 kind=decode") && l.contains("hex_prefix=2100"))
     }));
     let snap = handle.stats_snapshot();
     assert_eq!(snap.decrypt_errs, 1);
@@ -228,12 +229,12 @@ fn rtp_audio_stream_logs_peak_i16_signal_and_tracks_close_totals() {
     let (mixer_stop, mixer) = spawn_dummy_mixer();
     let secret = [0x55u8; 32];
     let conn_id = 77u64;
-    let logs: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let logs: Arc<Mutex<Vec<RtpAudioEvent>>> = Arc::new(Mutex::new(Vec::new()));
     let logs_c = Arc::clone(&logs);
 
     let cfg = base_stream_cfg(100, conn_id, 1 << 15, "media", 0, secret);
-    let (ports, handle) = spawn_rtp_audio_stream(cfg, mixer, move |msg| {
-        logs_c.lock().unwrap().push(msg.to_string());
+    let (ports, handle) = spawn_rtp_audio_stream(cfg, mixer, move |ev| {
+        logs_c.lock().unwrap().push(ev);
     })
     .expect("spawn rtp L16 stream");
     assert_eq!(ports.control_port, None);
@@ -287,14 +288,21 @@ fn rtp_audio_stream_logs_peak_i16_signal_and_tracks_close_totals() {
     assert_eq!(snap.decode_errs, 0);
 
     let got = logs.lock().unwrap();
-    assert!(got.iter().any(|l| {
-        l.contains("CARPLAY_AUDIO_RX_ACTIVE: stream_type=100")
-            && l.contains("samples=16")
-            && l.contains("peak_i16=0")
+    assert!(got.iter().any(|ev| {
+        matches!(ev, RtpAudioEvent::Life { tag: "CARPLAY_AUDIO_RX_ACTIVE", detail }
+            if detail.contains("stream_type=100")
+                && detail.contains("samples=16")
+                && detail.contains("peak_i16=0"))
     }));
     let signal_logs: Vec<_> = got
         .iter()
-        .filter(|l| l.contains("CARPLAY_AUDIO_RX_SIGNAL:"))
+        .filter_map(|ev| match ev {
+            RtpAudioEvent::Life {
+                tag: "CARPLAY_AUDIO_RX_SIGNAL",
+                detail,
+            } => Some(detail.as_str()),
+            _ => None,
+        })
         .collect();
     assert_eq!(signal_logs.len(), 1);
     assert!(signal_logs[0].contains("peak_i16=18432") && signal_logs[0].contains("after_pkts=2"));
@@ -305,13 +313,13 @@ fn main_high_audio_102_control_port_drains_sync_0xd4_and_decodes_retransmit_0xd6
     let (mixer_stop, mixer) = spawn_dummy_mixer();
     let secret = [0x77u8; 32];
     let conn_id = 10201u64;
-    let logs: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let logs: Arc<Mutex<Vec<RtpAudioEvent>>> = Arc::new(Mutex::new(Vec::new()));
     let logs_c = Arc::clone(&logs);
 
     let mut cfg = base_stream_cfg(102, conn_id, 1 << 22, "media", 1024, secret);
     cfg.peer_control_port = Some(57249);
-    let (ports, handle) = spawn_rtp_audio_stream(cfg, mixer, move |msg| {
-        logs_c.lock().unwrap().push(msg.to_string());
+    let (ports, handle) = spawn_rtp_audio_stream(cfg, mixer, move |ev| {
+        logs_c.lock().unwrap().push(ev);
     })
     .expect("spawn MainHighAudio 102 stream");
     let ctrl_port = ports
@@ -368,12 +376,13 @@ fn main_high_audio_102_control_port_drains_sync_0xd4_and_decodes_retransmit_0xd6
     assert_eq!(snap.decode_errs, 0);
 
     let got = logs.lock().unwrap();
-    assert!(
-        got.iter()
-            .any(|l| l.contains("CARPLAY_AUDIO_CTRL_RX: stream_type=102") && l.contains("pt=0xd4"))
-    );
-    assert!(got.iter().any(|l| {
-        l.contains("CARPLAY_AUDIO_RX_ACTIVE: stream_type=102") && l.contains("codec=AacLc")
+    assert!(got.iter().any(|ev| {
+        matches!(ev, RtpAudioEvent::Life { tag: "CARPLAY_AUDIO_CTRL_RX", detail }
+            if detail.contains("stream_type=102") && detail.contains("pt=0xd4"))
+    }));
+    assert!(got.iter().any(|ev| {
+        matches!(ev, RtpAudioEvent::Life { tag: "CARPLAY_AUDIO_RX_ACTIVE", detail }
+            if detail.contains("stream_type=102") && detail.contains("codec=AacLc"))
     }));
 }
 
@@ -382,7 +391,7 @@ fn alt_audio_101_opus_16k_decodes_natively_at_48khz_over_udp() {
     let (mixer_stop, mixer) = spawn_dummy_mixer();
     let secret = [0x88u8; 32];
     let conn_id = 10101u64;
-    let logs: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let logs: Arc<Mutex<Vec<RtpAudioEvent>>> = Arc::new(Mutex::new(Vec::new()));
     let logs_c = Arc::clone(&logs);
 
     let spec16 = AudioFormatSpec::from_airplay_mask(1 << 28).unwrap();
@@ -394,8 +403,8 @@ fn alt_audio_101_opus_16k_decodes_natively_at_48khz_over_udp() {
     enc16.encode(&pcm16, &mut opus_payload).unwrap();
 
     let cfg = base_stream_cfg(101, conn_id, 1 << 28, "default", 0, secret);
-    let (ports, handle) = spawn_rtp_audio_stream(cfg, mixer, move |msg| {
-        logs_c.lock().unwrap().push(msg.to_string());
+    let (ports, handle) = spawn_rtp_audio_stream(cfg, mixer, move |ev| {
+        logs_c.lock().unwrap().push(ev);
     })
     .expect("spawn AltAudio 101 Opus 16k stream");
 
@@ -434,10 +443,11 @@ fn alt_audio_101_opus_16k_decodes_natively_at_48khz_over_udp() {
     assert_eq!(snap.decrypt_errs, 0);
     assert_eq!(snap.decode_errs, 0);
     let got = logs.lock().unwrap();
-    assert!(got.iter().any(|l| {
-        l.contains("CARPLAY_AUDIO_RX_ACTIVE: stream_type=101")
-            && l.contains("codec=Opus")
-            && l.contains("rate=16000 dec_rate=48000")
-            && l.contains("samples=960")
+    assert!(got.iter().any(|ev| {
+        matches!(ev, RtpAudioEvent::Life { tag: "CARPLAY_AUDIO_RX_ACTIVE", detail }
+            if detail.contains("stream_type=101")
+                && detail.contains("codec=Opus")
+                && detail.contains("rate=16000 dec_rate=48000")
+                && detail.contains("samples=960"))
     }));
 }

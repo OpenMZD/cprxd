@@ -330,11 +330,10 @@ pub(super) fn maybe_launch_page_attempt(
         .map(|h| h.policy.is_paging_suppressed(now))
         .unwrap_or(false);
     let disc_suppress = pairing_now
-        || (!shared.cfg.manage_discoverable
-            && pairing_tracker
-                .lock()
-                .map(|t| t.is_discoverable())
-                .unwrap_or(false));
+        || pairing_tracker
+            .lock()
+            .map(|t| t.is_discoverable())
+            .unwrap_or(false);
     let allow_page = !paging_paused && !hold_active && (pager_event_triggered || !disc_suppress);
 
     if !(bluez_ready

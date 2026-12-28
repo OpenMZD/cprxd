@@ -13,7 +13,6 @@ use super::{
 };
 use cprx_hap::aead::{self, TAG_LEN, hap_counter_nonce};
 use cprx_hap::hkdf::derive_data_stream_keys;
-use cprx_hid::pll::VideoFramePll;
 use std::io;
 use std::net::{TcpListener, TcpStream};
 use std::os::unix::io::AsRawFd;
@@ -79,7 +78,6 @@ enum LoopStep {
 
 struct ScreenWorkerSetup<C: ScreenCallbacks> {
     cfg: ScreenStreamConfig,
-    pll: Arc<VideoFramePll>,
     cb: C,
     stop: Arc<AtomicBool>,
     expect_teardown: Arc<AtomicBool>,
@@ -89,7 +87,6 @@ struct ScreenWorkerSetup<C: ScreenCallbacks> {
 
 struct ScreenWorker<C: ScreenCallbacks> {
     cfg: ScreenStreamConfig,
-    pll: Arc<VideoFramePll>,
     cb: C,
     stop: Arc<AtomicBool>,
     expect_teardown: Arc<AtomicBool>,
@@ -112,7 +109,6 @@ impl<C: ScreenCallbacks> ScreenWorker<C> {
             derive_data_stream_keys(&setup.cfg.shared_secret, setup.cfg.stream_connection_id);
         Self {
             cfg: setup.cfg,
-            pll: setup.pll,
             cb: setup.cb,
             stop: setup.stop,
             expect_teardown: setup.expect_teardown,
@@ -213,7 +209,6 @@ impl<C: ScreenCallbacks> ScreenWorker<C> {
 
         let now_us = mono_us();
         let cur_pts_ntp = screen_hdr_pts_ntp(hdr);
-        self.pll.observe_frame(now_us);
         self.maybe_report_activity(now_us);
         self.cadence.observe_frame(now_us, cur_pts_ntp, ct_len);
 
@@ -267,7 +262,6 @@ impl<C: ScreenCallbacks> ScreenWorker<C> {
     fn handle_clean_eof(&mut self) -> &'static str {
         // Immediately drop VPU socket BEFORE waiting so no frozen frame stalls!
         drop(self.vpu_sink.take());
-        self.pll.reset();
         // iOS frequently closes the Screen TCP socket milliseconds before sending RTSP
         // `TEARDOWN streams:[110]` on normal Home<->CarPlay mode switches. Wait briefly (up to
         // 150 ms) for the matching RTSP TEARDOWN/ChangeModes signal so normal yields classify
@@ -373,7 +367,6 @@ impl<C: ScreenCallbacks> ScreenWorker<C> {
 
         // Immediately close VPU stream socket (EOF) so no frozen frame remains on screen!
         drop(self.vpu_sink);
-        self.pll.reset();
         if !saw_error {
             let reason = clean_close_reason.unwrap_or("teardown");
             self.cb.on_closed(reason);
@@ -459,7 +452,6 @@ fn accept_stoppable<C: ScreenCallbacks>(
 /// Binds the Screen H.264 TCP listener and spawns the zero-alloc NEON decrypt -> VPU worker.
 pub fn spawn_screen_receiver<C: ScreenCallbacks>(
     cfg: ScreenStreamConfig,
-    pll: Arc<VideoFramePll>,
     cb: C,
 ) -> io::Result<(u16, ScreenStreamHandle)> {
     let listener = bind_screen_listener()?;
@@ -481,7 +473,6 @@ pub fn spawn_screen_receiver<C: ScreenCallbacks>(
 
     let setup = ScreenWorkerSetup {
         cfg,
-        pll,
         cb,
         stop,
         expect_teardown,

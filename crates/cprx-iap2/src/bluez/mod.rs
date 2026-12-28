@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! BlueZ D-Bus iAP2 RFCOMM profile, CarPlay EIR UUID, SSP Agent, and fast-reconnect manager
+//! BlueZ D-Bus iAP2 RFCOMM profile, CarPlay EIR UUID, and fast-reconnect manager
 //! (`docs/WIRE_SPEC.md` §5.1).
 
 #[cfg(feature = "bluez-dbus")]
@@ -28,14 +28,12 @@ pub use disconnect::{
     AclDisconnectTracker, BtAclDisconnectResult, is_already_disconnected_dbus_err,
     resolve_bt_disconnect_with, system_dbus_socket_ready, wait_for_bt_disconnect,
 };
-pub use hold::{BtHoldPolicy, DisconnectHoldState};
+pub use hold::BtHoldPolicy;
 pub use pager::{
     BtPagerState, PageAttemptOutcome, RefusedRfcommCache, classify_page_error,
     collect_paging_candidates,
 };
-pub use policy::{
-    AdapterPairingState, AdapterPairingTracker, BtHoldState, PagingPause, PagingPauseState,
-};
+pub use policy::{AdapterPairingState, AdapterPairingTracker, BtHoldState, PagingPause};
 
 /// Maximum synchronous wait for BlueZ `Device1.Connected=false` after `WifiCredentialsSent`
 /// so `LMP_DETACH` completes over the air while `bt_coex_state=1` is still enabled.

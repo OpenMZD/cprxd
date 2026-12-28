@@ -23,13 +23,8 @@ fn sample_info_config() -> AccessoryInfoConfig {
         max_fps: 60,
         primary_input_device: 3,
         hid_multitouch: true,
-        knob_profile: KnobProfile::Full,
         oem_icon_label: "Car".into(),
         oem_icons: Vec::new(),
-        audio_codecs: AudioCodecCaps {
-            aac_lc: true,
-            opus: true,
-        },
     }
 }
 
@@ -147,10 +142,6 @@ fn info_bplist_respects_display_features_override_and_falls_back_from_zero() {
         protocol_version: "1.0".into(),
         night_mode: false,
         display_features: DISPLAY_FEATURE_HIGHFI_TOUCH,
-        audio_codecs: AudioCodecCaps {
-            aac_lc: false,
-            opus: true,
-        },
         ..sample_info_config()
     };
     let pl = build_info_plist(&cfg);
@@ -166,40 +157,5 @@ fn info_bplist_respects_display_features_override_and_falls_back_from_zero() {
     assert_eq!(
         disp_default.get("features").and_then(Plist::as_u64),
         Some(10)
-    );
-}
-
-#[test]
-fn info_bplist_omits_stream_102_when_aac_lc_disabled_and_keeps_pcm_100_media() {
-    let cfg = AccessoryInfoConfig {
-        features: 0x0000_0061_4444_0380,
-        source_version: "320.20".into(),
-        protocol_version: "1.0".into(),
-        night_mode: false,
-        audio_codecs: AudioCodecCaps {
-            aac_lc: false,
-            opus: true,
-        },
-        ..sample_info_config()
-    };
-    let dec = build_info_plist(&cfg);
-    let fmts = dec.get("audioFormats").and_then(Plist::as_array).unwrap();
-    let lats = dec.get("audioLatencies").and_then(Plist::as_array).unwrap();
-    assert_eq!(fmts.len(), 8);
-    assert_eq!(lats.len(), 8);
-    assert!(
-        fmts.iter()
-            .all(|f| f.get("type").and_then(Plist::as_u64) != Some(102)),
-        "stream_type=102 must not appear in audioFormats when advertise_aac_lc=false"
-    );
-    assert!(
-        lats.iter()
-            .all(|f| f.get("type").and_then(Plist::as_u64) != Some(102)),
-        "stream_type=102 must not appear in audioLatencies when advertise_aac_lc=false"
-    );
-    let media_100 = find_audio_format(fmts, 100, "media");
-    assert_eq!(
-        media_100.get("audioOutputFormats").and_then(Plist::as_u64),
-        Some(FMT_PCM_48000_STEREO | FMT_PCM_44100_STEREO)
     );
 }

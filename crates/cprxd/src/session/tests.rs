@@ -4,8 +4,6 @@
 
 use super::rtsp_callbacks::snapshot_from_wire_modes;
 use super::*;
-use crate::airplay_features_for_config;
-use crate::config::BtCoexMode;
 use crate::ipc::{
     ContinuityCommand, ContinuityEnvelope, ContinuityEvent, Entity, OemIconDescriptor,
     PhoneTimeSample, SpeechMode, SpeechState, TimeObservationSource,
@@ -15,6 +13,7 @@ use cprx_hid::hid_bridge::HidOutputSink;
 use cprx_rtsp::bplist;
 use cprx_rtsp::events::ReverseEventSender;
 use cprx_rtsp::server::{RtspCallbacks, WireModesState};
+use std::thread;
 
 #[test]
 fn oem_return_icon_preserves_call_tbt_speech_and_audio() {
@@ -189,7 +188,6 @@ fn ios_wire_15_18_26_fixture_verifies_duck_db_opus_48k_radio_priority_and_pairin
     std::fs::create_dir_all(&dir).unwrap();
 
     let mut cfg = EnvConfig::from_env();
-    cfg.bt_coex_mode = BtCoexMode::None;
     cfg.homekit_path = dir.join("homekit.bin");
     cfg.bt_cache_path = dir.join("bt-last.txt");
     cprx_iap2::bt_cache::write_bt_last(&cfg.bt_cache_path, "02:11:22:33:44:55").unwrap();
@@ -333,7 +331,6 @@ fn set_pairing_mode_suppresses_rtsp_tcp_reconnect_expires_on_timeout_and_logs() 
     std::fs::create_dir_all(&dir).unwrap();
 
     let mut cfg = EnvConfig::from_env();
-    cfg.bt_coex_mode = BtCoexMode::None;
     cfg.homekit_path = dir.join("homekit.json");
     let store = Arc::new(Mutex::new(
         PairingStore::load_or_init(&cfg.homekit_path).unwrap(),
@@ -440,7 +437,6 @@ fn phone_time_tracks_sources_independently_replays_when_live_and_invalidates_on_
     std::fs::create_dir_all(&dir).unwrap();
 
     let mut cfg = EnvConfig::from_env_and_args(&[]).unwrap();
-    cfg.bt_coex_mode = BtCoexMode::None;
     cfg.homekit_path = dir.join("homekit.bin");
     cfg.bt_cache_path = dir.join("bt-last.txt");
 
@@ -595,7 +591,6 @@ fn explicit_disconnect_refuses_rtsp_and_clears_ctrl_inviter_until_connect_sessio
     std::fs::create_dir_all(&dir).unwrap();
 
     let mut cfg = EnvConfig::from_env();
-    cfg.bt_coex_mode = BtCoexMode::None;
     cfg.homekit_path = dir.join("homekit.json");
     let store = Arc::new(Mutex::new(
         PairingStore::load_or_init(&cfg.homekit_path).unwrap(),
@@ -864,29 +859,8 @@ fn oem_icons_monotonic_gen_invalidates_info_cache_and_logs_empty_ready_err() {
     cfg.homekit_path = dir.join("homekit.bin");
     cfg.bt_cache_path = dir.join("bt-last.txt");
     cfg.oem_icon_dir = dir.join("empty-assets");
-    assert!(cfg.advertise_aac_lc, "AAC-LC 102 must default on");
-    assert!(!cfg.touch_resample, "touch_resample must default off");
-    assert!(cfg.mfi_sap_bit26, "MFi-SAP bit 26 must default on");
-    assert_eq!(
-        airplay_features_for_config(false, true) & crate::AIRPLAY_FEATURE_AUDIO_AAC_LC,
-        0
-    );
-    assert_ne!(
-        airplay_features_for_config(true, true) & crate::AIRPLAY_FEATURE_AUDIO_AAC_LC,
-        0
-    );
-    assert_ne!(
-        airplay_features_for_config(false, true) & crate::AIRPLAY_FEATURE_MFI_SAP_V1,
-        0
-    );
-    assert_eq!(
-        airplay_features_for_config(false, false) & crate::AIRPLAY_FEATURE_MFI_SAP_V1,
-        0
-    );
-    assert_eq!(
-        airplay_features_for_config(true, false) & crate::AIRPLAY_FEATURE_MFI_SAP_V1,
-        0
-    );
+    assert_ne!(crate::AIRPLAY_FEATURES & (1 << 20), 0);
+    assert_ne!(crate::AIRPLAY_FEATURES & (1 << 26), 0);
 
     let store = Arc::new(Mutex::new(
         PairingStore::generate_fresh(cfg.homekit_path.clone()).unwrap(),
@@ -904,7 +878,6 @@ fn oem_icons_monotonic_gen_invalidates_info_cache_and_logs_empty_ready_err() {
     let rtsp_cb = DaemonRtspCallbacks {
         state: Arc::clone(&st),
     };
-    assert!(rtsp_cb.hid_ack_wake().is_some());
 
     // 1) GET /info with 0 icons must log OEM_ICONS_EMPTY loudly and include stream_type=102 by default
     let empty_info = rtsp_cb.info_bplist_bytes();
@@ -1033,7 +1006,6 @@ fn continuity_loop_wakes_immediately_on_eventfd_for_commands_and_events() {
     std::fs::create_dir_all(&dir).unwrap();
 
     let mut cfg = EnvConfig::from_env();
-    cfg.bt_coex_mode = BtCoexMode::None;
     cfg.homekit_path = dir.join("homekit.bin");
     cfg.bt_cache_path = dir.join("bt-last.txt");
     cfg.control_sock = dir.join("control.sock");
@@ -1053,7 +1025,8 @@ fn continuity_loop_wakes_immediately_on_eventfd_for_commands_and_events() {
         ActiveSessionControl::new(),
     );
 
-    spawn_continuity_loop(Arc::clone(&st), Arc::clone(&stop));
+    let ctl_handle = spawn_continuity_loop(Arc::clone(&st), Arc::clone(&stop))
+        .expect("cprx-control thread must spawn");
     for _ in 0..40 {
         if cfg.control_sock.exists() {
             break;
@@ -1134,16 +1107,11 @@ fn continuity_loop_wakes_immediately_on_eventfd_for_commands_and_events() {
         "expected immediate eventfd/pipe outbox wake < 200 ms, got {ev_ms} ms"
     );
 
-    // 4) Shutdown wake removes control.sock well below the 500 ms poll timeout
+    // 4) Shutdown wake exits cprx-control cleanly and removes control.sock well below 500 ms.
     let t_stop = Instant::now();
     stop.store(true, Ordering::SeqCst);
     st.signal_shutdown_wakes();
-    for _ in 0..40 {
-        if !cfg.control_sock.exists() {
-            break;
-        }
-        thread::sleep(Duration::from_millis(5));
-    }
+    ctl_handle.join().expect("cprx-control thread join");
     assert!(
         !cfg.control_sock.exists() && t_stop.elapsed().as_millis() < 250,
         "cprx-control did not exit promptly on wake-signaled shutdown"
@@ -1153,46 +1121,97 @@ fn continuity_loop_wakes_immediately_on_eventfd_for_commands_and_events() {
 }
 
 #[test]
-fn post_creds_rfcomm_waiter_wakes_immediately_and_isolates_generations() {
-    let waiter = Arc::new(PostCredsRfcommWaiter::default());
+fn continuity_loop_services_coex_watchdog_deadline_and_emits_radio_priority_without_threads() {
+    use std::io::{BufRead, BufReader};
+    use std::os::unix::net::UnixStream;
 
-    // 1) Pre-signaled close (RfcommClosed arrived before waiter entered wait) -> returns immediately!
-    waiter.arm(1);
-    waiter.notify_closed();
+    let dir = std::env::temp_dir().join(format!(
+        "cprxd-ctl-timers-{}-{}",
+        std::process::id(),
+        log::mono_us()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let mut cfg = EnvConfig::from_env();
+    cfg.homekit_path = dir.join("homekit.bin");
+    cfg.bt_cache_path = dir.join("bt-last.txt");
+    cfg.control_sock = dir.join("control.sock");
+    cfg.gps_sock = dir.join("gps.sock");
+
+    let store = Arc::new(Mutex::new(
+        PairingStore::generate_fresh(cfg.homekit_path.clone()).unwrap(),
+    ));
+    let stop = Arc::new(AtomicBool::new(false));
+    let st = SharedRuntimeState::new(
+        cfg.clone(),
+        Arc::clone(&stop),
+        "02:11:22:33:44:60".into(),
+        [2, 0x11, 0x22, 0x33, 0x44, 0x60],
+        "02:11:22:33:44:60".into(),
+        [2, 0x11, 0x22, 0x33, 0x44, 0x60],
+        store,
+        ActiveSessionControl::new(),
+    );
+
+    let ctl_handle = spawn_continuity_loop(Arc::clone(&st), Arc::clone(&stop))
+        .expect("cprx-control thread must spawn");
+    for _ in 0..40 {
+        if cfg.control_sock.exists() {
+            break;
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+    let client = UnixStream::connect(&cfg.control_sock).unwrap();
+    client
+        .set_read_timeout(Some(Duration::from_millis(500)))
+        .unwrap();
+    let mut reader = BufReader::new(client);
+    let mut line = String::new();
+    reader.read_line(&mut line).unwrap(); // Hello
+    line.clear();
+    reader.read_line(&mut line).unwrap(); // Initial RadioPriority(false)
+
+    // Arm wifi_priority=true with a short 35 ms coex watchdog deadline; cprx-control's poll(2)
+    // loop must wake promptly on the deadline and restore wifi_priority=false in the same tick.
+    let (wd_gen, transitioned) = st
+        .bt_coex
+        .enter_off_if_needed("timer_test", &stop, || false);
+    assert!(transitioned);
+    let my_gen = wd_gen.expect("watchdog generation");
+    st.emit_radio_priority(true);
     let t0 = Instant::now();
-    assert!(waiter.wait_until_closed(1, Duration::from_millis(500), || false));
-    assert!(t0.elapsed() < Duration::from_millis(50));
+    st.arm_coex_watchdog(my_gen, Duration::from_millis(35));
 
-    // 2) Concurrent notify_closed wakes blocked waiter immediately (< 100 ms vs 550 ms cap)
-    waiter.arm(2);
-    let w2 = Arc::clone(&waiter);
-    let t1 = Instant::now();
-    let handle = thread::spawn(move || {
-        thread::sleep(Duration::from_millis(15));
-        w2.notify_closed();
-    });
-    assert!(waiter.wait_until_closed(2, Duration::from_millis(550), || false));
-    handle.join().unwrap();
-    assert!(t1.elapsed() < Duration::from_millis(150));
+    let mut saw_true = false;
+    let mut saw_false = false;
+    while (!saw_true || !saw_false) && t0.elapsed() < Duration::from_millis(400) {
+        line.clear();
+        if reader.read_line(&mut line).unwrap_or(0) > 0 {
+            if line.contains(r#""type":"radio_priority","wifi_priority":true"#) {
+                saw_true = true;
+            }
+            if line.contains(r#""type":"radio_priority","wifi_priority":false"#) {
+                saw_false = true;
+            }
+        }
+    }
+    assert!(saw_true, "expected RadioPriority(true)");
+    assert!(
+        saw_false && t0.elapsed() < Duration::from_millis(350),
+        "expected coex watchdog deadline to fire inside cprx-control poll(2) loop"
+    );
+    assert!(!st.bt_coex.is_wifi_priority());
 
-    // 3) Re-arming a newer generation cancels stale waiter cleanly (returns false immediately)
-    waiter.arm(3);
-    let w3 = Arc::clone(&waiter);
-    let t2 = Instant::now();
-    let handle2 = thread::spawn(move || {
-        thread::sleep(Duration::from_millis(15));
-        w3.arm(4);
-    });
-    assert!(!waiter.wait_until_closed(3, Duration::from_millis(550), || false));
-    handle2.join().unwrap();
-    assert!(t2.elapsed() < Duration::from_millis(150));
+    // Arm + cancel iap2_defer verifies clean deadline cancellation.
+    st.arm_iap2_defer(99, Duration::from_millis(50));
+    assert!(st.next_timer_deadline().is_some());
+    st.cancel_iap2_defer();
+    assert!(st.next_timer_deadline().is_none());
 
-    // 4) Unsignaled wait caps cleanly at timeout
-    waiter.arm(5);
-    let t3 = Instant::now();
-    assert!(!waiter.wait_until_closed(5, Duration::from_millis(35), || false));
-    assert!(t3.elapsed() >= Duration::from_millis(30));
-    assert!(t3.elapsed() < Duration::from_millis(200));
+    stop.store(true, Ordering::SeqCst);
+    st.signal_shutdown_wakes();
+    ctl_handle.join().expect("cprx-control join");
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -1209,7 +1228,6 @@ fn forget_device_prunes_hap_controller_via_bt_map_and_single_controller_fallback
     std::fs::create_dir_all(&dir).unwrap();
 
     let mut cfg = EnvConfig::from_env();
-    cfg.bt_coex_mode = BtCoexMode::None;
     cfg.homekit_path = dir.join("homekit.bin");
     cfg.bt_cache_path = dir.join("bt-last.txt");
     let map_path = map_path_for_homekit(&cfg.homekit_path);
@@ -1357,7 +1375,6 @@ fn bt_controller_map_cache_serves_lookups_without_disk_io_and_syncs_mutations() 
     std::fs::create_dir_all(&dir).unwrap();
 
     let mut cfg = EnvConfig::from_env();
-    cfg.bt_coex_mode = BtCoexMode::None;
     cfg.homekit_path = dir.join("homekit.bin");
     cfg.bt_cache_path = dir.join("bt-last.txt");
     let map_path = map_path_for_homekit(&cfg.homekit_path);
@@ -1474,7 +1491,6 @@ fn forget_device_zero_controllers_blocks_mdns_invite_and_rtsp_pair_setup_until_b
     std::fs::create_dir_all(&dir).unwrap();
 
     let mut cfg = EnvConfig::from_env();
-    cfg.bt_coex_mode = BtCoexMode::None;
     cfg.homekit_path = dir.join("homekit.bin");
     cfg.bt_cache_path = dir.join("bt-last.txt");
 
@@ -1582,7 +1598,7 @@ fn forget_device_zero_controllers_blocks_mdns_invite_and_rtsp_pair_setup_until_b
 
     // Fresh BT iAP2 handoff for Phone B re-arms Pair-Setup + mDNS discovery for Phone B ONLY!
     st.record_bt_peer_mac(mac_b);
-    st.schedule_post_creds_handoff(Some(mac_b.into()));
+    assert!(st.begin_post_creds_handoff(Some(mac_b.into())).is_some());
     assert!(st.is_pair_setup_allowed());
     assert!(st.can_advertise_mdns());
     assert!(
@@ -1627,7 +1643,6 @@ fn disconnect_phone_a_then_connect_phone_b_blocks_phone_a_mdns_and_pair_verify_h
     std::fs::create_dir_all(&dir).unwrap();
 
     let mut cfg = EnvConfig::from_env();
-    cfg.bt_coex_mode = BtCoexMode::None;
     cfg.homekit_path = dir.join("homekit.bin");
     cfg.bt_cache_path = dir.join("bt-last.txt");
 
@@ -1684,26 +1699,23 @@ fn disconnect_phone_a_then_connect_phone_b_blocks_phone_a_mdns_and_pair_verify_h
         bt_mac: Some(mac_b.into()),
     });
 
+    let mk_peer = |instance: &str, bt_id: Option<&str>, port: u16, addr: IpAddr| CarPlayCtrlPeer {
+        instance: instance.into(),
+        bt_id: bt_id.map(str::to_string),
+        port,
+        addrs: vec![addr],
+    };
+
     // 1) Phone A (whether advertising bt_id, its live IPv6, or unidentified IPv4 while BT page is
     //    in flight to Phone B) MUST NOT be invited over mDNS!
-    let peer_a_id = CarPlayCtrlPeer {
-        instance: "PhoneA._carplay-ctrl._tcp.local".into(),
-        bt_id: Some(mac_a.into()),
-        port: 50507,
-        addrs: vec![ip_a_v6],
-    };
-    let peer_a_noid_v6 = CarPlayCtrlPeer {
-        instance: "PhoneA._carplay-ctrl._tcp.local".into(),
-        bt_id: None,
-        port: 50507,
-        addrs: vec![ip_a_v6],
-    };
-    let peer_a_noid_v4 = CarPlayCtrlPeer {
-        instance: "PhoneA._carplay-ctrl._tcp.local".into(),
-        bt_id: None,
-        port: 50507,
-        addrs: vec![ip_a_v4],
-    };
+    let peer_a_id = mk_peer(
+        "PhoneA._carplay-ctrl._tcp.local",
+        Some(mac_a),
+        50507,
+        ip_a_v6,
+    );
+    let peer_a_noid_v6 = mk_peer("PhoneA._carplay-ctrl._tcp.local", None, 50507, ip_a_v6);
+    let peer_a_noid_v4 = mk_peer("PhoneA._carplay-ctrl._tcp.local", None, 50507, ip_a_v4);
     assert!(!st.should_invite_mdns_peer(&peer_a_id));
     assert!(!st.should_invite_mdns_peer(&peer_a_noid_v6));
     assert!(!st.should_invite_mdns_peer(&peer_a_noid_v4));
@@ -1726,7 +1738,7 @@ fn disconnect_phone_a_then_connect_phone_b_blocks_phone_a_mdns_and_pair_verify_h
     // 2b) Defense-in-depth (P1-1): stray BT AclConnected / WifiCredentialsSent from displaced
     //     Phone A while ConnectSession(Phone B) is pinned MUST NOT release Phone A or hijack target!
     st.record_bt_peer_mac(mac_a);
-    st.schedule_post_creds_handoff(Some(mac_a.into()));
+    assert_eq!(st.begin_post_creds_handoff(Some(mac_a.into())), None);
     assert!(!st.is_pair_setup_allowed());
     assert_eq!(st.active_connect_target_bt_mac().as_deref(), Some(mac_b));
     assert!(!st.should_invite_mdns_peer(&peer_a_id));
@@ -1734,26 +1746,24 @@ fn disconnect_phone_a_then_connect_phone_b_blocks_phone_a_mdns_and_pair_verify_h
 
     // 3) Phone B is welcomed via mDNS (with bt_id immediately, or without bt_id after WifiCredentialsSent)
     //    and passes Pair-Verify M4 cleanly (engaging Wi-Fi coex on verified identity)!
-    let peer_b_id = CarPlayCtrlPeer {
-        instance: "iPhone._carplay-ctrl._tcp.local".into(),
-        bt_id: Some(mac_b.into()),
-        port: 51286,
-        addrs: vec![ip_b_v6],
-    };
+    let peer_b_id = mk_peer(
+        "iPhone._carplay-ctrl._tcp.local",
+        Some(mac_b),
+        51286,
+        ip_b_v6,
+    );
     assert!(st.should_invite_mdns_peer(&peer_b_id));
     st.record_bt_peer_mac(mac_b);
-    st.schedule_post_creds_handoff(Some(mac_b.into()));
-    let peer_b_noid = CarPlayCtrlPeer {
-        instance: "iPhone._carplay-ctrl._tcp.local".into(),
-        bt_id: None,
-        port: 51286,
-        addrs: vec![ip_b_v6],
-    };
+    let _gen_b = st
+        .begin_post_creds_handoff(Some(mac_b.into()))
+        .expect("Phone B handoff gen");
+    let peer_b_noid = mk_peer("iPhone._carplay-ctrl._tcp.local", None, 51286, ip_b_v6);
     assert!(st.should_invite_mdns_peer(&peer_b_noid));
     assert!(!st.should_invite_mdns_peer(&peer_a_noid_v6));
     assert!(!st.should_invite_mdns_peer(&peer_a_noid_v4));
     assert!(rtsp_cb.should_allow_verified_controller(cid_b, ip_b_v6));
     rtsp_cb.on_pair_verify_ok(cid_b);
+    st.on_bt_bootstrap_complete(true);
     assert!(st.bt_coex.is_wifi_priority());
 
     // 4) Explicitly switching back via ConnectSession(Phone A) releases Phone A cleanly!
@@ -1781,7 +1791,6 @@ fn set_pairing_mode_displaces_live_phone_and_keeps_it_suppressed_after_early_exi
     std::fs::create_dir_all(&dir).unwrap();
 
     let mut cfg = EnvConfig::from_env();
-    cfg.bt_coex_mode = BtCoexMode::None;
     cfg.homekit_path = dir.join("homekit.bin");
     cfg.bt_cache_path = dir.join("bt-last.txt");
 
@@ -1867,7 +1876,7 @@ fn set_pairing_mode_displaces_live_phone_and_keeps_it_suppressed_after_early_exi
     // 4) New Phone B completes BT SDP + iAP2 handoff -> Pair-Setup & mDNS invite allowed for B,
     //    while displaced Phone A remains blocked!
     st.record_bt_peer_mac(mac_b);
-    st.schedule_post_creds_handoff(Some(mac_b.into()));
+    assert!(st.begin_post_creds_handoff(Some(mac_b.into())).is_some());
     let peer_b = CarPlayCtrlPeer {
         instance: "iPhone._carplay-ctrl._tcp.local".into(),
         bt_id: None,
@@ -1885,7 +1894,6 @@ fn set_pairing_mode_displaces_live_phone_and_keeps_it_suppressed_after_early_exi
 fn mdns_ctrl_found_defers_coex_and_duplicate_disconnect_during_post_creds_detach_then_proceeds() {
     use cprx_rtsp::mdns::CarPlayCtrlPeer;
     use std::net::{IpAddr, Ipv4Addr};
-    use std::panic::{AssertUnwindSafe, catch_unwind};
 
     let dir = std::env::temp_dir().join(format!(
         "cprxd-detach-guard-{}-{}",
@@ -1894,11 +1902,8 @@ fn mdns_ctrl_found_defers_coex_and_duplicate_disconnect_during_post_creds_detach
     ));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
-    let coex_path = dir.join("bt_coex_state");
-    std::fs::write(&coex_path, "1\n").unwrap();
 
     let mut cfg = EnvConfig::from_env();
-    cfg.bt_coex_mode = BtCoexMode::Explicit(coex_path.clone());
     cfg.bt_disable_on_iap2 = true;
     cfg.homekit_path = dir.join("homekit.bin");
     cfg.bt_cache_path = dir.join("bt-last.txt");
@@ -1932,20 +1937,19 @@ fn mdns_ctrl_found_defers_coex_and_duplicate_disconnect_during_post_creds_detach
         addrs: vec![IpAddr::V4(Ipv4Addr::new(192, 168, 100, 120))],
     };
 
-    // Simulate active `post_wifi_creds` BT ACL LMP_DETACH holding the RAII guard (plus nested overlap).
-    let my_gen = st.bt_coex.allocate_handoff_gen();
-    let guard1 = st.acquire_post_creds_detach_guard();
-    let guard2 = st.acquire_post_creds_detach_guard();
-    assert!(st.is_post_creds_detach_in_flight());
+    // Simulate active sequential `post_wifi_creds` BT bootstrap in flight on `cprx-iap2-bt`.
+    let my_gen = st
+        .begin_post_creds_handoff(Some(mac_a.into()))
+        .expect("handoff gen");
+    assert!(st.is_bt_bootstrap_in_flight());
     let _ = st.continuity_out.drain_all();
 
-    // 1) mdns_ctrl_found during active detach MUST NOT cut bt_coex_state=0, MUST NOT bump gen_id,
-    //    and MUST NOT fire a duplicate async Device1.Disconnect()!
+    // 1) mdns_ctrl_found during active bootstrap MUST NOT flip wifi_priority, MUST NOT bump
+    //    gen_id, and MUST NOT fire a duplicate async disconnect.
     let deferred = st.prepare_mdns_ctrl_handoff(&peer);
     assert!(deferred.deferred_for_post_creds_detach);
     assert_eq!(deferred.bt_acl_disconnect_dispatched, None);
     assert!(!st.bt_coex.is_wifi_priority());
-    assert_eq!(std::fs::read_to_string(&coex_path).unwrap(), "1\n");
     assert_eq!(st.bt_coex.current_gen(), my_gen);
     assert!(
         !st.continuity_out.drain_all().into_iter().any(|e| matches!(
@@ -1954,41 +1958,20 @@ fn mdns_ctrl_found_defers_coex_and_duplicate_disconnect_during_post_creds_detach
                 wifi_priority: true
             }
         )),
-        "mdns_ctrl_found during active post_wifi_creds detach must not emit wifi_priority=true"
+        "mdns_ctrl_found during active post_wifi_creds bootstrap must not emit wifi_priority=true"
     );
 
-    // 2) Early rtsp_accept / pair_verify_ok while detach is still in flight also defer bt_coex_state=0.
+    // 2) Early rtsp_accept / pair_verify_ok while bootstrap is still in flight also defer coex.
     rtsp_cb.on_rtsp_accepted("192.168.100.120:51325");
     rtsp_cb.on_pair_verify_ok(cid_a);
     assert!(!st.bt_coex.is_wifi_priority());
-    assert_eq!(std::fs::read_to_string(&coex_path).unwrap(), "1\n");
     assert_eq!(st.bt_coex.current_gen(), my_gen);
 
-    // 3) Dropping one nested guard keeps detach in flight; panic unwinding also decrements cleanly.
-    drop(guard2);
-    assert!(st.is_post_creds_detach_in_flight());
-    let still_deferred = st.prepare_mdns_ctrl_handoff(&peer);
-    assert!(still_deferred.deferred_for_post_creds_detach);
-    assert_eq!(still_deferred.bt_acl_disconnect_dispatched, None);
-
-    let unwind_res = catch_unwind(AssertUnwindSafe(|| {
-        let _panic_guard = st.acquire_post_creds_detach_guard();
-        panic!("simulated detach panic");
-    }));
-    assert!(unwind_res.is_err());
-    assert!(st.is_post_creds_detach_in_flight());
-
-    // 4) Dropping the final RAII guard clears in-flight state immediately -> mdns_ctrl_found proceeds cleanly!
-    drop(guard1);
-    assert!(!st.is_post_creds_detach_in_flight());
-    let proceeded = st.prepare_mdns_ctrl_handoff(&peer);
-    assert!(!proceeded.deferred_for_post_creds_detach);
-    assert_eq!(
-        proceeded.bt_acl_disconnect_dispatched,
-        Some(Some(mac_a.to_string()))
-    );
+    // 3) Sequential bootstrap completion clears in-flight state, flips wifi_priority=true,
+    //    emits RadioPriority(true), and lets subsequent mdns_ctrl_found dispatch cleanly.
+    st.on_bt_bootstrap_complete(true);
+    assert!(!st.is_bt_bootstrap_in_flight());
     assert!(st.bt_coex.is_wifi_priority());
-    assert_eq!(std::fs::read_to_string(&coex_path).unwrap(), "0\n");
     assert!(
         st.continuity_out.drain_all().into_iter().any(|e| matches!(
             e,
@@ -1996,7 +1979,14 @@ fn mdns_ctrl_found_defers_coex_and_duplicate_disconnect_during_post_creds_detach
                 wifi_priority: true
             }
         )),
-        "mdns_ctrl_found must emit RadioPriority(true) once detach guard drops"
+        "on_bt_bootstrap_complete must emit RadioPriority(true)"
+    );
+
+    let proceeded = st.prepare_mdns_ctrl_handoff(&peer);
+    assert!(!proceeded.deferred_for_post_creds_detach);
+    assert_eq!(
+        proceeded.bt_acl_disconnect_dispatched,
+        Some(Some(mac_a.to_string()))
     );
 
     // Immediate repeat within 5 s is throttled (no duplicate async disconnect).
@@ -2021,11 +2011,8 @@ fn post_creds_handoff_completes_after_deferred_mdns_and_rtsp_and_session_live_ov
     ));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
-    let coex_path = dir.join("bt_coex_state");
-    std::fs::write(&coex_path, "1\n").unwrap();
 
     let mut cfg = EnvConfig::from_env();
-    cfg.bt_coex_mode = BtCoexMode::Explicit(coex_path.clone());
     cfg.wifi_iap2 = false;
     cfg.homekit_path = dir.join("homekit.bin");
     cfg.bt_cache_path = dir.join("bt-last.txt");
@@ -2061,35 +2048,36 @@ fn post_creds_handoff_completes_after_deferred_mdns_and_rtsp_and_session_live_ov
     };
 
     // Part A: Fast Wi-Fi join delivers mdns_ctrl_found + rtsp_accept + pair_verify_ok while
-    // post_wifi_creds LMP_DETACH is still in flight. Once detach completes and drops the guard,
-    // `set_off_for_handoff(my_gen, "post_wifi_creds", ...)` sees `my_gen` intact and sets coex=0!
-    let my_gen = st.bt_coex.allocate_handoff_gen();
-    let guard = st.acquire_post_creds_detach_guard();
+    // post_wifi_creds bootstrap is still in flight. Once bootstrap finishes, coex flips cleanly!
+    let my_gen = st
+        .begin_post_creds_handoff(Some("02:AA:BB:CC:DD:01".into()))
+        .expect("handoff gen");
     assert!(
         st.prepare_mdns_ctrl_handoff(&peer)
             .deferred_for_post_creds_detach
     );
     rtsp_cb.on_rtsp_accepted("[fe80::11:22:33:55]:51325");
     rtsp_cb.on_pair_verify_ok(cid_a);
-    assert_eq!(std::fs::read_to_string(&coex_path).unwrap(), "1\n");
+    assert!(!st.bt_coex.is_wifi_priority());
     assert_eq!(st.bt_coex.current_gen(), my_gen);
 
-    drop(guard);
-    assert_eq!(
-        st.bt_coex
-            .set_off_for_handoff(my_gen, "post_wifi_creds", &stop, || false),
-        (true, true)
-    );
-    assert_eq!(std::fs::read_to_string(&coex_path).unwrap(), "0\n");
+    st.on_bt_bootstrap_complete(true);
+    assert!(st.bt_coex.is_wifi_priority());
+    assert!(st.next_timer_deadline().is_some());
 
-    // Part B: If CarPlay reaches RECORD (`on_session_live`) before detach finishes, live video/audio
-    // still takes Wi-Fi priority immediately so an active session is never stranded on bt_coex_state=1.
+    // Part B: If CarPlay reaches RECORD (`on_session_live`) before bootstrap finishes, live
+    // video/audio still takes Wi-Fi priority immediately.
     st.restore_bt_coex("test_reset");
-    assert_eq!(std::fs::read_to_string(&coex_path).unwrap(), "1\n");
-    let _guard_live = st.acquire_post_creds_detach_guard();
+    assert!(!st.bt_coex.is_wifi_priority());
+    assert!(
+        st.begin_post_creds_handoff(Some("02:AA:BB:CC:DD:01".into()))
+            .is_some()
+    );
     rtsp_cb.on_session_live(Some("TestPhone".into()), ReverseEventSender::new());
     assert!(st.bt_coex.is_wifi_priority());
-    assert_eq!(std::fs::read_to_string(&coex_path).unwrap(), "0\n");
+    // Stale bootstrap completion after session_live is a safe no-op.
+    st.on_bt_bootstrap_complete(true);
+    assert!(st.bt_coex.is_wifi_priority());
 
     stop.store(true, Ordering::SeqCst);
     let _ = std::fs::remove_dir_all(&dir);
@@ -2118,7 +2106,6 @@ fn gps_sock_and_send_location_end_to_end_normalizes_filters_rate_limits_and_repl
     cfg.run_dir = dir.clone();
     cfg.control_sock = dir.join("control.sock");
     cfg.gps_sock = dir.join("gps.sock");
-    cfg.bt_coex_mode = BtCoexMode::None;
     cfg.homekit_path = dir.join("homekit.json");
 
     let store = Arc::new(Mutex::new(
@@ -2143,7 +2130,8 @@ fn gps_sock_and_send_location_end_to_end_normalizes_filters_rate_limits_and_repl
         Ok(())
     }));
 
-    spawn_continuity_loop(Arc::clone(&st), Arc::clone(&stop));
+    let ctl_handle = spawn_continuity_loop(Arc::clone(&st), Arc::clone(&stop))
+        .expect("cprx-control thread must spawn");
 
     // Wait for both control.sock and gps.sock to bind
     let wait_bind = Instant::now() + Duration::from_secs(2);
@@ -2314,12 +2302,12 @@ fn gps_sock_and_send_location_end_to_end_normalizes_filters_rate_limits_and_repl
 
     stop.store(true, Ordering::SeqCst);
     st.signal_shutdown_wakes();
-    thread::sleep(Duration::from_millis(30));
+    ctl_handle.join().expect("cprx-control join");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
-fn pair_verify_during_post_creds_detach_immediately_applies_wifi_coex_on_guard_drop() {
+fn pair_verify_during_post_creds_detach_immediately_applies_wifi_coex_on_bootstrap_complete() {
     let dir = std::env::temp_dir().join(format!(
         "cprxd-detach-pair-verify-{}-{}",
         std::process::id(),
@@ -2327,11 +2315,8 @@ fn pair_verify_during_post_creds_detach_immediately_applies_wifi_coex_on_guard_d
     ));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
-    let coex_path = dir.join("bt_coex_state");
-    std::fs::write(&coex_path, "1\n").unwrap();
 
     let mut cfg = EnvConfig::from_env();
-    cfg.bt_coex_mode = BtCoexMode::Explicit(coex_path.clone());
     cfg.wifi_iap2 = false;
     cfg.homekit_path = dir.join("homekit.bin");
     cfg.bt_cache_path = dir.join("bt-last.txt");
@@ -2358,31 +2343,30 @@ fn pair_verify_during_post_creds_detach_immediately_applies_wifi_coex_on_guard_d
         state: Arc::clone(&st),
     };
 
-    // 1) Post-creds BT ACL detach holds PostCredsDetachGuard under `my_gen`.
-    let my_gen = st.bt_coex.allocate_handoff_gen();
-    let guard = st.acquire_post_creds_detach_guard();
+    // 1) Post-creds BT bootstrap starts sequentially under `my_gen`.
+    let my_gen = st
+        .begin_post_creds_handoff(Some("AA:BB:CC:DD:EE:01".into()))
+        .expect("handoff gen");
     let _ = st.continuity_out.drain_all();
 
-    // 2) RTSP Pair-Verify M4 succeeds and marks the session active (`is_session_active() == true`)
-    //    BEFORE BT ACL LMP_DETACH finishes: `on_pair_verify_ok` defers `bt_coex_state=0`.
+    // 2) RTSP Pair-Verify M4 succeeds (`is_session_active() == true`) BEFORE BT bootstrap
+    //    finishes: `on_pair_verify_ok` defers `wifi_priority=true`.
     st.mock_session_active.store(true, Ordering::Release);
     rtsp_cb.on_rtsp_accepted("[fe80::11:22:33:55]:50843");
     rtsp_cb.on_pair_verify_ok(cid_a);
     assert!(!st.bt_coex.is_wifi_priority());
-    assert_eq!(std::fs::read_to_string(&coex_path).unwrap(), "1\n");
     assert_eq!(st.bt_coex.current_gen(), my_gen);
 
-    // While guard is still held, apply_post_creds_coex_off stays deferred.
+    // While bootstrap is still in flight, apply_post_creds_coex_off stays deferred.
     assert!(!st.apply_post_creds_coex_off(my_gen));
     assert!(!st.bt_coex.is_wifi_priority());
 
-    // 3) The instant BT ACL detach finishes and drops the guard, `apply_post_creds_coex_off`
-    //    MUST immediately flip bt_coex_state=0 + emit RadioPriority(true) even though the
-    //    session is already active (returning run_wd=false so on_session_ended owns restore)!
-    drop(guard);
-    assert!(!st.apply_post_creds_coex_off(my_gen));
+    // 3) The instant BT bootstrap finishes, `on_bt_bootstrap_complete(true)` MUST immediately flip
+    //    `wifi_priority=true` + emit `RadioPriority(true)` even though the session is already
+    //    active (and leave coex watchdog unarmed since `on_session_ended` owns restoration).
+    st.on_bt_bootstrap_complete(true);
     assert!(st.bt_coex.is_wifi_priority());
-    assert_eq!(std::fs::read_to_string(&coex_path).unwrap(), "0\n");
+    assert!(st.next_timer_deadline().is_none());
     assert!(
         st.continuity_out.drain_all().into_iter().any(|e| matches!(
             e,
@@ -2390,28 +2374,8 @@ fn pair_verify_during_post_creds_detach_immediately_applies_wifi_coex_on_guard_d
                 wifi_priority: true
             }
         )),
-        "dropping PostCredsDetachGuard with active Pair-Verify session must emit RadioPriority(true)"
+        "completing BT bootstrap with active Pair-Verify session must emit RadioPriority(true)"
     );
-
-    // 4) Full schedule_post_creds_handoff thread path when session is already active also flips coex=0!
-    st.mock_session_active.store(false, Ordering::Release);
-    rtsp_cb.on_session_ended("test_reset");
-    assert!(!st.bt_coex.is_wifi_priority());
-    assert_eq!(std::fs::read_to_string(&coex_path).unwrap(), "1\n");
-    st.mock_session_active.store(true, Ordering::Release);
-    st.schedule_post_creds_handoff(Some("AA:BB:CC:DD:EE:01".into()));
-    st.post_creds_rfcomm.notify_closed();
-    for _ in 0..60 {
-        if st.bt_coex.is_wifi_priority() {
-            break;
-        }
-        thread::sleep(Duration::from_millis(10));
-    }
-    assert!(
-        st.bt_coex.is_wifi_priority(),
-        "schedule_post_creds_handoff must flip bt_coex_state=0 when session is already active"
-    );
-    assert_eq!(std::fs::read_to_string(&coex_path).unwrap(), "0\n");
 
     stop.store(true, Ordering::SeqCst);
     let _ = std::fs::remove_dir_all(&dir);
@@ -2432,11 +2396,8 @@ fn rtsp_accept_pauses_ctrl_inviter_during_post_creds_detach_and_deferred_radio_s
     ));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
-    let coex_path = dir.join("bt_coex_state");
-    std::fs::write(&coex_path, "1\n").unwrap();
 
     let mut cfg = EnvConfig::from_env();
-    cfg.bt_coex_mode = BtCoexMode::Explicit(coex_path.clone());
     cfg.homekit_path = dir.join("homekit.bin");
     cfg.bt_cache_path = dir.join("bt-last.txt");
 
@@ -2494,9 +2455,12 @@ fn rtsp_accept_pauses_ctrl_inviter_during_post_creds_detach_and_deferred_radio_s
     );
     st.set_ctrl_inviter(inviter.clone());
 
-    // Case A: Active PostCredsDetachGuard -> on_rtsp_accepted defers bt_coex_state=0 BUT still
+    // Case A: Active BT bootstrap -> on_rtsp_accepted defers wifi_priority BUT still
     // pauses CarPlayCtrlInviter so no duplicate /ctrl-int/1/connect invite fires!
-    let guard = st.acquire_post_creds_detach_guard();
+    assert!(
+        st.begin_post_creds_handoff(Some("AA:BB:CC:DD:EE:01".into()))
+            .is_some()
+    );
     rtsp_cb.on_rtsp_accepted("127.0.0.1:50843");
     assert!(inviter.is_paused());
     assert!(!st.bt_coex.is_wifi_priority());
@@ -2510,16 +2474,16 @@ fn rtsp_accept_pauses_ctrl_inviter_during_post_creds_detach_and_deferred_radio_s
     assert_eq!(
         hits.load(Ordering::SeqCst),
         0,
-        "rtsp_accept during PostCredsDetachGuard must pause CarPlayCtrlInviter"
+        "rtsp_accept during BT bootstrap must pause CarPlayCtrlInviter"
     );
-    drop(guard);
+    st.on_bt_bootstrap_complete(false);
 
     // Pre-auth close immediately clears the pause so inviter recovers cleanly.
     rtsp_cb.on_rtsp_closed(false);
     assert!(!inviter.is_paused());
 
     // Case B: Targeted 2-phone switch (`should_defer_preauth_rtsp_radio_switch() == true`) ->
-    // on_rtsp_accepted STILL pauses CarPlayCtrlInviter while deferring bt_coex_state=0!
+    // on_rtsp_accepted STILL pauses CarPlayCtrlInviter while deferring wifi_priority!
     st.record_peer_disconnected(Some("AA:BB:CC:DD:EE:01".into()), Some(cid_a.into()), None);
     st.begin_targeted_connect("AA:BB:CC:DD:EE:02", None);
     assert!(st.should_defer_preauth_rtsp_radio_switch());
@@ -2534,9 +2498,9 @@ fn rtsp_accept_pauses_ctrl_inviter_during_post_creds_detach_and_deferred_radio_s
 }
 
 #[test]
-fn mfi_sap_bit26_flag_controls_airplay_features_in_info_plist() {
+fn airplay_features_in_info_plist_include_canonical_carplay_bits() {
     let dir = std::env::temp_dir().join(format!(
-        "cprxd-mfi-sap-bit26-{}-{}",
+        "cprxd-airplay-features-{}-{}",
         std::process::id(),
         log::mono_us()
     ));
@@ -2546,7 +2510,6 @@ fn mfi_sap_bit26_flag_controls_airplay_features_in_info_plist() {
     let mut cfg = EnvConfig::from_env();
     cfg.homekit_path = dir.join("homekit.bin");
     cfg.bt_cache_path = dir.join("bt-last.txt");
-    cfg.mfi_sap_bit26 = false;
 
     let store = Arc::new(Mutex::new(
         PairingStore::generate_fresh(cfg.homekit_path.clone()).unwrap(),
@@ -2563,15 +2526,12 @@ fn mfi_sap_bit26_flag_controls_airplay_features_in_info_plist() {
     );
 
     let info_cfg = st.build_info_config();
-    assert_eq!(
-        info_cfg.features & crate::AIRPLAY_FEATURE_MFI_SAP_V1,
-        0,
-        "mfi_sap_bit26=false must clear bit 26 in GET /info features"
-    );
-    // Core CarPlay HAP bits remain intact (CAR bit 32, CARPLAY_CONTROL bit 37, HK_PAIRING bit 38).
-    assert_ne!(info_cfg.features & (1 << 32), 0);
-    assert_ne!(info_cfg.features & (1 << 37), 0);
-    assert_ne!(info_cfg.features & (1 << 38), 0);
+    assert_eq!(info_cfg.features, crate::AIRPLAY_FEATURES);
+    assert_ne!(info_cfg.features & (1 << 20), 0); // AUDIO_AAC_LC
+    assert_ne!(info_cfg.features & (1 << 26), 0); // AUDIO_AES_128_MFI_SAP_V1
+    assert_ne!(info_cfg.features & (1 << 32), 0); // CAR
+    assert_ne!(info_cfg.features & (1 << 37), 0); // CARPLAY_CONTROL
+    assert_ne!(info_cfg.features & (1 << 38), 0); // HK_PAIRING_AND_ENCRYPT
 
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -3144,8 +3104,8 @@ fn modes_transition_and_audio_diagnostics_log_loudly_without_spam() {
 #[allow(clippy::too_many_lines)]
 fn send_hid_and_disconnect_session_emit_always_on_life_logs() {
     use super::hid_sink::{dispatch_continuity_hid, format_send_hid_detail};
-    use crate::config::AcHomeMode;
     use crate::ipc::CarPlayHidAction;
+    use cprx_hid::pulse::HidPulseQueue;
     use cprx_rtsp::events::ReverseEventSender;
 
     log::set_verbose(false);
@@ -3188,27 +3148,59 @@ fn send_hid_and_disconnect_session_emit_always_on_life_logs() {
         "action=callHangupPulse sent=false"
     );
 
-    // 2. Active vs closed ReverseEventSender synchronous AcBack dispatch + None dispatch.
+    // 2. Active vs closed ReverseEventSender synchronous AcBack dispatch, queued pulses, + None dispatch.
+    let pulses = HidPulseQueue::new(None);
     let tx = ReverseEventSender::new();
     assert!(dispatch_continuity_hid(
         Some(tx.clone()),
+        &pulses,
         CarPlayHidAction::AcBack { pressed: true },
-        AcHomeMode::SoftHome,
         (40, 440),
         true,
     ));
+    assert!(dispatch_continuity_hid(
+        Some(tx.clone()),
+        &pulses,
+        CarPlayHidAction::AcHomePulse,
+        (40, 440),
+        true,
+    ));
+    assert!(dispatch_continuity_hid(
+        Some(tx.clone()),
+        &pulses,
+        CarPlayHidAction::SiriVoicePulse,
+        (40, 440),
+        true,
+    ));
+    let t0 = Instant::now();
+    let mut fired: Vec<(&'static str, &'static str)> = Vec::new();
+    for dt_ms in [0u64, 105, 125, 235] {
+        pulses.tick(t0 + Duration::from_millis(dt_ms), |_step, label, edge| {
+            fired.push((label, edge));
+            true
+        });
+    }
+    assert_eq!(
+        fired,
+        vec![
+            ("acHomePulse", "down"),
+            ("acHomePulse", "up"),
+            ("siriVoicePulse", "down"),
+            ("siriVoicePulse", "up"),
+        ]
+    );
     tx.close();
     assert!(!dispatch_continuity_hid(
         Some(tx),
+        &pulses,
         CarPlayHidAction::AcBack { pressed: false },
-        AcHomeMode::SoftHome,
         (40, 440),
         true,
     ));
     assert!(!dispatch_continuity_hid(
         None,
+        &pulses,
         CarPlayHidAction::PlayPausePulse,
-        AcHomeMode::SoftHome,
         (40, 440),
         true,
     ));
@@ -3315,7 +3307,6 @@ fn post_creds_coex_off_reboosts_mdns_when_idle_and_respects_active_or_suppressed
     std::fs::create_dir_all(&dir).unwrap();
 
     let mut cfg = EnvConfig::from_env();
-    cfg.bt_coex_mode = BtCoexMode::None;
     cfg.homekit_path = dir.join("homekit.bin");
     cfg.bt_cache_path = dir.join("bt-last.txt");
 
@@ -3353,17 +3344,14 @@ fn post_creds_coex_off_reboosts_mdns_when_idle_and_respects_active_or_suppressed
     assert_eq!(st.mdns_boost_count.load(Ordering::Relaxed), 1);
     st.clear_mdns_autoconnect_suppression();
 
-    // 4) End-to-end schedule_post_creds_handoff fires initial boost (count=2) AND instant
-    //    post-coex re-boost (count=3) once RFCOMM closes and coex drops!
-    st.schedule_post_creds_handoff(Some("58:E2:8F:45:90:A9".into()));
+    // 4) End-to-end sequential handoff fires initial boost (count=2) AND instant
+    //    post-coex re-boost (count=3) once BT bootstrap completes and coex drops!
+    assert!(
+        st.begin_post_creds_handoff(Some("58:E2:8F:45:90:A9".into()))
+            .is_some()
+    );
     assert!(st.mdns_boost_count.load(Ordering::Relaxed) >= 2);
-    st.notify_post_creds_rfcomm_closed();
-    for _ in 0..50 {
-        if st.mdns_boost_count.load(Ordering::Relaxed) >= 3 {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(10));
-    }
+    st.on_bt_bootstrap_complete(true);
     assert_eq!(st.mdns_boost_count.load(Ordering::Relaxed), 3);
 
     stop.store(true, Ordering::SeqCst);
@@ -3560,7 +3548,6 @@ fn route_guidance_maps_all_maneuvers_0_to_53_route_states_and_backward_compat_js
     std::fs::create_dir_all(&dir).unwrap();
 
     let mut cfg = EnvConfig::from_env();
-    cfg.bt_coex_mode = BtCoexMode::None;
     cfg.homekit_path = dir.join("homekit.bin");
     cfg.bt_cache_path = dir.join("bt-last.txt");
     let stop = Arc::new(AtomicBool::new(false));
@@ -3803,13 +3790,13 @@ fn active_call_mid_wifi_handoff_defers_ctrl_invite_and_mdns_until_ready_or_call_
         boosts_before2 + 1
     );
 
-    // Release #3: RFCOMM closes (`on_bt_rfcomm_closed`) while a call was active & audio unready ->
-    // MUST clear `bt_call_active`, release deferral, and boost mDNS so Wi-Fi reconnects never wedge!
+    // Release #3: RFCOMM closes (`on_bt_bootstrap_complete(false)`) while a call was active &
+    // audio unready -> MUST clear `bt_call_active`, release deferral, and boost mDNS!
     st.set_bt_call_active(true);
     assert!(st.is_call_hijack_deferred());
     assert!(st.should_suppress_ctrl_invite());
     let boosts_before3 = st.mdns_boost_count.load(Ordering::Relaxed);
-    st.on_bt_rfcomm_closed();
+    st.on_bt_bootstrap_complete(false);
     assert!(!st.is_bt_call_active());
     assert!(!st.is_call_hijack_deferred());
     assert!(!st.should_suppress_ctrl_invite());
@@ -3820,8 +3807,8 @@ fn active_call_mid_wifi_handoff_defers_ctrl_invite_and_mdns_until_ready_or_call_
         boosts_before3 + 1
     );
 
-    // Calling `on_bt_rfcomm_closed` while no call is deferred is a silent no-op (0 extra mDNS boost)
-    st.on_bt_rfcomm_closed();
+    // Calling `on_bt_bootstrap_complete(false)` while no call is deferred is a silent no-op.
+    st.on_bt_bootstrap_complete(false);
     assert_eq!(
         st.mdns_boost_count.load(Ordering::Relaxed),
         boosts_before3 + 1
@@ -3829,31 +3816,4 @@ fn active_call_mid_wifi_handoff_defers_ctrl_invite_and_mdns_until_ready_or_call_
 
     stop.store(true, Ordering::SeqCst);
     let _ = std::fs::remove_dir_all(&dir);
-}
-
-#[test]
-fn audio_stream_error_messages_route_to_err_not_life() {
-    use super::rtsp_callbacks::is_audio_stream_error_msg;
-
-    assert!(is_audio_stream_error_msg(
-        "AUDIO_RX_ERR: stream_type=102 kind=decrypt"
-    ));
-    assert!(is_audio_stream_error_msg(
-        "CARPLAY_MIC_TX_ERR: failed to spawn cprx-mic-tx thread: EAGAIN"
-    ));
-    assert!(is_audio_stream_error_msg(
-        "CARPLAY_MIC_CAP_ERR: err=EIO suppressed=0"
-    ));
-    assert!(is_audio_stream_error_msg(
-        "CARPLAY_MIC_TX_WARN: UDP data socket clone failed"
-    ));
-    assert!(!is_audio_stream_error_msg(
-        "CARPLAY_MIC_TX_ACTIVE: codec=Opus rate=16000 spf=320 aec=on"
-    ));
-    assert!(!is_audio_stream_error_msg(
-        "CARPLAY_MIC_AEC_ACTIVE: codec=Opus rate=16000 late=true"
-    ));
-    assert!(!is_audio_stream_error_msg(
-        "CARPLAY_AUDIO_RX_ACTIVE: stream_type=102"
-    ));
 }

@@ -6,11 +6,10 @@ use cprx_hap::hkdf::{ChannelKeys, derive_control_keys, hkdf_sha512_32};
 use cprx_hap::store::PairingStore;
 use cprx_hap::stream::HapStreamCipher;
 use cprx_hap::tlv8;
-use cprx_hid::descriptors::KnobProfile;
 use cprx_iap2::control::{Iap2Event, Iap2SessionConfig};
 use cprx_rtsp::bplist::{self, Plist};
 use cprx_rtsp::events::ReverseEventSender;
-use cprx_rtsp::info::{AccessoryInfoConfig, AudioCodecCaps, DISPLAY_FEATURES_DEFAULT};
+use cprx_rtsp::info::{AccessoryInfoConfig, DISPLAY_FEATURES_DEFAULT};
 use cprx_rtsp::rtsp_wire::{RtspConn, RtspResponse, encode_rtsp_request};
 use cprx_rtsp::server::{
     AudioStreamPorts, AudioStreamSetup, RtspCallbacks, ScreenStreamSetup, WireModesState,
@@ -87,13 +86,8 @@ impl RtspCallbacks for MockCallbacks {
             max_fps: 60,
             primary_input_device: 3,
             hid_multitouch: true,
-            knob_profile: KnobProfile::Full,
             oem_icon_label: "Car".into(),
             oem_icons: Vec::new(),
-            audio_codecs: AudioCodecCaps {
-                aac_lc: true,
-                opus: true,
-            },
         }
     }
 

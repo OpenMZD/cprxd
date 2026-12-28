@@ -118,9 +118,6 @@ pub enum PagingPause {
     },
 }
 
-/// Backward-compatible alias for [`PagingPause`].
-pub type PagingPauseState = PagingPause;
-
 impl PagingPause {
     /// Arms or monotonically extends a generic paging pause (never shortens a longer active pause
     /// and preserves any active post-creds `peer_mac` while that pause remains active).

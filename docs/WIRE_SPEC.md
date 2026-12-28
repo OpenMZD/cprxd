@@ -34,7 +34,7 @@
 | **RAM & Bus** | 1 GiB DDR3 with shared AXI bus (contended concurrently by Vivante GC2000 3D GPU + CODA960 VPU + IPU2 camera capture) | Minimize DDR buffer copies: decrypt Screen/Audio frames **in-place** directly inside pre-allocated ring/socket write buffers. Target **`< 3.0 MiB` stripped release binary** (soft bloat guardrail) and **`< 6 MB` steady-state `VmRSS`**. |
 | **Wi-Fi / BT Radio** | TI WL1285Q / WL1837MOD 2.4 GHz-only 1×1 combo Wi-Fi + BT (`beacon_int=40`, `uapsd=0`, AP EDCA `BE CWmax=63`, `VO/VI AIFS=1`) | Set `IP_TOS` / `IPV6_TCLASS = 0xC0` (**WMM `AC_VO`**) on Reverse Event / HID TCP sockets, apply one-shot `TCP_QUICKACK` on Event & Screen sockets, **do NOT clamp Screen TCP `SO_RCVBUF`** (let Linux TCP DRS scale naturally), and bound uplink Siri/call mic UDP `SO_SNDBUF = 32 KiB` (`64 KiB` kernel effective, `AC_BE = 0x00`). Disconnect Bluetooth ACL after Wi-Fi CarPlay is online (`disableBluetooth`). |
 | **Video Hardware** | Hardware H.264 decoder via `--vpu-sock` (e.g. `/run/mzd/vpu-stream.sock`, `800×480 @ 60 fps`, Annex-B H.264) | **Zero software H.264 decoding inside `cprxd`!** Perform fast in-place AVCC→Annex-B start-code rewriting, prepend cached `SPS+PPS` on keyframes/reconnects, and write `[u32_le len][Annex-B]` straight to `--vpu-sock` (`SO_SNDBUF = 1 MiB`). |
-| **Display & Input** | `800×480 @ 60 Hz` (`156×93 mm`) panel + `50 Hz` capacitive touch + rotary knob | Run the fixed-point **50→60 Hz PWL-EMA touch resampler** + wait-free ARMv7 32-bit seqlock Video-Frame PLL, coalesce rotary knob wheel detents ahead of button/tilt edges, and keep Screen TCP hot in the background (`CPRX_OEM_RETURN_TAKE_SCREEN=0`) for `< 16 ms` Home↔CarPlay return transitions. |
+| **Display & Input** | `800×480 @ 60 Hz` (`156×93 mm`) panel + `50 Hz` capacitive touch + rotary knob | Forward multi-touch in **0 ms direct passthrough** with pre-Up release flush, pipeline discrete rotary knob wheel detents ahead of button/tilt edges, serialize synthetic HID pulses in `cprx-hid-dgram`, and keep Screen TCP hot in the background (`CPRX_OEM_RETURN_TAKE_SCREEN=0`) for `< 16 ms` Home↔CarPlay return transitions. |
 | **Audio Hardware** | TI TLV320AIC3106 I2S via ALSA (`hw:0,0`, `48 kHz` / `44.1 kHz` stereo) → Bose / non-Bose TAU amplifier | Shared real-time `48 kHz` `S16_LE` stereo ALSA mixer; **100% GPL-3.0 compatible codecs** (`L16 PCM` + BSD-3-Clause `Opus` + pure-Rust MPL-2.0 `AAC-LC` — **NEVER link GPL-incompatible `fdk-aac`**); apply 20 ms smooth Bose L/R channel split **ONLY** when a live spoken navigation (`is_alt`) stream is active. |
 | **MFi Auth HW** | Apple MFi 2.0C coprocessor on `/dev/i2c-2 @ 0x10` (`100 kHz` I2C bus, `GPIO1_IO16` wake) | Read and cache the ~900 B X.509 device certificate **once at daemon startup** (saves ~150 ms of 100 kHz I2C traffic on every Bluetooth/Wi-Fi session!). |
 | **ABI & Toolchain** | `armv7-unknown-linux-gnueabihf`, max symbol version **`GLIBC_2.34`** | Minimal `DT_NEEDED` (`libdbus-1.so.3` if using libdbus or pure-Rust D-Bus, `libasound.so.2`, `libgcc_s.so.1`, `libm.so.6`, `libc.so.6`) and **ZERO `libatomic` 64-bit helper symbols** (`__atomic_*_8`). |
@@ -96,7 +96,7 @@ Phase 5: Active Session & Clean Teardown
   - In-session Wi-Fi iAP2 tunneled via `iAPSendMessage` carries LocationInformation (NMEA),
     RouteGuidanceUpdate/ManeuverUpdate, and CallStateUpdate.
   - TEARDOWN (or socket EOF / keepalive timeout) -> close streams, emit SessionState(connected=false),
-    close VPU stream socket, silence ALSA rings, reset PLL/resampler, return to listen state.
+    close VPU stream socket, silence ALSA rings, reset touch/pulse/knob state, return to listen state.
 ```
 
 ---
@@ -402,7 +402,7 @@ Bind UDP port `5353` on multicast `224.0.0.251` (IPv4) and `ff02::fb` (IPv6) bou
 | 18 | `1 << 18` | `AUDIO_PCM` | Yes (mandatory for L16 PCM bring-up & fallback) |
 | 20 | `1 << 20` | `AUDIO_AAC_LC` | Yes (recommended for efficient `MainHighAudio` 102 media via MPL-2.0 `symphonia`) |
 | 21 | `1 << 21` | `AUDIO_AAC_ELD` | **Optional — DO NOT set unless a GPL-compatible AAC-ELD codec exists** (use **Opus** + **L16 PCM** instead; NEVER link `fdk-aac`!) |
-| 26 | `1 << 26` | `AUDIO_AES_128_MFI_SAP_V1` | Recommended/Default (`CPRX_MFI_SAP_BIT26=1`; required by iOS 15.8.8 which closes RTSP after `pair-verify` if unset) |
+| 26 | `1 << 26` | `AUDIO_AES_128_MFI_SAP_V1` | Always set (required by iOS 15.8.8 which closes RTSP after `pair-verify` if unset) |
 | 27 | `1 << 27` | `PAIRING` | Yes |
 | 29 | `1 << 29` | `UNIFIED_METADATA` | Yes |
 | 30 | `1 << 30` | `UNIFIED_BONJOUR` | Yes |
@@ -765,9 +765,8 @@ and expect `200 OK` with binary plist `{ "status": 0 }` (or `{ "status": 0, "par
 
 The Reverse Event Channel (iPhone connects to `eventPort`, upgraded to HAP ChaCha20-Poly1305 with `Events-Salt` keys) carries all Accessory → iPhone commands (`hidSendReport`, `changeModes`, `setNightMode`, `requestUI`, `forceKeyFrame`, `iAPSendMessage`).
 
-1. **Bounded Pipelined vs. Stop-and-Wait HTTP/RTSP Serialization (`CPRX_EV_STOP_WAIT=0` default, `1` fallback):**
-   - Because HAP TCP write (`server_write_key`, `write_counter`) and read (`server_read_key`, `read_counter`) directions are cryptographically independent, `cprxd` supports full-duplex **bounded pipelining** (`max_inflight = 6`, strict single-writer FIFO `CSeq` TCP byte order, `CPRX_EV_STOP_WAIT=0` default) so rapid Commander rotary detents stream at hardware rate (`50–100 Hz`) without 35–135 ms per-detent RTT stalls.
-   - Setting `CPRX_EV_STOP_WAIT=1` restores strict **1-in-flight stop-and-wait** serialization (waiting for each `200 OK` before sending the next `POST /command`, with knob ACKs isolated from touch ACKs) if a specific iOS version ever objects to pipelined requests under load.
+1. **Bounded Pipelined HTTP/RTSP Serialization:**
+   - Because HAP TCP write (`server_write_key`, `write_counter`) and read (`server_read_key`, `read_counter`) directions are cryptographically independent, `cprxd` uses full-duplex **bounded pipelining** (`max_inflight = 6`, strict single-writer FIFO `CSeq` TCP byte order) so rapid rotary detents stream at hardware rate (`50–100 Hz`) without 35–135 ms per-detent RTT stalls.
    - Outbound requests always preserve 3-tier priority ordering (`HID > Control > iAP2`) and in-place same-tip touch drag coalescing when backpressured at `max_inflight`.
    - Enforce a per-request response timeout (`10 s` while `>= 1` request is in flight) so a stalled peer tears down cleanly rather than deadlocking the event loop, while idle periods (`0` in-flight) never trigger false read timeouts.
 2. **WMM Access Category `AC_VO` (`CPRX_EV_AC_VO=1`, default `true`):**
@@ -829,10 +828,7 @@ C0
 ### 9.2 Rotary Knob (4-Byte Input Report)
 
 - **UUID:** `9a2b3c4d-1111-4222-8333-000000000002` (`displayUUID` = main display UUID)
-- Two selectable profiles (exact 72-byte byte-aligned USB HID 1.11 descriptor):
-  - **`Full` (default, `CPRX_KNOB_MODE=full`):** `X/Y` Logical Min `-127` (`0x81`), Max `+127` (`0x7F`), Rotary Usage = `Wheel` (`0x38`).
-  - **`AppleSpecDial` (`CPRX_KNOB_MODE=apple_dial`):** `X/Y` Logical Min `-1` (`0xFF`), Max `+1` (`0x01`), Rotary Usage = `Dial` (`0x37`).
-- **Verbatim Descriptor Hex (72 bytes — `Full` shown; for `AppleSpecDial` replace byte `[49]=FF`, byte `[51]=01`, byte `[60]=37`):**
+- Exact 72-byte byte-aligned USB HID 1.11 descriptor (`X/Y` Logical Min `-127` (`0x81`), Max `+127` (`0x7F`), Rotary Usage = `Wheel` (`0x38`)):
 
 ```hex
 05 01 09 08 A1 01

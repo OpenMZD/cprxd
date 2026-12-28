@@ -3,11 +3,10 @@
 
 use super::modes::WireModesState;
 use crate::bplist;
-use crate::events::ReverseEventSender;
+use crate::events::{EventTelemetryKind, ReverseEventSender};
 use crate::info::{AccessoryInfoConfig, build_info_plist};
 use crate::rtsp_wire::SessionLivenessSnapshot;
 use crate::timesync::TimeSyncConfig;
-use cprx_hid::wake::WakeNotifier;
 use cprx_iap2::control::{Iap2Event, Iap2SessionConfig};
 use std::io;
 use std::net::IpAddr;
@@ -57,22 +56,11 @@ pub trait RtspCallbacks: Send + Sync + 'static {
     }
     fn wifi_iap2_config(&self) -> Option<Iap2SessionConfig>;
     fn ev_ac_vo(&self) -> bool;
-    /// When `true` (`CPRX_EV_STOP_WAIT=1`), caps Reverse Event `POST /command` to strict
-    /// 1-in-flight stop-and-wait; when `false` (default), pipelines up to 6 in-flight commands
-    /// in strict FIFO wire order so rapid Commander rotary spins stream without RTT stalls.
-    fn ev_stop_wait(&self) -> bool {
-        false
-    }
     /// Adaptive RTCP TimeSync cadence configuration for wireless radio keep-awake.
     fn timesync_config(&self) -> TimeSyncConfig {
         TimeSyncConfig::default()
     }
     fn oem_return_take_screen(&self) -> bool;
-    /// Optional pollable wakeup notifier signaled immediately whenever an outbound HID command
-    /// receives `200 OK` on the Reverse Event TCP channel.
-    fn hid_ack_wake(&self) -> Option<Arc<WakeNotifier>> {
-        None
-    }
 
     /// Returns `true` when incoming CarPlay RTSP/AirPlay connections MUST be refused
     /// (e.g. while `SetPairingMode { active: true }` or a post-`DisconnectSession` hold is active).
@@ -132,6 +120,6 @@ pub trait RtspCallbacks: Send + Sync + 'static {
     fn on_log_warn(&self, msg: &str) {
         self.on_log_info(msg);
     }
-    /// Always-on Reverse Event TCP channel telemetry (`HID_EVENT_CADENCE`, `HID_SLOW_ACK`).
-    fn on_event_telemetry(&self, _tag: &str, _detail: &str) {}
+    /// Always-on Reverse Event TCP and TimeSync structured telemetry.
+    fn on_event_telemetry(&self, _kind: EventTelemetryKind, _detail: &str) {}
 }

@@ -19,7 +19,7 @@
 2. [Channel 1 — H.264 Video Stream Socket (`--vpu-sock`)](#2-channel-1--h264-video-stream-socket---vpu-sock)
 3. [Channel 2 — Control & Metadata NDJSON IPC (`/run/cprxd/control.sock`)](#3-channel-2--control--metadata-ndjson-ipc-runcprxdcontrolsock)
 4. [Channel 3 — Low-Latency Unix `SOCK_DGRAM` HID Bridge (`/run/cprxd/hid.sock`)](#4-channel-3--low-latency-unix-sock_dgram-hid-bridge-runcprxdhidsock)
-5. [50 Hz → 60 Hz PWL-EMA Touch Resampler & Wait-Free Video-Frame PLL](#5-50-hz--60-hz-pwl-ema-touch-resampler--wait-free-video-frame-pll)
+5. [Zero-Latency Touch Passthrough & Ordered Synthetic HID Pulse Queue](#5-zero-latency-touch-passthrough--ordered-synthetic-hid-pulse-queue)
 6. [Commander Knob Coalescer & Socket QoS Rules](#6-commander-knob-coalescer--socket-qos-rules)
 7. [CLI Options, Environment Variables & Persistent Key Files](#7-cli-options-environment-variables--persistent-key-files)
 8. [Lifecycle Logging (`LIFE`), `BOOT_STAGE` Markers & 64 KiB Flight Recorder](#8-lifecycle-logging-life-boot_stage-markers--64-kib-flight-recorder)
@@ -39,11 +39,11 @@
 2. **Hardware boundary & radio coexistence delegation:**
    - `cprxd` owns AirPlay TCP/UDP listeners on `--iface`, MFi 2.0C I2C (`--mfi-bus`), BlueZ iAP2 RFCOMM profile on `--hci`, and CarPlay ALSA playback/capture (`--alsa-dev`) only while a CarPlay audio stream is live (lazy open/close).
    - Display presentation, touch/knob hardware capture, and platform power/camera switching remain owned by the host compositor/supervisor.
-   - With `--bt-coex-path=none`, `cprxd` **never** writes `/sys` directly; instead it emits `RadioPriority { wifi_priority: true | false }` over `/run/cprxd/control.sock` so a single platform supervisor owns hardware Wi-Fi/BT TDM coexistence.
+   - `cprxd` **never** writes radio sysfs directly; instead it emits `RadioPriority { wifi_priority: true | false }` over `/run/cprxd/control.sock` so a single platform supervisor owns hardware Wi-Fi/BT TDM coexistence (deprecated `--bt-coex-path` is accepted as a compatibility no-op).
 3. **Walk-away / graceful disconnect hygiene:** Whenever a phone disconnects (`TEARDOWN`, TCP EOF, timing timeout, `DisconnectSession`, `ForgetDevice`, or `ClearPairings`), `cprxd`:
    - Emits `TimeObservation { source, valid: false, observed_mono_ms }` for every previously active phone-time source, `SessionState { connected: false, wireless: true }`, `AltAudioState { active: false }` (if active), and `RadioPriority { wifi_priority: false }` (if prioritized).
    - Immediately closes its `--vpu-sock` connection (sending EOF to the video decoder).
-   - Silences and releases ALSA rings, resets the touch resampler, PLL, and knob coalescer, and stays ready for the next phone without exiting.
+   - Silences and releases ALSA rings, resets the touch tracker, synthetic pulse queue, and knob coalescer, and stays ready for the next phone without exiting.
 4. **Crash-restart idempotency:** Host clients detect EOF on `control.sock` and `vpu-stream.sock`, clear CarPlay overlays/audio/radio priority/phone time, and reconnect to `/run/cprxd/control.sock` once `cprxd` restarts. On accept, `cprxd` immediately sends `Hello` followed by current `RadioPriority`, plus `SessionState`, active `LocationControl`, and any active `TimeObservation` snapshots if a session is live.
 5. **Clean shutdown (`SIGTERM` / `SIGINT`):** Tears down any active session, restores balanced radio coex (`RadioPriority { wifi_priority: false }` / `bt_coex_state=1`), removes its bound Unix sockets cleanly, and exits with status `0`.
 
@@ -216,7 +216,7 @@ Internally tagged by `"kind"` in **`camelCase`** inside `send_hid.action`:
 
 | `"kind"` Value (**`camelCase`**) | Additional Fields | Semantics |
 |---|---|---|
-| `"acHomePulse"` | *(none)* | CarPlay Home pulse (`>= 100 ms` hold, per `CPRX_AC_HOME_MODE`) |
+| `"acHomePulse"` | *(none)* | CarPlay Home pulse (`105 ms` synthetic dock touch tap at `CPRX_SOFT_HOME_XY`) |
 | `"acBack"` | `pressed`: `bool` (required) | Consumer AC Back press (`true`) or release (`false`) |
 | `"siriVoicePulse"` | *(none)* | Siri / voice assistant activation pulse |
 | `"playPausePulse"` | *(none)* | Media Play/Pause pulse |
@@ -281,7 +281,7 @@ Internally tagged by `"kind"` in **`camelCase`** inside `send_hid.action`:
     `{"v":1,"ts_ms":1100,"event":{"type":"alt_audio_state","active":true}}`
 12. **`radio_priority`** — `{ "wifi_priority": bool }`.  
     `{"v":1,"ts_ms":1200,"event":{"type":"radio_priority","wifi_priority":true}}`  
-    Emitted on every logical Wi-Fi/BT radio priority transition — **including when `--bt-coex-path=none`** — preserving sub-9 s cold-boot Wi-Fi handoff when an external supervisor owns sysfs:
+    Emitted on every logical Wi-Fi/BT radio priority transition so a single host supervisor owns hardware TDM coexistence while preserving fast cold-boot Wi-Fi handoff:
     - `wifi_priority: true`: after BT iAP2 `WifiCredentialsSent` RFCOMM close + synchronous BT ACL `LMP_DETACH` (`<= 3,000 ms`, while pausing outbound BT paging `45 s` for first-time unpaired phones / `20 s` for already-HAP-paired phones without clearing on same-MAC `Device1.Connected`), on `mdns_ctrl_found` / `rtsp_accept` / `pair_verify_ok` (deferred while a `post_wifi_creds` detach is in flight), `session_live`, or `set_pairing_mode(false)` while live.
     - `wifi_priority: false`: `10 s` post-creds connect watchdog expiry (calm coex restore without waking BT paging), `set_pairing_mode(true)` / BlueZ `Adapter1.Discoverable`, `disconnect_session`, `forget_device`, `clear_pairings`, `session_ended`, or daemon `shutdown`.
 13. **`diag_dump`** — `{ "uptime_ms": u64, "errors": u32, "audio_trims": u32, "alsa_xruns"?: u32, "coex_watchdogs": u32, "sessions_connected": u32, "ring_bytes": u32, "truncated": bool, "lines": string[] }` (`alsa_xruns` omitted when `0`).  
@@ -366,7 +366,7 @@ Single-line ASCII datagrams (`<= 128` bytes, reject control characters other tha
 
 | Prefix | Exact ASCII Wire Grammar | Semantics & Bounds |
 |---|---|---|
-| `T` | `T <down:0\|1> <x:0..=width> <y:0..=height>` | Single-finger slot `0` touch (`down=1` press/move, `down=0` lift). Bounds match `--width` / `--height` (default `800×480`). Fed into 0 ms passthrough (default) or opt-in 50→60 Hz PWL-EMA resampler (§5). |
+| `T` | `T <down:0\|1> <x:0..=width> <y:0..=height>` | Single-finger slot `0` touch (`down=1` press/move, `down=0` lift). Bounds match `--width` / `--height` (default `800×480`). Forwarded immediately via zero-latency touch passthrough with pre-Up coordinate flush (§5). |
 | `MT` | `MT <count:1..=4> <slot0:0..=3> <down0:0\|1> <x0> <y0> [...]` | 1..4 simultaneous multi-touch contacts (pinch/zoom/pan), encoding the 24-byte 4-finger Multi-Touch HID report (`WIRE_SPEC.md §9.1`). |
 | `K` | `K <sel:0\|1> <back:0\|1> <home:0\|1> <dx:i8> <dy:i8> <wheel:i8>` | Rotary/D-pad knob input routed through the Rotary Knob Coalescer (§6.1). Neutral release is `K 0 0 0 0 0 0`. |
 
@@ -382,16 +382,13 @@ Single-line ASCII datagrams (`<= 128` bytes, reject control characters other tha
 
 ---
 
-## 5. 50 Hz → 60 Hz PWL-EMA Touch Resampler & Wait-Free Video-Frame PLL
+## 5. Zero-Latency Touch Passthrough & Ordered Synthetic HID Pulse Queue
 
-By default (`CPRX_TOUCH_RESAMPLE=0`), `cprxd` forwards touch reports in **0 ms low-latency passthrough mode** (preserving `pre_up_move` release-velocity flush while eliminating `+12..29 ms` lookback/PLL drag lag). For 50 Hz automotive digitizers that benefit from 60 Hz interpolation, opt in via `CPRX_TOUCH_RESAMPLE=1` to enable the deterministic fixed-point **PWL-EMA 4-slot resampler + Wait-Free 32-bit Seqlock Video-Frame PLL**:
+`cprxd` forwards touch reports in **0 ms direct passthrough mode** inside `cprx-hid-dgram`:
 
-- **0 ms press & drag-start latency:** Finger `Down`, first movement, and `Up` emit immediately.
-- **Velocity-preserving `Up` flush:** When a finger lifts and its velocity-consistent release coordinate advances past the last emitted `Move`, `cprxd` flushes a final `touch=1` report at the release coordinate immediately before `touch=0` so iOS gesture recognizers observe real release displacement. Single `< 25 ms` stationary lift-debounce repeats preserve velocity (only genuine `>= 25 ms` holds zero velocity), `< 2 ms` burst samples recompute velocity against the prior sample without halving speed, and the lift extrapolation window spans `<= 50 ms`.
-- **Piecewise-Linear interpolation (`t_eval <= t_last`):** Zero overshoot, zero phase lag at `t_eval = now_us - latency_us` (default `10 ms`).
-- **Bounded extrapolation (`t_eval > t_last`):** Clamped to `min(max_pred_us, 0.6 * dt_last)` with `0.65/0.35` fixed-point Q12 velocity EMA (`(166 * v_new + 90 * v_prev) / 256`).
-- **Chromium monotonicity invariant:** Output coordinates never snap backward against the latest real hardware chord (`cdx*rdx + cdy*rdy < 0` clamps to last emitted coordinate).
-- **Wait-free 32-bit seqlock PLL:** Uses strictly 32-bit atomics (`AtomicU32`, zero `__atomic_*_8` / `libatomic` calls on ARMv7) locked onto `14..19 ms` Screen `VideoFrame` intervals (`1/16` phase slew).
+- **0 ms press, move, and release latency:** Finger `Down`, movement, and `Up` emit immediately with zero lookback buffering.
+- **Duplicate suppression & pre-`Up` coordinate flush:** Identical consecutive contact snapshots are suppressed, while a lift (`touch=0`) whose coordinate advances past the last emitted `touch=1` coordinate flushes a final `touch=1` report at the release coordinate strictly before `touch=0` so iOS gesture recognizers observe accurate fling velocity.
+- **Ordered synthetic HID pulses:** `SendHid` pulse actions (`acHomePulse`, `siriVoicePulse`, media/telephony pulses) enqueue into a bounded FIFO (`HidPulseQueue`) driven by `cprx-hid-dgram`'s `poll(2)`/`ppoll(2)` deadline loop (`down -> hold -> up -> 20 ms gap`, zero per-keypress threads) and cancel cleanly on session reset.
 
 ---
 
@@ -400,14 +397,13 @@ By default (`CPRX_TOUCH_RESAMPLE=0`), `cprxd` forwards touch reports in **0 ms l
 ### 6.1 Rotary Knob Dispatch & Coalescer
 
 - **Neutral no-op suppression:** `K` datagrams with no button/D-pad change and `wheel == 0` are dropped immediately so redundant neutral frames never consume Reverse Event RTT.
-- **Pipelined discrete dispatch (`CPRX_EV_STOP_WAIT=0`, default):** Expands non-zero `wheel` into discrete `±1` detent reports (capped at `32` steps/datagram) carrying the previous button state strictly before any button/D-pad edge, streaming over the bounded Reverse Event pipeline (`max_inflight = 6`, strict FIFO TCP byte order) so fast Commander spins match hardware detent speed without multi-click `+N` clamping or RTT stalls.
-- **Stop-and-wait fallback (`CPRX_EV_STOP_WAIT=1`):** Accumulates rapid rotary spins into saturating `i8` `pending_wheel` under 1-in-flight Reverse Event stop-and-wait gated on a dedicated `knob_ack_count` (isolated from touch ACKs), flushing `pending_wheel` with the previous button state before any button/D-pad edge.
+- **Pipelined discrete dispatch:** Expands non-zero `wheel` into discrete `±1` detent reports (capped at `32` steps/datagram) carrying the previous button state strictly before any button/D-pad edge, streaming over the bounded Reverse Event pipeline (`max_inflight = 6`, strict FIFO TCP byte order) so fast rotary spins match hardware detent speed without multi-click `+N` clamping or RTT stalls.
 
 ### 6.2 Network Socket QoS
 
 | Socket | WMM Access Category | `IP_TOS` / `IPV6_TCLASS` | Buffer & TCP Tuning |
 |---|---|---|---|
-| **Reverse Events TCP** (`hidSendReport` / commands) | **`AC_VO`** (`CPRX_EV_AC_VO=1`) | `0xC0` (DSCP CS6) | Pre-`listen()` `TCP_NODELAY=1` + `AC_VO` QoS (frame-0 `SYN-ACK`), per-chunk `TCP_QUICKACK`, `nice -10` on Linux, bounded pipelining (`max_inflight=6` default; `CPRX_EV_STOP_WAIT=1` for 1-in-flight fallback) |
+| **Reverse Events TCP** (`hidSendReport` / commands) | **`AC_VO`** (`CPRX_EV_AC_VO=1`) | `0xC0` (DSCP CS6) | Pre-`listen()` `TCP_NODELAY=1` + `AC_VO` QoS (frame-0 `SYN-ACK`), per-chunk `TCP_QUICKACK`, `nice -10` on Linux, bounded pipelining (`max_inflight=6`, strict FIFO TCP order) |
 | **RTCP TimeSync / KeepAlive UDP** (`timingPort` / `keepAlivePort`) | **`AC_VO`** | `0xC0` (DSCP CS6) | Dual-stack UDP, adaptive keep-awake cadence (`5×40 ms` lock burst, `80 ms` 4 s startup & 3 s transition boosts, `120 ms` duplex speech, `500 ms` steady, `2000 ms` stalled) |
 | **Screen Video TCP** (H.264 RX) | **`AC_VI`** | `0x80` (DSCP CS4) | Pre-`listen()` `TCP_NODELAY=1` + `AC_VI` QoS (`SO_PRIORITY=5`), `SO_RCVBUF` unlocked (Linux TCP DRS unless `CPRX_SCREEN_RCVBUF > 0`), once-per-frame `TCP_QUICKACK` |
 | **Uplink Mic Audio UDP** (Siri / Call TX) | **`AC_BE`** | `0x00` | Cloned `dataPort` UDP fd, `SO_SNDBUF = 32768`, drop frames `> 160 ms` old |
@@ -429,11 +425,9 @@ Priority order (highest first): **CLI flags** → **`CPRX_*` env** → **head-un
 | `--hid-sock <path>` | `CPRX_HID_SOCK` | `<run-dir>/hid.sock` | HID ASCII Unix `SOCK_DGRAM` (`0660`) |
 | `--gps-sock <path>` | `CPRX_GPS_SOCK` | `<run-dir>/gps.sock` | Raw NMEA-0183 vehicle GNSS Unix `SOCK_DGRAM` (`0660`) |
 | `--vpu-sock <path>` | `CPRX_VPU_SOCK` | `<run-dir>/vpu-stream.sock` | Host H.264 Annex-B video sink socket |
-| `--bt-coex-path <mode>` | `CPRX_BT_COEX_PATH` | `auto` | `auto` (probe `wl12xx`), `none` (`RadioPriority` IPC only), or explicit sysfs path |
 | `--width <px>` | `CPRX_WIDTH` | `800` | Advertised CarPlay & HID touch width (`320..=3840`) |
 | `--height <px>` | `CPRX_HEIGHT` | `480` | Advertised CarPlay & HID touch height (`240..=2160`) |
 | `--bose-split` / `--no-bose-split` | `CPRX_BOSE_SPLIT` | `false` (`0`) | 20 ms smooth L-nav / R-media-mono split during live spoken nav prompts |
-| `--advertise-aac-lc` / `--no-advertise-aac-lc` | `CPRX_ADVERTISE_AAC_LC` | `true` (`1`) | Advertise `MainHighAudio` (`stream_type=102`) AAC-LC (default on so iOS registers `AudioMain` + `AudioAlt` HAL devices); set `0` / `--no-advertise-aac-lc` to fall back to `stream_type=100` L16 PCM |
 | `--start-audio-output-unready` | `CPRX_START_AUDIO_OUTPUT_UNREADY` | `false` (`0`) | Boot with `audio_output_ready=false` until host sends `set_audio_output_ready { ready: true }` (enables BT iAP2 `0x4154`/`0x4155` active-call hijack deferral during silent pre-wake) |
 | `--telephony-aec <on\|off>` / `--no-telephony-aec` | `CPRX_TELEPHONY_AEC` | `true` (`1`) | Enable/disable pure-Rust two-path 16 kHz PBFDAF telephony acoustic echo canceller on `audioType == "telephony"` uplinks (100% bypassed for Siri / speechRecognition / media) |
 | `--iface <ifname>` | `CPRX_IFACE` | `wlan0` | AP network interface for mDNS & AirPlay |
@@ -458,9 +452,9 @@ Priority order (highest first): **CLI flags** → **`CPRX_*` env** → **head-un
 
 ### 7.2 Additional Tuning Variables (`CPRX_*`)
 
-- **Input & Modes:** `CPRX_PRIMARY_INPUT` (`knob`|`touch`|`touchpad`, default `knob`), `CPRX_DISPLAY_FEATURES` (decimal or `0x` hex `displays[0].features` bitmask, default `10` = `0x0A` `KNOBS | HIGHFI_TOUCH`), `CPRX_KNOB_MODE` (`full`|`apple_dial`, default `full`), `CPRX_AC_HOME_MODE` (`soft_home`|`consumer`|`menu`|`request_ui`|`knob`, default `soft_home`), `CPRX_SOFT_HOME_XY`, `CPRX_HID_MT` (`1`), `CPRX_MAX_FPS` (`60`), `CPRX_RIGHT_HAND_DRIVE` (`0`), `CPRX_OEM_RETURN_TAKE_SCREEN` (`0`).
-- **Touch Resampler & Socket QoS:** `CPRX_TOUCH_RESAMPLE` (`0` = 0 ms passthrough default; `1` = 60 Hz PWL-EMA resampler opt-in), `CPRX_TOUCH_RS_LATENCY_US` (`10000`), `CPRX_TOUCH_RS_MAX_PRED_US` (`8000`), `CPRX_TOUCH_RS_PHASE_US` (`0`), `CPRX_TOUCH_COALESCE` (`1`), `CPRX_EV_AC_VO` (`1`, sets `IP_TOS=0xC0` / `IPV6_TCLASS=0xC0` + best-effort Linux `SO_PRIORITY=6`), `CPRX_EV_STOP_WAIT` (`0` = bounded 6-in-flight pipeline; `1` = strict 1-in-flight stop-and-wait fallback), `CPRX_TIMESYNC_STARTUP_MS` (`80`, clamped `40..=1000`), `CPRX_TIMESYNC_BOOST_MS` (`80`, clamped `40..=1000`), `CPRX_TIMESYNC_STEADY_MS` (`500`, clamped `100..=2000`), `CPRX_SCREEN_RCVBUF` (`0` = unlocked DRS), `CPRX_MIC_TX_SNDBUF` (`32768`).
-- **Wi-Fi / Bluetooth & AirPlay Features:** `CPRX_CHANNEL` (`6`), `CPRX_BSSID`, `CPRX_BT_MAC`, `CPRX_WIFI_IAP2` (`1`), `CPRX_IAP2_ROUTE_GUIDANCE` (`1`), `CPRX_IAP2_CALL_STATE` (`1`), `CPRX_BT_DISABLE_ON_IAP2` (`1`), `CPRX_BT_MANAGE_AGENT` (`0`), `CPRX_BT_MANAGE_DISCOVERABLE` (`0`), `CPRX_MFI_SAP_BIT26` (`1` = default bit 26 `AUDIO_AES_128_MFI_SAP_V1` set; `"0"`/`"false"` clears bit 26 in mDNS TXT & `GET /info` `features` for A/B testing).
+- **Input & Modes:** `CPRX_PRIMARY_INPUT` (`knob`|`touch`|`touchpad`, default `knob`), `CPRX_DISPLAY_FEATURES` (decimal or `0x` hex `displays[0].features` bitmask, default `10` = `0x0A` `KNOBS | HIGHFI_TOUCH`), `CPRX_SOFT_HOME_XY`, `CPRX_HID_MT` (`1`), `CPRX_MAX_FPS` (`60`), `CPRX_RIGHT_HAND_DRIVE` (`0`), `CPRX_OEM_RETURN_TAKE_SCREEN` (`0`).
+- **HID & Socket QoS:** `CPRX_TOUCH_COALESCE` (`1`), `CPRX_EV_AC_VO` (`1`, sets `IP_TOS=0xC0` / `IPV6_TCLASS=0xC0` + best-effort Linux `SO_PRIORITY=6`), `CPRX_TIMESYNC_STARTUP_MS` (`80`, clamped `40..=1000`), `CPRX_TIMESYNC_BOOST_MS` (`80`, clamped `40..=1000`), `CPRX_TIMESYNC_STEADY_MS` (`500`, clamped `100..=2000`), `CPRX_SCREEN_RCVBUF` (`0` = unlocked DRS), `CPRX_MIC_TX_SNDBUF` (`32768`).
+- **Wi-Fi / Bluetooth:** `CPRX_CHANNEL` (`6`), `CPRX_BSSID`, `CPRX_BT_MAC`, `CPRX_WIFI_IAP2` (`1`), `CPRX_IAP2_ROUTE_GUIDANCE` (`1`), `CPRX_IAP2_CALL_STATE` (`1`), `CPRX_BT_DISABLE_ON_IAP2` (`1`). (Deprecated `--bt-coex-path` is accepted as a compatibility no-op.)
 - **Fail-Closed Bench Opt-Ins:** `CPRX_BENCH_GPS` (exact `"1"` only) and `CPRX_BENCH_KEYS` (exact `"1"` only).
 
 ### 7.3 On-Disk Pairing Files (`homekit.bin` / `homekit.json` & `bt-last.txt`)

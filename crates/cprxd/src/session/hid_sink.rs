@@ -1,15 +1,14 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! HID bridge output sink, synthetic HID action pulses, and ALSA mixer edge callbacks.
+//! HID bridge output sink, queued synthetic HID action pulses, and ALSA mixer edge callbacks.
 
 use super::SharedRuntimeState;
-use crate::config::AcHomeMode;
 use crate::ipc::{CarPlayHidAction, ContinuityEvent};
 use crate::log;
 use crate::{cprx_err, cprx_life};
-use cprx_hid::descriptors::{
-    HID_AC_HOME_UUID, HID_KNOB_UUID, HID_MEDIA_UUID, HID_TELEPHONY_UUID, HID_TOUCH_UUID,
-};
+use cprx_hid::descriptors::{HID_KNOB_UUID, HID_MEDIA_UUID, HID_TELEPHONY_UUID, HID_TOUCH_UUID};
 use cprx_hid::hid_bridge::HidOutputSink;
+use cprx_hid::pulse::{HidPulseQueue, HidPulseSpec, HidPulseStep};
+use cprx_hid::touch::build_touch_tap_report;
 use cprx_hid::wake::WakeNotifier;
 use cprx_media::alsa::AlsaStreamInfo;
 use cprx_media::mixer::{AudioRingStats, MixerCallbacks};
@@ -17,7 +16,6 @@ use cprx_media::screen::ScreenCallbacks;
 use cprx_rtsp::events::ReverseEventSender;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
-use std::thread;
 use std::time::{Duration, Instant};
 
 pub(super) const HID_WARN_LOG_INTERVAL: Duration = Duration::from_secs(5);
@@ -30,7 +28,8 @@ pub(super) struct HidLogLimits {
     pub(super) suppressed_drops: u32,
 }
 
-/// Bridges `cprx-hid` 50->60 Hz PWL-EMA touch & knob outputs into the active AirPlay session.
+/// Bridges `cprx-hid` direct touch, pipelined rotary knob, and queued synthetic pulse outputs
+/// into the active AirPlay reverse event channel.
 pub struct HidBridgeSink {
     pub state: Arc<SharedRuntimeState>,
 }
@@ -73,16 +72,24 @@ impl HidOutputSink for HidBridgeSink {
         sent
     }
 
-    fn hid_ack_counter(&self) -> u32 {
-        self.state
+    fn send_pulse_step(
+        &self,
+        step: &HidPulseStep,
+        label: &'static str,
+        edge: &'static str,
+    ) -> bool {
+        let sent = self
+            .state
             .session_ctl
             .event_sender()
-            .map(|tx| tx.knob_ack_count())
-            .unwrap_or(0)
-    }
-
-    fn knob_stop_and_wait(&self) -> bool {
-        self.state.cfg.ev_stop_wait
+            .is_some_and(|tx| match step {
+                HidPulseStep::Report { uuid, payload } => tx.send_hid_report(uuid, payload),
+                HidPulseStep::Siri { action } => tx.send_request_siri(*action),
+            });
+        if !sent {
+            cprx_err!("SEND_HID_PULSE_DROP: action={label} edge={edge}");
+        }
+        sent
     }
 
     fn take_session_reset(&self) -> bool {
@@ -98,7 +105,7 @@ impl HidOutputSink for HidBridgeSink {
     }
 }
 
-/// Bridges `AudioMixerHandle` edge events (`AltAudioState`, Bose L/R split) into Continuity & LIFE logs.
+/// Bridges `AudioMixerHandle` edge events (`AltAudioState`, left/right nav split) into Continuity & LIFE logs.
 pub struct DaemonMixerCallbacks {
     pub state: Arc<SharedRuntimeState>,
 }
@@ -176,6 +183,7 @@ impl ScreenCallbacks for DaemonScreenCallbacks {
         log::emit_boot_stage("screen_first_idr", Some(&format!("{idr_bytes}B")));
         log::emit_boot_stage("first_idr", Some("screen"));
         cprx_life!("SCREEN_FIRST_IDR", "bytes={idr_bytes}");
+        self.state.cancel_iap2_defer();
         if self.state.cfg.wifi_iap2 {
             self.state.session_ctl.start_wifi_iap2();
         }
@@ -226,26 +234,6 @@ impl ScreenCallbacks for DaemonScreenCallbacks {
     }
 }
 
-fn build_touch_tap_report(multitouch: bool, down: bool, x: u16, y: u16) -> Vec<u8> {
-    if multitouch {
-        let mut out = vec![0u8; 24];
-        out[0] = 0; // slot 0
-        out[1] = u8::from(down);
-        out[2..4].copy_from_slice(&x.to_le_bytes());
-        out[4..6].copy_from_slice(&y.to_le_bytes());
-        for i in 1..4 {
-            out[i * 6] = i as u8;
-        }
-        out
-    } else {
-        let mut out = vec![0u8; 5];
-        out[0] = u8::from(down);
-        out[1..3].copy_from_slice(&x.to_le_bytes());
-        out[3..5].copy_from_slice(&y.to_le_bytes());
-        out
-    }
-}
-
 pub(crate) fn format_send_hid_detail(action: CarPlayHidAction, sent: bool) -> String {
     match action {
         CarPlayHidAction::AcHomePulse => format!("action=acHomePulse sent={sent}"),
@@ -261,11 +249,38 @@ pub(crate) fn format_send_hid_detail(action: CarPlayHidAction, sent: bool) -> St
     }
 }
 
-#[allow(clippy::too_many_lines)]
+fn enqueue_hid_pulse(pulses: &HidPulseQueue, spec: HidPulseSpec) -> bool {
+    let label = spec.label;
+    if pulses.enqueue(spec) {
+        true
+    } else {
+        cprx_err!("SEND_HID_PULSE_DROP: action={label} reason=queue_full");
+        false
+    }
+}
+
+fn enqueue_1b_hid_pulse(
+    pulses: &HidPulseQueue,
+    label: &'static str,
+    uuid: &'static str,
+    code: u8,
+) -> bool {
+    enqueue_hid_pulse(
+        pulses,
+        HidPulseSpec::hid_report(
+            label,
+            uuid,
+            vec![code],
+            vec![0x00],
+            Duration::from_millis(75),
+        ),
+    )
+}
+
 pub(super) fn dispatch_continuity_hid(
     tx: Option<ReverseEventSender>,
+    pulses: &HidPulseQueue,
     action: CarPlayHidAction,
-    ac_home_mode: AcHomeMode,
     soft_home_xy: (u16, u16),
     hid_mt: bool,
 ) -> bool {
@@ -273,148 +288,45 @@ pub(super) fn dispatch_continuity_hid(
         None => false,
         Some(tx) => match action {
             CarPlayHidAction::AcHomePulse => {
-                // Mandatory >= 100 ms pulse so wireless RTT never squashes short-Home on backboardd
-                match thread::Builder::new()
-                    .name("cprx-hid-pulse".into())
-                    .spawn(move || {
-                        match ac_home_mode {
-                            AcHomeMode::SoftHome => {
-                                // Synthetic 105 ms touch tap on the CarPlay dock Home button (works on iOS 15-26 with HIGHFI_TOUCH+KNOBS!)
-                                let down = build_touch_tap_report(
-                                    hid_mt,
-                                    true,
-                                    soft_home_xy.0,
-                                    soft_home_xy.1,
-                                );
-                                let up = build_touch_tap_report(
-                                    hid_mt,
-                                    false,
-                                    soft_home_xy.0,
-                                    soft_home_xy.1,
-                                );
-                                if !tx.send_hid_report(HID_TOUCH_UUID, &down) {
-                                    cprx_err!(
-                                        "SEND_HID_PULSE_DROP: action=acHomePulse mode=soft_home edge=down"
-                                    );
-                                    return;
-                                }
-                                thread::sleep(Duration::from_millis(105));
-                                if !tx.send_hid_report(HID_TOUCH_UUID, &up) {
-                                    cprx_err!(
-                                        "SEND_HID_PULSE_DROP: action=acHomePulse mode=soft_home edge=up"
-                                    );
-                                }
-                            }
-                            AcHomeMode::Consumer => {
-                                if !tx.send_hid_report(HID_AC_HOME_UUID, &[0x01]) {
-                                    cprx_err!(
-                                        "SEND_HID_PULSE_DROP: action=acHomePulse mode=consumer edge=down"
-                                    );
-                                    return;
-                                }
-                                thread::sleep(Duration::from_millis(110));
-                                if !tx.send_hid_report(HID_AC_HOME_UUID, &[0x00]) {
-                                    cprx_err!(
-                                        "SEND_HID_PULSE_DROP: action=acHomePulse mode=consumer edge=up"
-                                    );
-                                }
-                            }
-                            AcHomeMode::Menu => {
-                                if !tx.send_hid_report(HID_AC_HOME_UUID, &[0x02]) {
-                                    cprx_err!(
-                                        "SEND_HID_PULSE_DROP: action=acHomePulse mode=menu edge=down"
-                                    );
-                                    return;
-                                }
-                                thread::sleep(Duration::from_millis(110));
-                                if !tx.send_hid_report(HID_AC_HOME_UUID, &[0x00]) {
-                                    cprx_err!(
-                                        "SEND_HID_PULSE_DROP: action=acHomePulse mode=menu edge=up"
-                                    );
-                                }
-                            }
-                            AcHomeMode::RequestUi => {
-                                if !tx.send_request_ui("") {
-                                    cprx_err!(
-                                        "SEND_HID_PULSE_DROP: action=acHomePulse mode=request_ui"
-                                    );
-                                }
-                            }
-                            AcHomeMode::Knob => {
-                                if !tx.send_hid_report(HID_KNOB_UUID, &[0x02, 0, 0, 0]) {
-                                    cprx_err!(
-                                        "SEND_HID_PULSE_DROP: action=acHomePulse mode=knob edge=down"
-                                    );
-                                    return;
-                                }
-                                thread::sleep(Duration::from_millis(110));
-                                if !tx.send_hid_report(HID_KNOB_UUID, &[0x00, 0, 0, 0]) {
-                                    cprx_err!(
-                                        "SEND_HID_PULSE_DROP: action=acHomePulse mode=knob edge=up"
-                                    );
-                                }
-                            }
-                        }
-                    }) {
-                    Ok(_) => true,
-                    Err(e) => {
-                        cprx_err!("spawn cprx-hid-pulse failed: {e}");
-                        false
-                    }
-                }
+                // Synthetic 105 ms touch tap on the CarPlay dock Home button (works with HIGHFI_TOUCH+KNOBS).
+                let down = build_touch_tap_report(hid_mt, true, soft_home_xy.0, soft_home_xy.1);
+                let up = build_touch_tap_report(hid_mt, false, soft_home_xy.0, soft_home_xy.1);
+                enqueue_hid_pulse(
+                    pulses,
+                    HidPulseSpec::hid_report(
+                        "acHomePulse",
+                        HID_TOUCH_UUID,
+                        down,
+                        up,
+                        Duration::from_millis(105),
+                    ),
+                )
             }
             CarPlayHidAction::AcBack { pressed } => {
                 let b0 = if pressed { 0x04 } else { 0x00 };
                 tx.send_hid_report(HID_KNOB_UUID, &[b0, 0, 0, 0])
             }
-            CarPlayHidAction::SiriVoicePulse => {
-                match thread::Builder::new()
-                    .name("cprx-siri-pulse".into())
-                    .spawn(move || {
-                        if !tx.send_request_siri(2) {
-                            cprx_err!("SEND_HID_PULSE_DROP: action=siriVoicePulse edge=down");
-                            return;
-                        } // ButtonDown
-                        thread::sleep(Duration::from_millis(110));
-                        if !tx.send_request_siri(3) {
-                            cprx_err!("SEND_HID_PULSE_DROP: action=siriVoicePulse edge=up");
-                        } // ButtonUp
-                    }) {
-                    Ok(_) => true,
-                    Err(e) => {
-                        cprx_err!("spawn cprx-siri-pulse failed: {e}");
-                        false
-                    }
-                }
+            CarPlayHidAction::SiriVoicePulse => enqueue_hid_pulse(
+                pulses,
+                HidPulseSpec::siri("siriVoicePulse", Duration::from_millis(110)),
+            ),
+            CarPlayHidAction::PlayPausePulse => {
+                enqueue_1b_hid_pulse(pulses, "playPausePulse", HID_MEDIA_UUID, 0x03)
             }
-            CarPlayHidAction::PlayPausePulse => pulse_1b_hid(tx, HID_MEDIA_UUID, 0x03),
-            CarPlayHidAction::NextTrackPulse => pulse_1b_hid(tx, HID_MEDIA_UUID, 0x04),
-            CarPlayHidAction::PrevTrackPulse => pulse_1b_hid(tx, HID_MEDIA_UUID, 0x05),
-            CarPlayHidAction::CallAnswerPulse => pulse_1b_hid(tx, HID_TELEPHONY_UUID, 0x01),
-            CarPlayHidAction::CallHangupPulse => pulse_1b_hid(tx, HID_TELEPHONY_UUID, 0x03),
+            CarPlayHidAction::NextTrackPulse => {
+                enqueue_1b_hid_pulse(pulses, "nextTrackPulse", HID_MEDIA_UUID, 0x04)
+            }
+            CarPlayHidAction::PrevTrackPulse => {
+                enqueue_1b_hid_pulse(pulses, "prevTrackPulse", HID_MEDIA_UUID, 0x05)
+            }
+            CarPlayHidAction::CallAnswerPulse => {
+                enqueue_1b_hid_pulse(pulses, "callAnswerPulse", HID_TELEPHONY_UUID, 0x01)
+            }
+            CarPlayHidAction::CallHangupPulse => {
+                enqueue_1b_hid_pulse(pulses, "callHangupPulse", HID_TELEPHONY_UUID, 0x03)
+            }
         },
     };
     cprx_life!("SEND_HID", "{}", format_send_hid_detail(action, sent));
     sent
-}
-
-fn pulse_1b_hid(tx: ReverseEventSender, uuid: &'static str, code: u8) -> bool {
-    match thread::Builder::new()
-        .name("cprx-hid-1b".into())
-        .spawn(move || {
-            if !tx.send_hid_report(uuid, &[code]) {
-                cprx_err!("SEND_HID_PULSE_DROP: uuid={uuid} code=0x{code:02x} edge=down");
-                return;
-            }
-            thread::sleep(Duration::from_millis(75));
-            if !tx.send_hid_report(uuid, &[0x00]) {
-                cprx_err!("SEND_HID_PULSE_DROP: uuid={uuid} code=0x{code:02x} edge=up");
-            }
-        }) {
-        Ok(_) => true,
-        Err(e) => {
-            cprx_err!("spawn cprx-hid-1b failed: {e}");
-            false
-        }
-    }
 }

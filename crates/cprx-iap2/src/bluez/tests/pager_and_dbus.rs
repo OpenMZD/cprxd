@@ -423,8 +423,7 @@ fn spawn_rfcomm_worker_sends_iap2_detect_before_acl_connected_callback_finishes(
         wifi_passphrase: "test-passphrase".into(),
         wifi_channel: 11,
         firmware_version: "0.1.0".into(),
-        manage_agent: false,
-        manage_discoverable: false,
+        disconnect_acl_on_bootstrap: true,
         audio_output_ready: Arc::new(AtomicBool::new(true)),
     };
     let mfi: Arc<dyn cprx_mfi::MfiProvider> = Arc::new(cprx_mfi::MockMfiProvider::new(
@@ -454,11 +453,15 @@ fn spawn_rfcomm_worker_sends_iap2_detect_before_acl_connected_callback_finishes(
                     stop_cb.store(true, Ordering::SeqCst);
                 }
             }
-            dbus_impl::BtStatusEvent::RfcommClosed {
+            dbus_impl::BtStatusEvent::BtBootstrapComplete {
                 peer_mac: mac,
+                wifi_creds_sent,
+                disconnect,
                 close_reason,
                 ..
             } => {
+                assert!(!wifi_creds_sent);
+                assert!(disconnect.is_none());
                 assert!(matches!(
                     close_reason,
                     crate::rfcomm_runner::RfcommCloseReason::Stop

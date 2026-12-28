@@ -2,7 +2,7 @@
 //! Complete CLI and `CPRX_*` environment runtime configuration (`docs/IPC_V1.md` §7).
 //!
 //! Priority order (highest first):
-//! 1. CLI flags (`--run-dir`, `--control-sock`, `--hid-sock`, `--gps-sock`, `--vpu-sock`, `--bt-coex-path`,
+//! 1. CLI flags (`--run-dir`, `--control-sock`, `--hid-sock`, `--gps-sock`, `--vpu-sock`,
 //!    `--width`, `--height`, `--bose-split`, ...)
 //! 2. `CPRX_*` environment variables
 //! 3. Head-unit-agnostic Linux defaults (`/run/cprxd/{control,hid,gps}.sock`, `800x480`)
@@ -45,48 +45,6 @@ pub enum PrimaryInput {
     Knob = 3,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum KnobMode {
-    Full,
-    AppleDial,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum AcHomeMode {
-    SoftHome,
-    Consumer,
-    Menu,
-    RequestUi,
-    Knob,
-}
-
-/// Strategy for Wi-Fi/BT TDM coexistence control (`--bt-coex-path=auto|none|<path>`).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum BtCoexMode {
-    /// Auto-discover `/sys/.../wl12xx*/bt_coex_state` and also emit `RadioPriority` on `control.sock`.
-    Auto,
-    /// Never touch sysfs directly; delegate hardware coex to the host supervisor via `RadioPriority`.
-    None,
-    /// Write directly to an explicit sysfs path and also emit `RadioPriority`.
-    Explicit(PathBuf),
-}
-
-impl BtCoexMode {
-    pub fn parse(raw: &str) -> Self {
-        let trimmed = raw.trim();
-        if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("auto") {
-            Self::Auto
-        } else if trimmed.eq_ignore_ascii_case("none")
-            || trimmed.eq_ignore_ascii_case("off")
-            || trimmed.eq_ignore_ascii_case("disabled")
-        {
-            Self::None
-        } else {
-            Self::Explicit(PathBuf::from(trimmed))
-        }
-    }
-}
-
 #[derive(Clone)]
 #[allow(clippy::struct_excessive_bools)]
 pub struct EnvConfig {
@@ -95,7 +53,6 @@ pub struct EnvConfig {
     pub hid_sock: PathBuf,
     pub gps_sock: PathBuf,
     pub vpu_stream_sock: PathBuf,
-    pub bt_coex_mode: BtCoexMode,
     pub display_width: u16,
     pub display_height: u16,
     pub display_features: u32,
@@ -117,30 +74,19 @@ pub struct EnvConfig {
     pub mfi_bus: String,
     pub oem_return_take_screen: bool,
     pub ev_ac_vo: bool,
-    pub ev_stop_wait: bool,
     pub timesync_cfg: TimeSyncConfig,
-    pub touch_resample: bool,
-    pub touch_rs_latency_us: u64,
-    pub touch_rs_max_pred_us: u64,
-    pub touch_rs_phase_us: u64,
     pub touch_coalesce: bool,
     pub screen_rcvbuf: u32,
     pub mic_tx_sndbuf: u32,
-    pub advertise_aac_lc: bool,
-    pub mfi_sap_bit26: bool,
     pub bose_nav_split: bool,
     pub max_fps: u8,
     pub hid_mt: bool,
-    pub knob_mode: KnobMode,
-    pub ac_home_mode: AcHomeMode,
     pub soft_home_xy: (u16, u16),
     pub right_hand_drive: bool,
     pub wifi_iap2: bool,
     pub iap2_route_guidance: bool,
     pub iap2_call_state: bool,
     pub bt_disable_on_iap2: bool,
-    pub bt_manage_agent: bool,
-    pub bt_manage_discoverable: bool,
     pub bench_gps: bool,
     pub verbose: bool,
     pub sim_mode: bool,
@@ -160,7 +106,6 @@ impl fmt::Debug for EnvConfig {
             .field("hid_sock", &self.hid_sock)
             .field("gps_sock", &self.gps_sock)
             .field("vpu_stream_sock", &self.vpu_stream_sock)
-            .field("bt_coex_mode", &self.bt_coex_mode)
             .field("display_width", &self.display_width)
             .field("display_height", &self.display_height)
             .field("display_features", &self.display_features)
@@ -178,12 +123,7 @@ impl fmt::Debug for EnvConfig {
             .field("mfi_bus", &self.mfi_bus)
             .field("oem_return_take_screen", &self.oem_return_take_screen)
             .field("ev_ac_vo", &self.ev_ac_vo)
-            .field("touch_resample", &self.touch_resample)
-            .field("advertise_aac_lc", &self.advertise_aac_lc)
-            .field("mfi_sap_bit26", &self.mfi_sap_bit26)
             .field("bose_nav_split", &self.bose_nav_split)
-            .field("bt_manage_agent", &self.bt_manage_agent)
-            .field("bt_manage_discoverable", &self.bt_manage_discoverable)
             .field("bench_gps", &self.bench_gps)
             .field("verbose", &self.verbose)
             .field("sim_mode", &self.sim_mode)
@@ -216,12 +156,6 @@ fn parse_strict_on_off(raw: &str, flag: &str) -> Result<bool, String> {
         "0" | "false" | "no" | "off" => Ok(false),
         _ => Err(format!("invalid {flag} '{raw}' (expected on|off)")),
     }
-}
-
-/// Parses `CPRX_MFI_SAP_BIT26` (`"0"`/`"false"` clears AirPlay feature bit 26
-/// `AUDIO_AES_128_MFI_SAP_V1`; default `true` preserves bit 26).
-pub fn parse_mfi_sap_bit26(val: Option<&str>) -> bool {
-    val.map(|v| parse_bool_str(v, true)).unwrap_or(true)
 }
 
 fn parse_bool_env(name: &str, default: bool) -> bool {
@@ -308,9 +242,6 @@ impl EnvConfig {
         let vpu_stream_sock = env_var("CPRX_VPU_SOCK")
             .map(PathBuf::from)
             .unwrap_or_else(|| run_dir.join("vpu-stream.sock"));
-        let bt_coex_mode = env_var("CPRX_BT_COEX_PATH")
-            .map(|s| BtCoexMode::parse(&s))
-            .unwrap_or(BtCoexMode::Auto);
 
         let display_width = env_var("CPRX_WIDTH")
             .and_then(|s| parse_dimension(&s, MIN_WIDTH, MAX_WIDTH, "CPRX_WIDTH").ok())
@@ -326,17 +257,6 @@ impl EnvConfig {
             Some("touch") => PrimaryInput::TouchScreen,
             Some("touchpad") => PrimaryInput::Touchpad,
             _ => PrimaryInput::Knob,
-        };
-        let knob_mode = match env_var("CPRX_KNOB_MODE").as_deref() {
-            Some("apple_dial") => KnobMode::AppleDial,
-            _ => KnobMode::Full,
-        };
-        let ac_home_mode = match env_var("CPRX_AC_HOME_MODE").as_deref() {
-            Some("consumer") => AcHomeMode::Consumer,
-            Some("menu") => AcHomeMode::Menu,
-            Some("request_ui") => AcHomeMode::RequestUi,
-            Some("knob") => AcHomeMode::Knob,
-            _ => AcHomeMode::SoftHome,
         };
         let right_hand_drive = parse_bool_env("CPRX_RIGHT_HAND_DRIVE", false);
         let default_home_xy = default_soft_home_xy(display_width, display_height, right_hand_drive);
@@ -379,7 +299,6 @@ impl EnvConfig {
             hid_sock,
             gps_sock,
             vpu_stream_sock,
-            bt_coex_mode,
             display_width,
             display_height,
             display_features,
@@ -407,10 +326,6 @@ impl EnvConfig {
             mfi_bus: env_var("CPRX_MFI_BUS").unwrap_or_else(|| "/dev/i2c-2".into()),
             oem_return_take_screen: parse_bool_env("CPRX_OEM_RETURN_TAKE_SCREEN", false),
             ev_ac_vo: parse_bool_env("CPRX_EV_AC_VO", true),
-            // Default false = bounded pipelined POST /command (6 in-flight, strict TCP FIFO order)
-            // so rapid Commander rotary detents stream at hardware rate; set CPRX_EV_STOP_WAIT=1
-            // for strict 1-in-flight stop-and-wait fallback.
-            ev_stop_wait: parse_bool_env("CPRX_EV_STOP_WAIT", false),
             timesync_cfg: TimeSyncConfig {
                 startup_interval_ms: env_var("CPRX_TIMESYNC_STARTUP_MS")
                     .and_then(|s| s.parse::<u32>().ok())
@@ -424,21 +339,6 @@ impl EnvConfig {
                 ..TimeSyncConfig::default()
             }
             .sanitized(),
-            // Default false = 0 ms raw passthrough (preserving pre-Up fling flush without +12..29 ms
-            // lookback/PLL drag lag); set CPRX_TOUCH_RESAMPLE=1 to opt into 60 Hz PWL-EMA resampling.
-            touch_resample: parse_bool_env("CPRX_TOUCH_RESAMPLE", false),
-            touch_rs_latency_us: env_var("CPRX_TOUCH_RS_LATENCY_US")
-                .and_then(|s| s.parse::<u64>().ok())
-                .unwrap_or(10_000)
-                .min(25_000),
-            touch_rs_max_pred_us: env_var("CPRX_TOUCH_RS_MAX_PRED_US")
-                .and_then(|s| s.parse::<u64>().ok())
-                .unwrap_or(8_000)
-                .min(15_000),
-            touch_rs_phase_us: env_var("CPRX_TOUCH_RS_PHASE_US")
-                .and_then(|s| s.parse::<u64>().ok())
-                .unwrap_or(0)
-                .min(16_666),
             touch_coalesce: parse_bool_env("CPRX_TOUCH_COALESCE", true),
             screen_rcvbuf: env_var("CPRX_SCREEN_RCVBUF")
                 .and_then(|s| s.parse::<u32>().ok())
@@ -446,25 +346,15 @@ impl EnvConfig {
             mic_tx_sndbuf: env_var("CPRX_MIC_TX_SNDBUF")
                 .and_then(|s| s.parse::<u32>().ok())
                 .unwrap_or(32_768),
-            // Default true so iOS `mediaserverd` registers both `AudioMain` (`MainHighAudio 102`
-            // AAC-LC 44.1/48 kHz) and `AudioAlt` (`AltAudio 101` Opus) CarPlay HAL devices; set
-            // CPRX_ADVERTISE_AAC_LC=0 or `--no-advertise-aac-lc` to disable as an escape hatch.
-            advertise_aac_lc: parse_bool_env("CPRX_ADVERTISE_AAC_LC", true),
-            // Default true (bit 26 SET); `"0"`/`"false"` clears AUDIO_AES_128_MFI_SAP_V1 for A/B testing.
-            mfi_sap_bit26: parse_mfi_sap_bit26(env_var("CPRX_MFI_SAP_BIT26").as_deref()),
             bose_nav_split: parse_bool_env("CPRX_BOSE_SPLIT", false),
             max_fps,
             hid_mt: parse_bool_env("CPRX_HID_MT", true),
-            knob_mode,
-            ac_home_mode,
             soft_home_xy,
             right_hand_drive,
             wifi_iap2: parse_bool_env("CPRX_WIFI_IAP2", true),
             iap2_route_guidance: parse_bool_env("CPRX_IAP2_ROUTE_GUIDANCE", true),
             iap2_call_state: parse_bool_env("CPRX_IAP2_CALL_STATE", true),
             bt_disable_on_iap2: parse_bool_env("CPRX_BT_DISABLE_ON_IAP2", true),
-            bt_manage_agent: parse_bool_env("CPRX_BT_MANAGE_AGENT", false),
-            bt_manage_discoverable: parse_bool_env("CPRX_BT_MANAGE_DISCOVERABLE", false),
             bench_gps,
             verbose: parse_bool_env("CPRX_VERBOSE", false),
             sim_mode: false,
@@ -547,8 +437,9 @@ impl EnvConfig {
                     vpu_sock_overridden = true;
                 }
                 "--bt-coex-path" => {
-                    let v = next_val(&mut i, inline_val, "--bt-coex-path")?;
-                    self.bt_coex_mode = BtCoexMode::parse(&v);
+                    // Deprecated compatibility no-op: hardware radio coex is strictly delegated to
+                    // the host supervisor via `ContinuityEvent::RadioPriority`.
+                    let _ = next_val(&mut i, inline_val, "--bt-coex-path")?;
                 }
                 "--width" => {
                     let v = next_val(&mut i, inline_val, "--width")?;
@@ -566,13 +457,6 @@ impl EnvConfig {
                 }
                 "--no-bose-split" => {
                     self.bose_nav_split = false;
-                }
-                "--advertise-aac-lc" => {
-                    self.advertise_aac_lc =
-                        inline_val.map(|v| parse_bool_str(v, true)).unwrap_or(true);
-                }
-                "--no-advertise-aac-lc" => {
-                    self.advertise_aac_lc = false;
                 }
                 "--iface" => {
                     self.iface = next_val(&mut i, inline_val, "--iface")?;
@@ -753,46 +637,27 @@ mod tests {
     }
 
     #[test]
-    fn parse_mfi_sap_bit26_defaults_true_and_clears_on_false_or_zero() {
-        assert!(parse_mfi_sap_bit26(None));
-        assert!(parse_mfi_sap_bit26(Some("")));
-        assert!(parse_mfi_sap_bit26(Some("1")));
-        assert!(parse_mfi_sap_bit26(Some("true")));
-        assert!(parse_mfi_sap_bit26(Some("TRUE")));
-        assert!(parse_mfi_sap_bit26(Some("bogus")));
-        assert!(!parse_mfi_sap_bit26(Some("0")));
-        assert!(!parse_mfi_sap_bit26(Some("false")));
-        assert!(!parse_mfi_sap_bit26(Some("FALSE")));
-        assert!(!parse_mfi_sap_bit26(Some(" off ")));
-        assert!(EnvConfig::from_env().mfi_sap_bit26);
-    }
-
-    #[test]
     #[allow(clippy::cognitive_complexity, clippy::too_many_lines)]
-    fn cli_flags_configure_sidecar_sockets_coex_geometry_and_bose() {
+    fn cli_flags_configure_sidecar_sockets_geometry_and_split() {
         let mut cfg = EnvConfig::from_env();
         assert_eq!(cfg.run_dir, PathBuf::from("/run/cprxd"));
         assert_eq!(cfg.control_sock, PathBuf::from("/run/cprxd/control.sock"));
         assert_eq!(cfg.hid_sock, PathBuf::from("/run/cprxd/hid.sock"));
         assert_eq!(cfg.gps_sock, PathBuf::from("/run/cprxd/gps.sock"));
         assert!(!cfg.bose_nav_split);
-        assert!(cfg.advertise_aac_lc);
-        assert!(!cfg.touch_resample);
-        assert_eq!(cfg.bt_coex_mode, BtCoexMode::Auto);
         assert_eq!((cfg.display_width, cfg.display_height), (800, 480));
         assert_eq!(cfg.display_features, 10);
 
         let args: Vec<String> = [
             "--run-dir",
             "/tmp/test-cprxd",
-            "--vpu-sock=/run/mzd/vpu-stream.sock",
+            "--vpu-sock=/run/host/vpu-stream.sock",
             "--bt-coex-path=none",
             "--width",
             "1280",
             "--height=720",
             "--channel=11",
             "--bose-split",
-            "--advertise-aac-lc",
         ]
         .iter()
         .map(|s| s.to_string())
@@ -808,34 +673,17 @@ mod tests {
         assert_eq!(cfg.gps_sock, PathBuf::from("/tmp/test-cprxd/gps.sock"));
         assert_eq!(
             cfg.vpu_stream_sock,
-            PathBuf::from("/run/mzd/vpu-stream.sock")
+            PathBuf::from("/run/host/vpu-stream.sock")
         );
-        assert_eq!(cfg.bt_coex_mode, BtCoexMode::None);
         assert_eq!((cfg.display_width, cfg.display_height), (1280, 720));
         assert_eq!(cfg.channel, 11);
         assert!(cfg.bose_nav_split);
-        assert!(cfg.advertise_aac_lc);
 
-        cfg.apply_cli_args(&["--no-advertise-aac-lc".into()])
-            .unwrap();
-        assert!(!cfg.advertise_aac_lc);
-        cfg.apply_cli_args(&["--advertise-aac-lc=1".into()])
-            .unwrap();
-        assert!(cfg.advertise_aac_lc);
-        cfg.apply_cli_args(&["--advertise-aac-lc=0".into()])
-            .unwrap();
-        assert!(!cfg.advertise_aac_lc);
         cfg.apply_cli_args(&["--gps-sock=/tmp/custom-gps.sock".into()])
             .unwrap();
         assert_eq!(cfg.gps_sock, PathBuf::from("/tmp/custom-gps.sock"));
 
-        // Explicit sysfs path and fail-closed unknown/legacy/out-of-range checks
-        assert_eq!(
-            BtCoexMode::parse("/sys/bus/platform/devices/wl12xx/bt_coex_state"),
-            BtCoexMode::Explicit(PathBuf::from(
-                "/sys/bus/platform/devices/wl12xx/bt_coex_state"
-            ))
-        );
+        // Fail-closed unknown, legacy, and out-of-range CLI checks
         assert!(
             cfg.apply_cli_args(&["--width".into(), "100".into()])
                 .is_err()
@@ -855,7 +703,7 @@ mod tests {
         );
         assert!(cfg.apply_cli_args(&["--bogus-flag".into()]).is_err());
 
-        // Wave 13 CLI flags: --bt-lib-dir, --mfi-cert-cache, and --homekit sibling derivation
+        // Persistent store CLI flags: --bt-lib-dir, --mfi-cert-cache, and --homekit sibling derivation
         let mut cfg2 = EnvConfig::from_env();
         cfg2.apply_cli_args(&[
             "--homekit".into(),
@@ -878,10 +726,6 @@ mod tests {
             cfg2.mfi_cert_cache,
             Some(PathBuf::from("/tmp/custom-mfi.bin"))
         );
-        // Verify mfi_sap_bit26 remains default true (iOS 15.8.8 requires Bit 26!)
-        // and ev_stop_wait defaults to false (bounded pipelined POST /command).
-        assert!(cfg2.mfi_sap_bit26);
-        assert!(!cfg2.ev_stop_wait);
         assert!(!cfg2.sim_mode);
         assert_eq!(cfg2.sim_script, None);
         assert!(!cfg2.sim_auto_attach);

@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Bluetooth iAP2 RFCOMM session worker and zero-D-Bus direct-RFCOMM fast-connect paths.
 
+use super::POST_WIFI_DISCONNECT_WAIT;
+use super::disconnect::disconnect_peer_sync_cached;
 use super::shared::{ActiveRfcommGuard, BluezShared, BtStatusEvent};
 use super::should_persist_bt_last;
 use crate::bt_cache::{is_read_only_fs_err, parse_mac, write_bt_last};
@@ -107,15 +109,33 @@ pub(super) fn spawn_rfcomm_worker(
                     out
                 }
             };
-            drop(_active_guard);
             // `run_rfcomm_session_with_readiness` has already closed `fd` via FdGuard.
-            shared_t.emit(BtStatusEvent::RfcommClosed {
+            // Tear down the peer BR/EDR ACL sequentially on this worker thread after sending Wi-Fi
+            // credentials so `LMP_DETACH` completes cleanly before `active_rfcomm` drops or the
+            // host switches 2.4 GHz radio priority to Wi-Fi.
+            let disconnect = if wifi_creds_sent
+                && shared_t.cfg.disconnect_acl_on_bootstrap
+                && !shared_t.stop.load(Ordering::Relaxed)
+                && !shared_t.wifi_carplay_active.load(Ordering::Relaxed)
+                && parse_mac(&peer_mac).is_some_and(|m| m != [0u8; 6])
+            {
+                Some(disconnect_peer_sync_cached(
+                    &shared_t,
+                    &peer_mac,
+                    POST_WIFI_DISCONNECT_WAIT,
+                ))
+            } else {
+                None
+            };
+            shared_t.emit(BtStatusEvent::BtBootstrapComplete {
                 peer_mac,
                 wifi_creds_sent,
+                disconnect,
                 close_reason: outcome.close_reason,
                 elapsed_ms: outcome.elapsed_ms,
                 unacked: outcome.unacked,
             });
+            drop(_active_guard);
         })
     {
         // SAFETY: `fd` is an open, exclusively owned RFCOMM descriptor that was not transferred

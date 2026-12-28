@@ -4,7 +4,6 @@
 use super::{EventCommandKind, EventPriority, OutboundCommand};
 use crate::bplist::Plist;
 use crate::rtsp_wire::SessionStopSignal;
-use cprx_hid::wake::WakeNotifier;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -26,15 +25,10 @@ pub struct ReverseEventSender {
     knob_acks: Arc<AtomicU32>,
     coalesced_touch: Arc<AtomicU32>,
     queued_count: Arc<AtomicU32>,
-    hid_ack_wake: Option<Arc<WakeNotifier>>,
 }
 
 impl ReverseEventSender {
     pub fn new() -> Self {
-        Self::new_with_wake(None)
-    }
-
-    pub fn new_with_wake(hid_ack_wake: Option<Arc<WakeNotifier>>) -> Self {
         Self {
             inner: Arc::new((
                 Mutex::new(EventQueueState {
@@ -50,7 +44,6 @@ impl ReverseEventSender {
             knob_acks: Arc::new(AtomicU32::new(0)),
             coalesced_touch: Arc::new(AtomicU32::new(0)),
             queued_count: Arc::new(AtomicU32::new(0)),
-            hid_ack_wake,
         }
     }
 
@@ -68,23 +61,14 @@ impl ReverseEventSender {
         self.queued_count.load(Ordering::Acquire)
     }
 
-    pub(super) fn record_ack(&self, kind: EventCommandKind, ev_stop_wait: bool) {
+    pub(super) fn record_ack(&self, kind: EventCommandKind) {
         match kind {
             EventCommandKind::Knob => {
                 self.hid_acks.fetch_add(1, Ordering::Release);
                 self.knob_acks.fetch_add(1, Ordering::Release);
-                if ev_stop_wait && let Some(ref w) = self.hid_ack_wake {
-                    w.signal();
-                }
             }
-            EventCommandKind::Touch => {
+            EventCommandKind::Touch | EventCommandKind::OtherHid => {
                 self.hid_acks.fetch_add(1, Ordering::Release);
-            }
-            EventCommandKind::OtherHid => {
-                self.hid_acks.fetch_add(1, Ordering::Release);
-                if let Some(ref w) = self.hid_ack_wake {
-                    w.signal();
-                }
             }
             EventCommandKind::ControlOrIap2 => {}
         }
@@ -98,8 +82,7 @@ impl ReverseEventSender {
         self.hid_acks.load(Ordering::Acquire)
     }
 
-    /// Returns monotonic count of acknowledged outbound rotary **knob** HID reports strictly
-    /// isolated from touch ACKs (used when `CPRX_EV_STOP_WAIT=1` stop-and-wait fallback is active).
+    /// Returns monotonic count of acknowledged outbound rotary knob HID reports.
     pub fn knob_ack_count(&self) -> u32 {
         self.knob_acks.load(Ordering::Acquire)
     }
@@ -190,9 +173,7 @@ impl ReverseEventSender {
         )
     }
 
-    /// Queues a rotary Commander knob `hidSendReport` onto the open reverse event channel,
-    /// tracking its `200 OK` ACK separately in [`Self::knob_ack_count`] so touch ACKs never
-    /// prematurely complete a knob report in stop-and-wait mode.
+    /// Queues a rotary Commander knob `hidSendReport` onto the open reverse event channel.
     #[must_use]
     pub fn send_knob_hid_report(&self, uuid: &str, report: &[u8]) -> bool {
         self.send_command_inner(

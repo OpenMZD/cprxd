@@ -46,6 +46,15 @@ pub const AUDIO_RX_ERR_LOG_INTERVAL: Duration = Duration::from_secs(5);
 pub(super) const AEC_ACTIVATE_RETRY_WINDOW: Duration = Duration::from_millis(60);
 pub(super) const AEC_ACTIVATE_RETRY_POLL: Duration = Duration::from_millis(3);
 
+/// Structured diagnostic/lifecycle event emitted by RTP audio downlink and uplink workers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RtpAudioEvent {
+    /// Normal audio lifecycle milestone (`CARPLAY_AUDIO_RX_ACTIVE`, `CARPLAY_MIC_TX_ACTIVE`, etc.).
+    Life { tag: &'static str, detail: String },
+    /// Always-on failure or rate-limited warning diagnostic (`AUDIO_RX_ERR`, `CARPLAY_MIC_TX_ERR`, etc.).
+    Error(String),
+}
+
 /// Per-category rate limiter for RTP audio RX decrypt/decode errors so malformed or
 /// wrong-key packets fail loudly without spamming stderr at 50 Hz.
 #[derive(Debug, Clone)]
@@ -224,11 +233,11 @@ fn bind_optional_ctrl_socket(cfg: &RtpAudioStreamConfig) -> io::Result<BoundCtrl
     })
 }
 
-fn try_clone_uplink_sock<FLog: Fn(&str)>(
+fn try_clone_uplink_sock<FEvent: Fn(RtpAudioEvent)>(
     sock: &UdpSocket,
     sock_is_v6: bool,
     cfg: &RtpAudioStreamConfig,
-    log_cb: &FLog,
+    event_cb: &FEvent,
 ) -> Option<UdpSocket> {
     // Clone the exact SETUP `dataPort` UDP socket for duplex uplink Mic TX so source port matches
     // the advertised AirPlay `dataPort` (strict iOS 18/26 source-port check + 1 fewer FD).
@@ -241,9 +250,9 @@ fn try_clone_uplink_sock<FLog: Fn(&str)>(
     match sock.try_clone() {
         Ok(s) => Some(s),
         Err(e) => {
-            log_cb(&format!(
+            event_cb(RtpAudioEvent::Error(format!(
                 "CARPLAY_MIC_TX_WARN: UDP data socket clone failed ({e}); binding separate uplink socket"
-            ));
+            )));
             None
         }
     }
@@ -252,13 +261,13 @@ fn try_clone_uplink_sock<FLog: Fn(&str)>(
 /// Spawns an AirPlay RTP Audio UDP receiver (+ optional RTCP `controlPort` multiplexed in the
 /// same RX thread + duplex uplink mic transmitter when `cfg.input`).
 /// Returns `(RtpAudioPorts, RtpAudioStreamHandle)`.
-pub fn spawn_rtp_audio_stream<FLog>(
+pub fn spawn_rtp_audio_stream<FEvent>(
     cfg: RtpAudioStreamConfig,
     mixer: AudioMixerHandle,
-    on_log: FLog,
+    on_event: FEvent,
 ) -> io::Result<(RtpAudioPorts, RtpAudioStreamHandle)>
 where
-    FLog: Fn(&str) + Send + Sync + 'static,
+    FEvent: Fn(RtpAudioEvent) + Send + Sync + 'static,
 {
     let spec = AudioFormatSpec::from_airplay_mask(cfg.audio_format).ok_or_else(|| {
         io::Error::new(
@@ -273,8 +282,8 @@ where
     sock.set_read_timeout(Some(Duration::from_millis(50)))?;
 
     let ctrl = bind_optional_ctrl_socket(&cfg)?;
-    let log_cb = Arc::new(on_log);
-    let mic_tx_sock = try_clone_uplink_sock(&sock, sock_is_v6, &cfg, &*log_cb);
+    let event_cb = Arc::new(on_event);
+    let mic_tx_sock = try_clone_uplink_sock(&sock, sock_is_v6, &cfg, &*event_cb);
 
     let (lane, _is_voice) = classify_stream_lane(cfg.stream_type, cfg.input, &cfg.audio_type);
     let keys = derive_data_stream_keys(&cfg.shared_secret, cfg.stream_connection_id);
@@ -306,7 +315,7 @@ where
         closed_notified: Arc::clone(&closed_notified),
         stats: Arc::clone(&stats),
         mixer: mixer.clone(),
-        log: Arc::clone(&log_cb),
+        on_event: Arc::clone(&event_cb),
     };
     if let Err(e) = thread::Builder::new()
         .name(format!("cprx-aud-rx-{stype}"))
@@ -322,7 +331,7 @@ where
         && let Some(peer_port) = cfg.peer_data_port
         && peer_port > 0
     {
-        let log_tx = Arc::clone(&log_cb);
+        let event_tx = Arc::clone(&event_cb);
         let peer_addr = resolve_peer_udp_addr(
             cfg.peer_ip,
             cfg.peer_scope_id,
@@ -344,11 +353,11 @@ where
         };
         if let Err(e) = thread::Builder::new()
             .name("cprx-mic-tx".into())
-            .spawn(move || run_uplink_mic_tx(tx_params, &*log_tx))
+            .spawn(move || run_uplink_mic_tx(tx_params, &*event_tx))
         {
-            log_cb(&format!(
+            event_cb(RtpAudioEvent::Error(format!(
                 "CARPLAY_MIC_TX_ERR: failed to spawn cprx-mic-tx thread: {e}"
-            ));
+            )));
         }
     }
 

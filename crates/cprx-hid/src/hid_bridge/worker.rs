@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! 60 Hz PLL-locked Unix `SOCK_DGRAM` HID bridge worker thread.
+//! Event-driven Unix `SOCK_DGRAM` HID bridge and synthetic pulse scheduler worker thread.
 
-use super::{HidDatagram, HidOutputSink, bind_unix_dgram_safe, mono_us, parse_hid_datagram_bounds};
+use super::{HidDatagram, HidOutputSink, bind_unix_dgram_safe, parse_hid_datagram_bounds};
 use crate::knob::{KnobButtons, KnobCoalescer};
-use crate::pll::VideoFramePll;
-use crate::resampler::{TouchContact, TouchResampler, TouchResamplerConfig};
+use crate::pulse::HidPulseQueue;
+use crate::touch::{TouchConfig, TouchContact, TouchTracker};
 use crate::wake::WakeNotifier;
 use std::fs;
 use std::io;
@@ -15,16 +15,17 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
+use std::time::Instant;
 
 fn configure_hid_thread_priority() {
     #[cfg(target_os = "linux")]
     // SAFETY: `setpriority(PRIO_PROCESS, 0, -10)` and `prctl(PR_SET_TIMERSLACK, 50_000, ...)`
     // affect only the calling thread's scheduling priority and timer slack.
     unsafe {
-        // Match `cprx-screen` / `cprx-events` priority so touch & rotary HID datagrams are never
-        // preempted by background tasks on dual-core CPUs.
+        // Match `cprx-screen` / `cprx-events` priority so touch, rotary, and synthetic HID
+        // events are never preempted by background tasks on dual-core CPUs.
         libc::setpriority(libc::PRIO_PROCESS, 0, -10);
-        // Tighten Linux timer slack to 50 us for crisp 60 Hz touch resampler pacing.
+        // Tighten Linux timer slack to 50 us for crisp synthetic pulse release timing.
         libc::prctl(libc::PR_SET_TIMERSLACK, 50_000, 0, 0, 0);
     }
 }
@@ -32,16 +33,12 @@ fn configure_hid_thread_priority() {
 struct HidWorker<S: HidOutputSink> {
     sock: UnixDatagram,
     sock_path: PathBuf,
-    rs_cfg: TouchResamplerConfig,
-    phase_us: u64,
-    pll: Arc<VideoFramePll>,
+    touch_cfg: TouchConfig,
+    pulses: Arc<HidPulseQueue>,
     sink: S,
     stop: Arc<AtomicBool>,
-    knob_stop_and_wait: bool,
-    resampler: TouchResampler,
+    touch: TouchTracker,
     knob: KnobCoalescer,
-    last_ack: u32,
-    next_tick: Option<u64>,
     wake: Option<Arc<WakeNotifier>>,
     buf: [u8; 256],
 }
@@ -50,76 +47,52 @@ impl<S: HidOutputSink> HidWorker<S> {
     fn new(
         sock: UnixDatagram,
         sock_path: PathBuf,
-        rs_cfg: TouchResamplerConfig,
-        phase_us: u64,
-        pll: Arc<VideoFramePll>,
+        touch_cfg: TouchConfig,
+        pulses: Arc<HidPulseQueue>,
         sink: S,
         stop: Arc<AtomicBool>,
     ) -> Self {
-        let knob_stop_and_wait = sink.knob_stop_and_wait();
-        let last_ack = sink.hid_ack_counter();
         let wake = sink.wake_notifier();
         Self {
             sock,
             sock_path,
-            rs_cfg,
-            phase_us,
-            pll,
+            touch_cfg,
+            pulses,
             sink,
             stop,
-            knob_stop_and_wait,
-            resampler: TouchResampler::new(rs_cfg),
+            touch: TouchTracker::new(touch_cfg),
             knob: KnobCoalescer::new(),
-            last_ack,
-            next_tick: None,
             wake,
             buf: [0u8; 256],
         }
     }
 
-    fn process_pending_reset_and_acks(&mut self) {
-        // Drain wake fd strictly BEFORE checking session_reset and hid_ack_counter so
-        // any signal arriving concurrently leaves wake fd readable (zero lost wakeups).
+    fn process_pending_reset(&mut self) {
+        // Drain wake fd strictly BEFORE checking session_reset and pulse deadlines so any
+        // concurrent enqueue or reset leaves wake fd readable (zero lost wakeups).
         if let Some(ref w) = self.wake {
             w.drain();
         }
         if self.sink.take_session_reset() {
-            self.resampler.reset();
+            self.touch.reset();
             self.knob.reset();
-            self.next_tick = None;
-            self.last_ack = self.sink.hid_ack_counter();
-        }
-        if self.knob_stop_and_wait {
-            let cur_ack = self.sink.hid_ack_counter();
-            if cur_ack != self.last_ack {
-                self.last_ack = cur_ack;
-                let g = self.knob.session_gen();
-                if let Some(rep) = self.knob.on_ack(g)
-                    && !self.sink.send_knob_report(&rep)
-                {
-                    self.knob.on_send_failed();
-                }
-            }
+            self.pulses.reset();
         }
     }
 
-    fn poll_timeout_us(&self, now: u64) -> u64 {
-        // With an eventfd/pipe WakeNotifier, block with a long safety-net timeout when
-        // no 60 Hz touch tick is scheduled (0 idle/ACK polling wakeups; <0.2 ms ACK wake).
-        // Legacy mock sinks without a WakeNotifier fall back to 2 ms inflight / 20 ms idle.
+    fn poll_timeout_us(&self, now: Instant) -> u64 {
         let base_timeout_us: u64 = if self.wake.is_some() {
-            if self.knob.is_inflight() {
-                500_000
-            } else {
-                1_000_000
-            }
-        } else if self.knob.is_inflight() {
-            2_000
+            1_000_000
         } else {
             20_000
         };
-        match self.next_tick {
-            Some(t) => t.saturating_sub(now).min(base_timeout_us),
+        match self.pulses.next_deadline(now) {
+            Some(deadline) => {
+                let rem_us = deadline.saturating_duration_since(now).as_micros();
+                u64::try_from(rem_us)
+                    .unwrap_or(base_timeout_us)
+                    .min(base_timeout_us)
+            }
             None => base_timeout_us,
         }
     }
@@ -149,45 +122,25 @@ impl<S: HidOutputSink> HidWorker<S> {
         }
         #[cfg(not(target_os = "linux"))]
         {
-            let timeout_ms = timeout_us.div_ceil(1_000) as libc::c_int;
+            let timeout_ms = timeout_us.div_ceil(1_000).min(libc::c_int::MAX as u64) as libc::c_int;
             // SAFETY: `pfds` has `nfds` (`1` or `2`) valid entries for `poll(2)`.
             let _ = unsafe { libc::poll(pfds.as_mut_ptr(), nfds, timeout_ms) };
         }
     }
 
-    fn handle_touch(&mut self, contacts: &[TouchContact], rx_us: u64) {
-        let mut send_failed = false;
-        for rep in self.resampler.feed(contacts, rx_us) {
+    fn handle_touch(&mut self, contacts: &[TouchContact]) {
+        for rep in self.touch.feed(contacts) {
             if !self.sink.send_touch_report(&rep) {
-                send_failed = true;
                 break;
             }
-        }
-        if !send_failed && self.resampler.any_streaming(rx_us) {
-            if self.next_tick.is_none() {
-                self.next_tick = Some(self.pll.next_tick_us(rx_us, 2_000, self.phase_us));
-            }
-        } else {
-            self.next_tick = None;
         }
     }
 
     fn handle_knob(&mut self, buttons: KnobButtons, wheel: i8) {
-        if self.knob_stop_and_wait {
-            if let Some(rep) = self.knob.feed(buttons, wheel) {
-                // Snapshot knob ACK counter before queueing so a stale ACK
-                // cannot prematurely complete this newly dispatched report.
-                self.last_ack = self.sink.hid_ack_counter();
-                if !self.sink.send_knob_report(&rep) {
-                    self.knob.on_send_failed();
-                }
-            }
-        } else {
-            for rep in self.knob.feed_pipelined(buttons, wheel) {
-                if !self.sink.send_knob_report(&rep) {
-                    self.knob.on_send_failed();
-                    break;
-                }
+        for rep in self.knob.feed(buttons, wheel) {
+            if !self.sink.send_knob_report(&rep) {
+                self.knob.on_send_failed();
+                break;
             }
         }
     }
@@ -195,51 +148,47 @@ impl<S: HidOutputSink> HidWorker<S> {
     fn drain_datagrams(&mut self) {
         // Drain all queued Unix SOCK_DGRAM HID datagrams immediately (< 50 us edge latency).
         while let Ok(n) = self.sock.recv(&mut self.buf) {
-            let rx_us = mono_us();
             let parsed = std::str::from_utf8(&self.buf[..n]).ok().and_then(|s| {
-                parse_hid_datagram_bounds(s, self.rs_cfg.display_width, self.rs_cfg.display_height)
+                parse_hid_datagram_bounds(
+                    s,
+                    self.touch_cfg.display_width,
+                    self.touch_cfg.display_height,
+                )
             });
             let Some(msg) = parsed else {
                 self.sink.on_parse_error(&self.buf[..n]);
                 continue;
             };
             match msg {
-                HidDatagram::Touch(contacts) => self.handle_touch(&contacts, rx_us),
+                HidDatagram::Touch(contacts) => self.handle_touch(&contacts),
                 HidDatagram::Knob { buttons, wheel } => self.handle_knob(buttons, wheel),
             }
         }
     }
 
-    fn maybe_run_tick(&mut self) {
-        let tick_now = mono_us();
-        if let Some(t) = self.next_tick
-            && tick_now >= t
-        {
-            let mut keep_ticking = true;
-            if let Some(rep) = self.resampler.tick(tick_now)
-                && !self.sink.send_touch_report(&rep)
-            {
-                keep_ticking = false;
-            }
-            if keep_ticking && self.resampler.any_streaming(tick_now) {
-                self.next_tick = Some(self.pll.next_tick_us(tick_now, 2_000, self.phase_us));
-            } else {
-                self.next_tick = None;
-            }
-        }
+    fn tick_pulses(&self) {
+        let sink = &self.sink;
+        self.pulses.tick(Instant::now(), |step, label, edge| {
+            sink.send_pulse_step(step, label, edge)
+        });
     }
 
     fn run(mut self) {
         configure_hid_thread_priority();
         while !self.stop.load(Ordering::Acquire) {
-            self.process_pending_reset_and_acks();
+            self.process_pending_reset();
             if self.stop.load(Ordering::Acquire) {
                 break;
             }
-            let timeout_us = self.poll_timeout_us(mono_us());
+            self.tick_pulses();
+            let timeout_us = self.poll_timeout_us(Instant::now());
             self.poll_wait(timeout_us);
+            if self.stop.load(Ordering::Acquire) {
+                break;
+            }
+            self.process_pending_reset();
             self.drain_datagrams();
-            self.maybe_run_tick();
+            self.tick_pulses();
         }
         if fs::symlink_metadata(&self.sock_path).is_ok_and(|m| m.file_type().is_socket()) {
             let _ = fs::remove_file(&self.sock_path);
@@ -247,24 +196,21 @@ impl<S: HidOutputSink> HidWorker<S> {
     }
 }
 
-/// Spawns the Unix `SOCK_DGRAM` HID bridge (`unix_path`, mode `0660`, symlink-safe) with the
-/// 50->60 Hz PLL-locked PWL-EMA touch resampler and rotary knob coalescer.
+/// Spawns the Unix `SOCK_DGRAM` HID bridge (`unix_path`, mode `0660`, symlink-safe) servicing
+/// direct multi-touch passthrough, pipelined rotary knob input, and ordered synthetic HID pulses.
 pub fn spawn_hid_bridge<S: HidOutputSink>(
     unix_path: &Path,
-    rs_cfg: TouchResamplerConfig,
-    phase_us: u64,
-    pll: Arc<VideoFramePll>,
+    touch_cfg: TouchConfig,
+    pulses: Arc<HidPulseQueue>,
     sink: S,
     stop: Arc<AtomicBool>,
-) -> io::Result<()> {
+) -> io::Result<thread::JoinHandle<()>> {
     let sock = bind_unix_dgram_safe(unix_path)?;
     let sock_path = unix_path.to_path_buf();
 
     thread::Builder::new()
         .name("cprx-hid-dgram".into())
         .spawn(move || {
-            HidWorker::new(sock, sock_path, rs_cfg, phase_us, pll, sink, stop).run();
-        })?;
-
-    Ok(())
+            HidWorker::new(sock, sock_path, touch_cfg, pulses, sink, stop).run();
+        })
 }

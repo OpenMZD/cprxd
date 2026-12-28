@@ -4,7 +4,7 @@
 use super::wire::{RtpPacketHeader, encrypt_rtp_packet, mono_ms};
 use super::{
     AEC_ACTIVATE_RETRY_POLL, AEC_ACTIVATE_RETRY_WINDOW, AUDIO_RX_ERR_LOG_INTERVAL,
-    AudioRxErrLimiter, L16_MAX_UPLINK_FRAMES, MIC_MAX_FRAME_AGE_MS,
+    AudioRxErrLimiter, L16_MAX_UPLINK_FRAMES, MIC_MAX_FRAME_AGE_MS, RtpAudioEvent,
 };
 use crate::aec::{AecRefConsumerGuard, AecRefRing, TelephonyAec};
 use crate::codecs::{AudioCodecKind, AudioFormatSpec, UplinkEncoder, downsample_48k_to_mono};
@@ -64,7 +64,7 @@ fn prepare_uplink_socket(
     cloned_sock: Option<UdpSocket>,
     peer_addr: SocketAddr,
     mic_tx_sndbuf: u32,
-    on_log: &dyn Fn(&str),
+    on_event: &dyn Fn(RtpAudioEvent),
 ) -> Option<UdpSocket> {
     let sock = match cloned_sock {
         Some(s) => s,
@@ -77,7 +77,7 @@ fn prepare_uplink_socket(
             match UdpSocket::bind(bind_addr) {
                 Ok(s) => s,
                 Err(_) => {
-                    on_log("mic tx UDP bind failed");
+                    on_event(RtpAudioEvent::Error("mic tx UDP bind failed".into()));
                     return None;
                 }
             }
@@ -142,15 +142,15 @@ struct CaptureSource {
 
 #[cfg(target_os = "linux")]
 impl CaptureSource {
-    fn open(alsa_dev: &str, on_log: &dyn Fn(&str)) -> Self {
+    fn open(alsa_dev: &str, on_event: &dyn Fn(RtpAudioEvent)) -> Self {
         let (card, dev) = crate::alsa::parse_alsa_card_dev(alsa_dev);
         let pcm =
             match crate::alsa::linux::KernelAlsaPcm::open_capture(card, dev, 48_000, 2, 480, 4) {
                 Ok(p) => Some(p),
                 Err(e) => {
-                    on_log(&format!(
+                    on_event(RtpAudioEvent::Error(format!(
                         "ALSA capture hw:{card},{dev} open failed ({e}); transmitting silence"
-                    ));
+                    )));
                     None
                 }
             };
@@ -160,7 +160,7 @@ impl CaptureSource {
         }
     }
 
-    fn read_chunk(&mut self, raw_cap: &mut Vec<i16>, on_log: &dyn Fn(&str)) -> u16 {
+    fn read_chunk(&mut self, raw_cap: &mut Vec<i16>, on_event: &dyn Fn(RtpAudioEvent)) -> u16 {
         if let Some(ref mut p) = self.pcm {
             let need = p.period_frames.min(480) * usize::from(p.channels);
             if raw_cap.len() != need {
@@ -168,9 +168,9 @@ impl CaptureSource {
             }
             if let Err(e) = p.read_interleaved(raw_cap) {
                 if let Some(suppressed) = self.err_lim.record(Instant::now()) {
-                    on_log(&format!(
+                    on_event(RtpAudioEvent::Error(format!(
                         "CARPLAY_MIC_CAP_ERR: err={e} suppressed={suppressed}"
-                    ));
+                    )));
                 }
                 raw_cap.fill(0);
                 thread::sleep(Duration::from_millis(10));
@@ -190,11 +190,11 @@ struct CaptureSource;
 
 #[cfg(not(target_os = "linux"))]
 impl CaptureSource {
-    fn open(_alsa_dev: &str, _on_log: &dyn Fn(&str)) -> Self {
+    fn open(_alsa_dev: &str, _on_event: &dyn Fn(RtpAudioEvent)) -> Self {
         Self
     }
 
-    fn read_chunk(&mut self, raw_cap: &mut Vec<i16>, _on_log: &dyn Fn(&str)) -> u16 {
+    fn read_chunk(&mut self, raw_cap: &mut Vec<i16>, _on_event: &dyn Fn(RtpAudioEvent)) -> u16 {
         raw_cap.resize(480 * 2, 0);
         raw_cap.fill(0);
         thread::sleep(Duration::from_millis(10));
@@ -224,7 +224,7 @@ impl UplinkTxState {
         mono_acc: &mut Vec<i16>,
         acc_started_ms: &mut Option<u64>,
         aec_active: bool,
-        on_log: &dyn Fn(&str),
+        on_event: &dyn Fn(RtpAudioEvent),
     ) {
         while mono_acc.len() >= self.target_pkt_frames {
             let frame: Vec<i16> = mono_acc.drain(..self.target_pkt_frames).collect();
@@ -262,21 +262,24 @@ impl UplinkTxState {
                     )
                     && let Some(suppressed) = self.tx_err_lim.record(Instant::now())
                 {
-                    on_log(&format!(
+                    on_event(RtpAudioEvent::Error(format!(
                         "CARPLAY_MIC_TX_ERR: send_to peer={} err={e} suppressed={suppressed}",
                         self.peer_addr
-                    ));
+                    )));
                 }
                 if self.first_pkt {
-                    on_log(&format!(
-                        "CARPLAY_MIC_TX_ACTIVE: codec={:?} rate={} spf={} aec={} peer={} wire_bytes={}",
-                        self.spec.codec,
-                        self.spec.sample_rate,
-                        self.target_pkt_frames,
-                        if aec_active { "on" } else { "off" },
-                        self.peer_addr,
-                        self.rtp_wire.len()
-                    ));
+                    on_event(RtpAudioEvent::Life {
+                        tag: "CARPLAY_MIC_TX_ACTIVE",
+                        detail: format!(
+                            "codec={:?} rate={} spf={} aec={} peer={} wire_bytes={}",
+                            self.spec.codec,
+                            self.spec.sample_rate,
+                            self.target_pkt_frames,
+                            if aec_active { "on" } else { "off" },
+                            self.peer_addr,
+                            self.rtp_wire.len()
+                        ),
+                    });
                 }
                 self.first_pkt = false;
                 self.seq = self.seq.wrapping_add(1);
@@ -287,18 +290,18 @@ impl UplinkTxState {
     }
 }
 
-pub(super) fn run_uplink_mic_tx(params: UplinkMicParams, on_log: &dyn Fn(&str)) {
+pub(super) fn run_uplink_mic_tx(params: UplinkMicParams, on_event: &dyn Fn(RtpAudioEvent)) {
     let Some(sock) = prepare_uplink_socket(
         params.cloned_sock,
         params.peer_addr,
         params.mic_tx_sndbuf,
-        on_log,
+        on_event,
     ) else {
         return;
     };
 
     let Ok(encoder) = UplinkEncoder::new(params.spec, params.spf) else {
-        on_log("mic tx encoder init failed");
+        on_event(RtpAudioEvent::Error("mic tx encoder init failed".into()));
         return;
     };
 
@@ -322,7 +325,7 @@ pub(super) fn run_uplink_mic_tx(params: UplinkMicParams, on_log: &dyn Fn(&str)) 
         return;
     }
 
-    let mut cap_src = CaptureSource::open(&params.alsa_dev, on_log);
+    let mut cap_src = CaptureSource::open(&params.alsa_dev, on_event);
     let target_pkt_frames: usize = match params.spec.codec {
         AudioCodecKind::Opus => {
             if params.spf > 0 {
@@ -355,7 +358,7 @@ pub(super) fn run_uplink_mic_tx(params: UplinkMicParams, on_log: &dyn Fn(&str)) 
 
     while !params.stop.load(Ordering::Relaxed) {
         let now_ms = mono_ms();
-        let cap_ch = cap_src.read_chunk(&mut raw_cap, on_log);
+        let cap_ch = cap_src.read_chunk(&mut raw_cap, on_event);
         if acc_started_ms.is_none() {
             acc_started_ms = Some(now_ms);
         }
@@ -372,10 +375,13 @@ pub(super) fn run_uplink_mic_tx(params: UplinkMicParams, on_log: &dyn Fn(&str)) 
             ));
             aec_ref = None;
             if !tx.first_pkt {
-                on_log(&format!(
-                    "CARPLAY_MIC_AEC_ACTIVE: codec={:?} rate={} late=true",
-                    params.spec.codec, params.spec.sample_rate
-                ));
+                on_event(RtpAudioEvent::Life {
+                    tag: "CARPLAY_MIC_AEC_ACTIVE",
+                    detail: format!(
+                        "codec={:?} rate={} late=true",
+                        params.spec.codec, params.spec.sample_rate
+                    ),
+                });
             }
         }
         if let Some(ref mut active) = aec_state {
@@ -396,7 +402,7 @@ pub(super) fn run_uplink_mic_tx(params: UplinkMicParams, on_log: &dyn Fn(&str)) 
             &mut mono_acc,
             &mut acc_started_ms,
             aec_state.is_some(),
-            on_log,
+            on_event,
         );
     }
 }

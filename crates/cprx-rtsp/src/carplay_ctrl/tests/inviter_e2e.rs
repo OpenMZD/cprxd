@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Live loopback integration tests for `CarPlayCtrlInviter`.
 
-use super::super::{CTRL_CONNECT_TIMEOUT, CarPlayCtrlInviter};
+use super::super::{CTRL_CONNECT_TIMEOUT, CarPlayCtrlInviter, CtrlInviteEvent};
 use crate::mdns::CarPlayCtrlPeer;
 use crate::server::ActiveSessionControl;
 use std::io::{Read, Write};
@@ -219,17 +219,17 @@ fn ctrl_inviter_completes_slow_power_save_peer_without_premature_abort() {
     let stop = Arc::new(AtomicBool::new(false));
     let (port, hits, srv) = spawn_http_200_server(Duration::from_millis(450), Arc::clone(&stop));
 
-    let logs: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
-    let logs_cb = Arc::clone(&logs);
+    let events: Arc<Mutex<Vec<CtrlInviteEvent>>> = Arc::new(Mutex::new(Vec::new()));
+    let events_cb = Arc::clone(&events);
     let inviter = CarPlayCtrlInviter::spawn(
         [0x02, 0x11, 0x22, 0x33, 0x44, 0x56],
         0,
         ActiveSessionControl::new(),
         Arc::clone(&stop),
         || false,
-        move |msg| {
-            if let Ok(mut g) = logs_cb.lock() {
-                g.push(msg.to_string());
+        move |ev| {
+            if let Ok(mut g) = events_cb.lock() {
+                g.push(ev);
             }
         },
     );
@@ -243,10 +243,10 @@ fn ctrl_inviter_completes_slow_power_save_peer_without_premature_abort() {
 
     let deadline = Instant::now() + Duration::from_secs(2);
     while Instant::now() < deadline {
-        let done = logs
-            .lock()
-            .ok()
-            .is_some_and(|g| g.iter().any(|l| l.contains("CARPLAY_CTRL_INVITE:")));
+        let done = events.lock().ok().is_some_and(|g| {
+            g.iter()
+                .any(|ev| matches!(ev, CtrlInviteEvent::Invited { .. }))
+        });
         if done {
             break;
         }
@@ -257,17 +257,17 @@ fn ctrl_inviter_completes_slow_power_save_peer_without_premature_abort() {
     let _ = srv.join();
 
     assert_eq!(hits.load(Ordering::SeqCst), 1);
-    let captured = logs.lock().unwrap();
+    let captured = events.lock().unwrap();
     assert!(
-        captured
-            .iter()
-            .any(|l| l.contains("CARPLAY_CTRL_INVITE:") && l.contains("200 OK")),
+        captured.iter().any(|ev| {
+            matches!(ev, CtrlInviteEvent::Invited { accepted: true, status, .. } if status.contains("200 OK"))
+        }),
         "expected HTTP 200 OK invite completion, got: {captured:?}"
     );
     assert!(
         !captured
             .iter()
-            .any(|l| l.contains("CARPLAY_CTRL_INVITE_ERR")),
+            .any(|ev| matches!(ev, CtrlInviteEvent::Error { .. })),
         "slow power-save peer must complete cleanly with zero errors, got: {captured:?}"
     );
 }
@@ -281,8 +281,8 @@ fn stale_port_econnrefused_evicts_immediately_triggers_single_browse_and_recover
     let stop = Arc::new(AtomicBool::new(false));
     let (live_port, live_hits, srv) = spawn_http_200_server(Duration::ZERO, Arc::clone(&stop));
 
-    let logs: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
-    let logs_cb = Arc::clone(&logs);
+    let events: Arc<Mutex<Vec<CtrlInviteEvent>>> = Arc::new(Mutex::new(Vec::new()));
+    let events_cb = Arc::clone(&events);
     let stale_refreshes = Arc::new(AtomicU32::new(0));
     let stale_refreshes_cb = Arc::clone(&stale_refreshes);
 
@@ -292,9 +292,9 @@ fn stale_port_econnrefused_evicts_immediately_triggers_single_browse_and_recover
         ActiveSessionControl::new(),
         Arc::clone(&stop),
         || false,
-        move |msg| {
-            if let Ok(mut g) = logs_cb.lock() {
-                g.push(msg.to_string());
+        move |ev| {
+            if let Ok(mut g) = events_cb.lock() {
+                g.push(ev);
             }
         },
     );
@@ -332,11 +332,11 @@ fn stale_port_econnrefused_evicts_immediately_triggers_single_browse_and_recover
     inviter.on_peer(stale_peer);
     thread::sleep(Duration::from_millis(650));
 
-    let err_count_before_new_port = logs
+    let err_count_before_new_port = events
         .lock()
         .unwrap()
         .iter()
-        .filter(|l| l.contains("CARPLAY_CTRL_INVITE_ERR"))
+        .filter(|ev| matches!(ev, CtrlInviteEvent::Error { .. }))
         .count();
     assert_eq!(
         err_count_before_new_port, 1,
@@ -362,17 +362,17 @@ fn stale_port_econnrefused_evicts_immediately_triggers_single_browse_and_recover
     stop.store(true, Ordering::SeqCst);
     let _ = srv.join();
 
-    let captured = logs.lock().unwrap();
+    let captured = events.lock().unwrap();
     assert!(
-        captured
-            .iter()
-            .any(|l| l.contains("CARPLAY_CTRL_STALE_PORT:") && l.contains(&dead_port.to_string())),
-        "expected CARPLAY_CTRL_STALE_PORT diagnostic, got: {captured:?}"
+        captured.iter().any(
+            |ev| matches!(ev, CtrlInviteEvent::StalePortEvicted { port, .. } if *port == dead_port)
+        ),
+        "expected StalePortEvicted diagnostic, got: {captured:?}"
     );
     assert!(
-        captured
-            .iter()
-            .any(|l| l.contains("CARPLAY_CTRL_INVITE:") && l.contains("200 OK")),
+        captured.iter().any(|ev| {
+            matches!(ev, CtrlInviteEvent::Invited { accepted: true, status, .. } if status.contains("200 OK"))
+        }),
         "expected immediate 200 OK on fresh ephemeral port, got: {captured:?}"
     );
 }

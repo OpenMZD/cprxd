@@ -13,12 +13,12 @@ pub struct ChannelKeys {
     pub server_write_key: [u8; 32],
 }
 
-#[allow(clippy::expect_used)]
 pub fn hkdf_sha512_32(ikm: &[u8], salt: &[u8], info: &[u8]) -> [u8; 32] {
     let hk = Hkdf::<Sha512>::new(Some(salt), ikm);
     let mut okm = [0u8; 32];
-    hk.expand(info, &mut okm)
-        .expect("32 bytes is always valid for HKDF-SHA-512");
+    if hk.expand(info, &mut okm).is_err() {
+        unreachable!("32 bytes is always <= 255 * 64 HKDF-SHA-512 output limit");
+    }
     okm
 }
 

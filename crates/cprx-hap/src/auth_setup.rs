@@ -13,7 +13,6 @@ use zeroize::Zeroize;
 type Aes128Ctr = ctr::Ctr128BE<Aes128>;
 
 /// Handles a 33-byte `POST /auth-setup` body `[version: u8][client_x25519_pub: 32 B]`.
-#[allow(clippy::unwrap_used)]
 pub fn handle_auth_setup(body: &[u8], mfi: &dyn MfiProvider) -> Result<Vec<u8>, HapError> {
     if body.len() != 33 {
         return Err(HapError::InvalidFormat(format!(
@@ -21,7 +20,9 @@ pub fn handle_auth_setup(body: &[u8], mfi: &dyn MfiProvider) -> Result<Vec<u8>, 
             body.len()
         )));
     }
-    let client_pub_bytes: [u8; 32] = body[1..33].try_into().unwrap();
+    let client_pub_bytes: [u8; 32] = body[1..33]
+        .try_into()
+        .map_err(|_| HapError::InvalidFormat("auth-setup client key slice mismatch".into()))?;
     let mut priv_bytes = [0u8; 32];
     getrandom::getrandom(&mut priv_bytes).map_err(|_| HapError::Crypto("CSPRNG failed"))?;
     let server_priv = StaticSecret::from(priv_bytes);

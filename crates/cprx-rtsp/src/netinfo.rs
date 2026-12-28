@@ -113,7 +113,6 @@ pub fn read_iface_mac_sysfs(iface: &str) -> Option<[u8; 6]> {
 
 /// Lock-free read of an interface's numeric index from `/sys/class/net/<iface>/ifindex`,
 /// falling back to POSIX `if_nametoindex()` only when sysfs is unavailable.
-#[allow(clippy::undocumented_unsafe_blocks)]
 pub fn read_iface_index_sysfs(iface: &str) -> u32 {
     if !is_safe_iface_name(iface) {
         return 0;
@@ -126,7 +125,10 @@ pub fn read_iface_index_sysfs(iface: &str) -> u32 {
     }
     CString::new(iface)
         .ok()
-        .map(|c| unsafe { libc::if_nametoindex(c.as_ptr()) })
+        .map(|c| {
+            // SAFETY: `c.as_ptr()` is a valid NUL-terminated C string for `if_nametoindex(3)`.
+            unsafe { libc::if_nametoindex(c.as_ptr()) }
+        })
         .unwrap_or(0)
 }
 
@@ -152,40 +154,42 @@ pub fn query_iface(iface: &str) -> IfaceNetInfo {
 }
 
 #[cfg(target_os = "linux")]
-#[allow(clippy::undocumented_unsafe_blocks)]
 fn query_iface_ipv4(iface: &str) -> (Option<Ipv4Addr>, Option<Ipv4Addr>) {
     if iface.len() >= libc::IFNAMSIZ {
         return (None, None);
     }
+    // SAFETY: `libc::socket` takes integer constants and returns a fresh fd or `-1`.
     let fd = unsafe { libc::socket(libc::AF_INET, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC, 0) };
     if fd < 0 {
         return (None, None);
     }
+    // SAFETY: `libc::ifreq` is a C POD union struct where all-zeros is a valid initial state.
     let mut ifr: libc::ifreq = unsafe { std::mem::zeroed() };
     for (i, &b) in iface.as_bytes().iter().enumerate() {
         ifr.ifr_name[i] = b as libc::c_char;
     }
+    // SAFETY: `fd` is an open `AF_INET` socket and `&mut ifr` is a valid initialized `ifreq`.
     let rc = unsafe { libc::ioctl(fd, libc::SIOCGIFADDR as _, &mut ifr) };
     let ip = if rc >= 0 {
-        let sa = unsafe {
-            &*(&ifr.ifr_ifru.ifru_addr as *const libc::sockaddr as *const libc::sockaddr_in)
-        };
+        // SAFETY: `SIOCGIFADDR` succeeded on an `AF_INET` socket, populating `ifru_addr` with a `sockaddr_in`.
+        let sa = unsafe { &*(&raw const ifr.ifr_ifru.ifru_addr).cast::<libc::sockaddr_in>() };
         Some(Ipv4Addr::from(u32::from_be(sa.sin_addr.s_addr)))
     } else {
         None
     };
 
     let mask = if ip.is_some() {
+        // SAFETY: `libc::ifreq` is a C POD union struct where all-zeros is a valid initial state.
         let mut ifr_mask: libc::ifreq = unsafe { std::mem::zeroed() };
         for (i, &b) in iface.as_bytes().iter().enumerate() {
             ifr_mask.ifr_name[i] = b as libc::c_char;
         }
+        // SAFETY: `fd` is an open `AF_INET` socket and `&mut ifr_mask` is a valid initialized `ifreq`.
         let rc_m = unsafe { libc::ioctl(fd, libc::SIOCGIFNETMASK as _, &mut ifr_mask) };
         if rc_m >= 0 {
-            let sa = unsafe {
-                &*(&ifr_mask.ifr_ifru.ifru_addr as *const libc::sockaddr
-                    as *const libc::sockaddr_in)
-            };
+            // SAFETY: `SIOCGIFNETMASK` succeeded on an `AF_INET` socket, populating `ifru_addr` with a `sockaddr_in`.
+            let sa =
+                unsafe { &*(&raw const ifr_mask.ifr_ifru.ifru_addr).cast::<libc::sockaddr_in>() };
             Some(Ipv4Addr::from(u32::from_be(sa.sin_addr.s_addr)))
         } else {
             None
@@ -194,6 +198,7 @@ fn query_iface_ipv4(iface: &str) -> (Option<Ipv4Addr>, Option<Ipv4Addr>) {
         None
     };
 
+    // SAFETY: `fd` was opened in this function and is closed once before returning.
     unsafe {
         libc::close(fd);
     }

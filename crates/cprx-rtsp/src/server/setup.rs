@@ -7,7 +7,8 @@ use crate::bplist::Plist;
 use crate::events::{EventTelemetryCallback, ReverseEventSender, spawn_reverse_event_channel};
 use crate::rtsp_wire::{SessionLiveness, SessionStopSignal};
 use crate::timesync::{
-    TimeSyncBoostHandle, TimeSyncConfig, spawn_keepalive_sink, spawn_timesync_with_config,
+    TimeSyncBoostHandle, TimeSyncConfig, TimeSyncPeer, spawn_keepalive_sink,
+    spawn_timesync_with_config,
 };
 use std::net::IpAddr;
 use std::sync::Arc;
@@ -229,9 +230,11 @@ fn handle_initial_session_setup(
     let cb_ts = Arc::clone(ctx.cb);
     let boost = TimeSyncBoostHandle::new();
     let timing_port = spawn_timesync_with_config(
-        ctx.peer_ip,
-        ctx.peer_scope,
-        peer_timing_port,
+        TimeSyncPeer {
+            ip: ctx.peer_ip,
+            scope_id: ctx.peer_scope,
+            timing_port: peer_timing_port,
+        },
         Arc::clone(ctx.sess_stop),
         Arc::clone(ctx.liveness),
         ts_cfg,

@@ -9,7 +9,7 @@ use crate::oem_icons::{load_oem_icon_file, load_oem_icons_from_dir_with_errors};
 use crate::{cprx_err, cprx_life};
 use cprx_hid::descriptors::KnobProfile;
 use cprx_rtsp::bplist;
-use cprx_rtsp::info::{AccessoryInfoConfig, OemIconInfo, build_info_plist};
+use cprx_rtsp::info::{AccessoryInfoConfig, AudioCodecCaps, OemIconInfo, build_info_plist};
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -81,8 +81,10 @@ impl SharedRuntimeState {
             oem_icon_label: oem_label,
             oem_icons,
             // 100% GPL-3.0 codec stack: L16 BE PCM + Opus (BSD-3-Clause) + opt-in AAC-LC (MPL-2.0)
-            advertise_aac_lc: self.cfg.advertise_aac_lc,
-            advertise_opus: true,
+            audio_codecs: AudioCodecCaps {
+                aac_lc: self.cfg.advertise_aac_lc,
+                opus: true,
+            },
         }
     }
 

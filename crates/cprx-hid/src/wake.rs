@@ -14,10 +14,11 @@ pub struct WakeNotifier {
 }
 
 impl WakeNotifier {
-    #[allow(clippy::undocumented_unsafe_blocks)]
     pub fn new() -> io::Result<Self> {
         #[cfg(target_os = "linux")]
         {
+            // SAFETY: `eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC)` takes only integer arguments and
+            // returns a fresh owned fd or `-1` on error.
             let fd = unsafe { libc::eventfd(0, libc::EFD_NONBLOCK | libc::EFD_CLOEXEC) };
             if fd < 0 {
                 return Err(io::Error::last_os_error());
@@ -27,25 +28,33 @@ impl WakeNotifier {
         #[cfg(not(target_os = "linux"))]
         {
             let mut fds = [-1 as libc::c_int; 2];
+            // SAFETY: `fds` is a valid writable 2-element `c_int` array for `pipe(2)`.
             if unsafe { libc::pipe(fds.as_mut_ptr()) } < 0 {
                 return Err(io::Error::last_os_error());
             }
             let configure = |fd: RawFd| -> io::Result<()> {
+                // SAFETY: `fd` is an open pipe descriptor owned by this constructor.
                 let fd_flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
-                if fd_flags < 0
-                    || unsafe { libc::fcntl(fd, libc::F_SETFD, fd_flags | libc::FD_CLOEXEC) } < 0
-                {
+                if fd_flags < 0 {
                     return Err(io::Error::last_os_error());
                 }
+                // SAFETY: `fd` is an open pipe descriptor and `fd_flags >= 0`.
+                if unsafe { libc::fcntl(fd, libc::F_SETFD, fd_flags | libc::FD_CLOEXEC) } < 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                // SAFETY: `fd` is an open pipe descriptor owned by this constructor.
                 let fl_flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
-                if fl_flags < 0
-                    || unsafe { libc::fcntl(fd, libc::F_SETFL, fl_flags | libc::O_NONBLOCK) } < 0
-                {
+                if fl_flags < 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                // SAFETY: `fd` is an open pipe descriptor and `fl_flags >= 0`.
+                if unsafe { libc::fcntl(fd, libc::F_SETFL, fl_flags | libc::O_NONBLOCK) } < 0 {
                     return Err(io::Error::last_os_error());
                 }
                 Ok(())
             };
             if let Err(e) = configure(fds[0]).and_then(|()| configure(fds[1])) {
+                // SAFETY: Both descriptors were opened by `pipe(2)` above and are not returned on error.
                 unsafe {
                     libc::close(fds[0]);
                     libc::close(fds[1]);
@@ -67,12 +76,13 @@ impl WakeNotifier {
 
     /// Wakes any thread currently blocked in `poll`/`ppoll` on `read_raw_fd()`.
     /// Lock-free, non-blocking, and idempotent (coalesces repeated signals cleanly).
-    #[allow(clippy::undocumented_unsafe_blocks)]
     pub fn signal(&self) {
         #[cfg(target_os = "linux")]
         {
             let val: [u8; 8] = 1u64.to_ne_bytes();
             loop {
+                // SAFETY: `self.read_fd` is an open non-blocking eventfd owned by `self` and
+                // `val` is a valid 8-byte buffer.
                 let rc = unsafe {
                     libc::write(self.read_fd, val.as_ptr() as *const libc::c_void, val.len())
                 };
@@ -89,6 +99,8 @@ impl WakeNotifier {
         {
             let b: [u8; 1] = [1];
             loop {
+                // SAFETY: `self.write_fd` is an open non-blocking pipe write end owned by `self`
+                // and `b` is a valid 1-byte buffer.
                 let rc = unsafe {
                     libc::write(self.write_fd, b.as_ptr() as *const libc::c_void, b.len())
                 };
@@ -105,12 +117,13 @@ impl WakeNotifier {
 
     /// Drains all pending wakeup signals so the next `poll`/`ppoll` blocks until a fresh `signal()`.
     /// Call strictly BEFORE re-checking shared atomic/queue state to prevent lost wakeups.
-    #[allow(clippy::undocumented_unsafe_blocks)]
     pub fn drain(&self) {
         #[cfg(target_os = "linux")]
         {
             let mut val = [0u8; 8];
             loop {
+                // SAFETY: `self.read_fd` is an open non-blocking eventfd owned by `self` and
+                // `val` is a valid writable 8-byte buffer.
                 let rc = unsafe {
                     libc::read(
                         self.read_fd,
@@ -130,6 +143,8 @@ impl WakeNotifier {
         {
             let mut buf = [0u8; 64];
             loop {
+                // SAFETY: `self.read_fd` is an open non-blocking pipe read end owned by `self`
+                // and `buf` is a valid writable 64-byte buffer.
                 let rc = unsafe {
                     libc::read(
                         self.read_fd,
@@ -149,8 +164,9 @@ impl WakeNotifier {
 }
 
 impl Drop for WakeNotifier {
-    #[allow(clippy::undocumented_unsafe_blocks)]
     fn drop(&mut self) {
+        // SAFETY: `self` exclusively owns `read_fd` (and `write_fd` on non-Linux) and closes
+        // each descriptor exactly once upon drop.
         unsafe {
             libc::close(self.read_fd);
             #[cfg(not(target_os = "linux"))]
@@ -167,7 +183,6 @@ mod tests {
     use std::time::{Duration, Instant};
 
     #[test]
-    #[allow(clippy::undocumented_unsafe_blocks)]
     fn wake_notifier_signals_poll_immediately_and_drains_cleanly() {
         let wake = Arc::new(WakeNotifier::new().expect("create WakeNotifier"));
         let mut pfd = libc::pollfd {
@@ -175,18 +190,20 @@ mod tests {
             events: libc::POLLIN,
             revents: 0,
         };
-        // Initially non-readable (0 ms poll returns 0)
+        // SAFETY: `&mut pfd` points to one valid `pollfd` for the live `wake` descriptor.
         assert_eq!(unsafe { libc::poll(&mut pfd, 1, 0) }, 0);
 
         // Coalesced repeated signals make fd readable immediately
         wake.signal();
         wake.signal();
+        // SAFETY: `&mut pfd` points to one valid `pollfd` for the live `wake` descriptor.
         assert_eq!(unsafe { libc::poll(&mut pfd, 1, 0) }, 1);
         assert_ne!(pfd.revents & libc::POLLIN, 0);
 
         // Drain clears readability
         wake.drain();
         pfd.revents = 0;
+        // SAFETY: `&mut pfd` points to one valid `pollfd` for the live `wake` descriptor.
         assert_eq!(unsafe { libc::poll(&mut pfd, 1, 0) }, 0);
 
         // Cross-thread wakeup wakes a long poll(500ms) well under 100ms
@@ -196,6 +213,7 @@ mod tests {
             thread::sleep(Duration::from_millis(15));
             w2.signal();
         });
+        // SAFETY: `&mut pfd` points to one valid `pollfd` for the live `wake` descriptor.
         let rc = unsafe { libc::poll(&mut pfd, 1, 500) };
         let elapsed = t0.elapsed();
         handle.join().unwrap();

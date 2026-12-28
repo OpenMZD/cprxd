@@ -106,7 +106,6 @@ impl HapStreamCipher {
 
     /// Reads and decrypts exactly one HAP encrypted record into `out`, appending plaintext bytes.
     /// Returns `Ok(0)` on clean EOF at record boundary.
-    #[allow(clippy::unwrap_used)]
     pub fn read_frame_into<R: Read>(
         &mut self,
         r: &mut R,
@@ -142,7 +141,9 @@ impl HapStreamCipher {
         r.read_exact(body)?;
 
         let (ct, tag_slice) = body.split_at_mut(len);
-        let tag: [u8; TAG_LEN] = tag_slice.try_into().unwrap();
+        let tag: [u8; TAG_LEN] = tag_slice
+            .try_into()
+            .map_err(|_| HapError::InvalidFormat("HAP tag slice length mismatch".into()))?;
         let nonce = hap_counter_nonce(self.read_counter);
         aead::open_in_place(&self.keys.server_read_key, &nonce, &aad, ct, &tag)?;
         self.read_counter = self

@@ -587,7 +587,12 @@ fn sync_from_disk_preserves_ro_controller_mutations_until_flush_or_external_chan
     // Simulate read-only storage: forget_peer and upsert_controller mutate in-memory state and
     // leave dirty=true while disk still holds the pre-RO file bytes.
     fs::set_permissions(&dir, fs::Permissions::from_mode(0o500)).unwrap();
-    assert!(store.forget_peer(Some(mac_a), None).is_err());
+    let (forget_out, forget_err) = store.forget_peer_with_persist_status(Some(mac_a), None);
+    assert!(forget_err.is_some());
+    assert!(forget_out.removed_controller);
+    assert_eq!(forget_out.removed_controller_id.as_deref(), Some(cid_a));
+    assert_eq!(forget_out.resolved_bt_mac.as_deref(), Some(mac_a));
+    assert_eq!(forget_out.remaining_controllers, 1);
     assert!(store.has_pending_flush());
     assert!(store.find_controller(cid_a).is_none());
     assert!(store.upsert_controller(cid_c.into(), pk_c).is_err());

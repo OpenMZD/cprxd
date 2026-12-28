@@ -23,13 +23,19 @@ pub enum HoldMode {
     #[default]
     Open,
     /// Bounded explicit pairing window (`SetPairingMode { active: true }`), optionally remembering
-    /// an underlying indefinite `UserDisconnected` hold to restore on exit or expiry.
+    /// an underlying indefinite `UserDisconnected` hold (`Some(scoped_to_mac)`) to restore on exit
+    /// or expiry.
     PairingWindow {
         until: Instant,
-        restore_user_disconnect: bool,
+        scoped_to_mac: bool,
+        restore_user_disconnect: Option<bool>,
     },
     /// Indefinite explicit user disconnect (`DisconnectSession` / `ForgetDevice` with remaining peers).
-    UserDisconnected,
+    /// `scoped_to_mac = true` indicates this hold targets a specific suppressed BT MAC (so a
+    /// *different* unsuppressed peer connecting over BT may legitimately clear the hold);
+    /// `scoped_to_mac = false` is a blank/unscoped disconnect where background `Device1.Connected`
+    /// signals must never auto-clear the hold, even when unrelated `Forgotten` peers remain.
+    UserDisconnected { scoped_to_mac: bool },
     /// Explicit targeted connect (`ConnectSession { bt_mac: Some(target_mac) }` or post-creds
     /// handoff pin): pins outbound BT paging to `target_mac` and guards inbound BT/mDNS/RTSP
     /// against non-target peers until `inbound_guard_until`.
@@ -131,13 +137,80 @@ pub struct CallHijackTransition {
     pub edge: CallHijackEdge,
 }
 
-/// Peer displaced when entering explicit Bluetooth pairing mode (`SetPairingMode { active: true }`).
+/// Peer displaced when entering explicit Bluetooth pairing mode (`SetPairingMode { active: true }`)
+/// or tearing down a session via `DisconnectSession`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DisplacedPeer {
     pub bt_mac: Option<String>,
     pub controller_id: Option<String>,
     pub peer_ip: Option<IpAddr>,
     pub persist_after_pairing_exit: bool,
+}
+
+/// Resolved peers for `DisconnectSession` ensuring an explicit target `bt_mac` is never blended
+/// with a different active Wi-Fi CarPlay session's `controller_id` or `peer_ip`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DisconnectTargets {
+    pub primary: Option<DisplacedPeer>,
+    pub displaced_active: Option<DisplacedPeer>,
+    pub effective_bt_mac: Option<String>,
+}
+
+pub fn resolve_disconnect_targets(
+    norm_mac: Option<String>,
+    mapped_cid: Option<String>,
+    active_peer: Option<(String, IpAddr)>,
+    active_mapped_mac: Option<String>,
+) -> DisconnectTargets {
+    let active_cid = active_peer.as_ref().map(|(cid, _)| cid.clone());
+    let active_ip = active_peer.as_ref().map(|(_, ip)| *ip);
+    let active_matches_target = active_peer.is_some()
+        && match norm_mac.as_deref() {
+            None => true,
+            Some(target_mac) => {
+                active_mapped_mac.as_deref() == Some(target_mac)
+                    || (active_mapped_mac.is_none()
+                        && mapped_cid
+                            .as_deref()
+                            .zip(active_cid.as_deref())
+                            .is_some_and(|(a, b)| a.eq_ignore_ascii_case(b)))
+            }
+        };
+    if active_matches_target {
+        let eff_mac = norm_mac.or(active_mapped_mac);
+        let eff_cid = mapped_cid.or(active_cid);
+        return DisconnectTargets {
+            effective_bt_mac: eff_mac.clone(),
+            primary: Some(DisplacedPeer {
+                bt_mac: eff_mac,
+                controller_id: eff_cid,
+                peer_ip: active_ip,
+                persist_after_pairing_exit: true,
+            }),
+            displaced_active: None,
+        };
+    }
+    let primary = if norm_mac.is_some() || mapped_cid.is_some() {
+        Some(DisplacedPeer {
+            bt_mac: norm_mac.clone(),
+            controller_id: mapped_cid,
+            peer_ip: None,
+            persist_after_pairing_exit: true,
+        })
+    } else {
+        None
+    };
+    let displaced_active = active_peer.map(|(cid, ip)| DisplacedPeer {
+        bt_mac: active_mapped_mac,
+        controller_id: Some(cid),
+        peer_ip: Some(ip),
+        persist_after_pairing_exit: true,
+    });
+    DisconnectTargets {
+        effective_bt_mac: norm_mac,
+        primary,
+        displaced_active,
+    }
 }
 
 /// Outcome of attempting `enter_coex_off_if_needed`.
@@ -191,13 +264,13 @@ impl ConnectionPolicyInner {
         if let HoldMode::PairingWindow {
             until,
             restore_user_disconnect,
+            ..
         } = self.hold
             && now >= until
         {
-            self.hold = if restore_user_disconnect {
-                HoldMode::UserDisconnected
-            } else {
-                HoldMode::Open
+            self.hold = match restore_user_disconnect {
+                Some(scoped_to_mac) => HoldMode::UserDisconnected { scoped_to_mac },
+                None => HoldMode::Open,
             };
         }
     }
@@ -214,15 +287,19 @@ impl ConnectionPolicyInner {
         matches!(self.hold, HoldMode::PairingWindow { until, .. } if now < until)
     }
 
+    pub(super) fn user_disconnected_scope(&self) -> Option<bool> {
+        match self.hold {
+            HoldMode::UserDisconnected { scoped_to_mac } => Some(scoped_to_mac),
+            HoldMode::PairingWindow {
+                restore_user_disconnect,
+                ..
+            } => restore_user_disconnect,
+            HoldMode::Open | HoldMode::TargetedConnect { .. } => None,
+        }
+    }
+
     pub(super) fn is_user_disconnected(&self) -> bool {
-        matches!(
-            self.hold,
-            HoldMode::UserDisconnected
-                | HoldMode::PairingWindow {
-                    restore_user_disconnect: true,
-                    ..
-                }
-        )
+        self.user_disconnected_scope().is_some()
     }
 
     pub(super) fn is_paging_suppressed(&self, now: Instant) -> bool {
@@ -358,12 +435,6 @@ impl ConnectionPolicyInner {
         self.suppressed_peers
             .iter()
             .any(|p| p.is_active_at(now) && p.bt_mac.as_deref() == Some(bt_mac))
-    }
-
-    pub(super) fn has_any_suppressed_bt_mac(&self, now: Instant) -> bool {
-        self.suppressed_peers
-            .iter()
-            .any(|p| p.is_active_at(now) && p.bt_mac.is_some())
     }
 
     pub(super) fn is_controller_suppressed(&self, controller_id: &str, now: Instant) -> bool {

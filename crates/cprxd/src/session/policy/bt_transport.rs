@@ -11,11 +11,17 @@ use cprx_iap2::bt_cache::normalize_mac;
 use std::time::Instant;
 
 impl ConnectionPolicyInner {
-    fn eval_held_peer_signal(&mut self, peer_up: &str, allow_blank: bool, now: Instant) -> bool {
+    fn eval_held_peer_signal(
+        &mut self,
+        peer_up: &str,
+        hold_scoped_to_mac: bool,
+        allow_blank: bool,
+        now: Instant,
+    ) -> bool {
         if self.is_bt_mac_suppressed(peer_up, now) {
             return false;
         }
-        if self.has_any_suppressed_bt_mac(now) {
+        if hold_scoped_to_mac {
             self.pin_displaced_peers_indefinitely();
             self.hold = HoldMode::Open;
             return true;
@@ -53,17 +59,24 @@ impl ConnectionPolicyInner {
             HoldMode::Open => !self.is_bt_mac_suppressed(&up, now),
             HoldMode::PairingWindow {
                 until,
+                scoped_to_mac,
                 restore_user_disconnect,
             } => {
-                let pairing_live = now < until;
-                if !restore_user_disconnect && !pairing_live {
+                if now < until {
+                    self.eval_held_peer_signal(&up, scoped_to_mac, true, now)
+                } else {
                     self.prune_expired(now);
-                    return !self.is_bt_mac_suppressed(&up, now);
+                    match restore_user_disconnect {
+                        None => !self.is_bt_mac_suppressed(&up, now),
+                        Some(restored_scoped) => {
+                            self.eval_held_peer_signal(&up, restored_scoped, in_pairing, now)
+                        }
+                    }
                 }
-                let allow_blank = in_pairing || pairing_live;
-                self.eval_held_peer_signal(&up, allow_blank, now)
             }
-            HoldMode::UserDisconnected => self.eval_held_peer_signal(&up, in_pairing, now),
+            HoldMode::UserDisconnected { scoped_to_mac } => {
+                self.eval_held_peer_signal(&up, scoped_to_mac, in_pairing, now)
+            }
         }
     }
 
@@ -77,7 +90,7 @@ impl ConnectionPolicyInner {
         let Some(up) = peer_mac.and_then(normalize_mac) else {
             return in_pairing
                 || (self.active_connect_target(now).is_none()
-                    && (!self.is_user_disconnected() || !self.has_any_suppressed_bt_mac(now)));
+                    && self.user_disconnected_scope() != Some(true));
         };
         if in_pairing || self.is_pairing_hold_active(now) {
             self.release_peer(Some(&up), None);
@@ -99,17 +112,17 @@ impl ConnectionPolicyInner {
             }
             HoldMode::Open => !self.is_bt_mac_suppressed(&up, now),
             HoldMode::PairingWindow {
-                restore_user_disconnect: false,
+                restore_user_disconnect: None,
                 ..
             } => {
                 self.prune_expired(now);
                 !self.is_bt_mac_suppressed(&up, now)
             }
-            HoldMode::UserDisconnected
+            HoldMode::UserDisconnected { scoped_to_mac }
             | HoldMode::PairingWindow {
-                restore_user_disconnect: true,
+                restore_user_disconnect: Some(scoped_to_mac),
                 ..
-            } => self.eval_held_peer_signal(&up, true, now),
+            } => self.eval_held_peer_signal(&up, scoped_to_mac, true, now),
         }
     }
 }

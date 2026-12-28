@@ -1014,11 +1014,14 @@ impl SharedRuntimeState {
         }
     }
 
+    #[cfg(all(target_os = "linux", feature = "bluez-dbus"))]
+    pub(super) fn bt_ctl(&self) -> Option<cprx_iap2::bluez::dbus_impl::BluezControl> {
+        self.bt_ctl.lock().ok().and_then(|g| g.clone())
+    }
+
     pub fn pause_bt_paging(&self, dur: Duration) {
         #[cfg(all(target_os = "linux", feature = "bluez-dbus"))]
-        if let Ok(g) = self.bt_ctl.lock()
-            && let Some(ref ctl) = *g
-        {
+        if let Some(ctl) = self.bt_ctl() {
             ctl.pause_paging_for(dur);
         }
         #[cfg(not(all(target_os = "linux", feature = "bluez-dbus")))]
@@ -1027,9 +1030,7 @@ impl SharedRuntimeState {
 
     pub fn pause_bt_paging_post_creds(&self, peer_mac: Option<&str>, dur: Duration) {
         #[cfg(all(target_os = "linux", feature = "bluez-dbus"))]
-        if let Ok(g) = self.bt_ctl.lock()
-            && let Some(ref ctl) = *g
-        {
+        if let Some(ctl) = self.bt_ctl() {
             ctl.pause_paging_for_post_creds(peer_mac, dur);
         }
         #[cfg(not(all(target_os = "linux", feature = "bluez-dbus")))]
@@ -1038,9 +1039,7 @@ impl SharedRuntimeState {
 
     pub fn clear_bt_paging_pause(&self) {
         #[cfg(all(target_os = "linux", feature = "bluez-dbus"))]
-        if let Ok(g) = self.bt_ctl.lock()
-            && let Some(ref ctl) = *g
-        {
+        if let Some(ctl) = self.bt_ctl() {
             ctl.clear_paging_pause();
         }
     }
@@ -1049,8 +1048,7 @@ impl SharedRuntimeState {
     pub fn disconnect_bt_acl_keep_cache(&self, peer_mac: Option<String>) {
         #[cfg(all(target_os = "linux", feature = "bluez-dbus"))]
         if self.cfg.bt_disable_on_iap2
-            && let Ok(g) = self.bt_ctl.lock()
-            && let Some(ref ctl) = *g
+            && let Some(ctl) = self.bt_ctl()
         {
             ctl.request_disconnect(peer_mac, false);
         }
@@ -1350,8 +1348,7 @@ impl SharedRuntimeState {
 
     fn resolve_idle_bt_peer_mac(&self) -> Option<String> {
         #[cfg(all(target_os = "linux", feature = "bluez-dbus"))]
-        if let Ok(g) = self.bt_ctl.lock()
-            && let Some(ref ctl) = *g
+        if let Some(ctl) = self.bt_ctl()
             && let Some(mac) = ctl.resolve_peer_mac(None)
         {
             return Some(mac);
@@ -1425,9 +1422,7 @@ impl SharedRuntimeState {
             self.session_ctl.disconnect_active();
             self.clear_carplay_incoming();
             #[cfg(all(target_os = "linux", feature = "bluez-dbus"))]
-            if let Ok(g) = self.bt_ctl.lock()
-                && let Some(ref ctl) = *g
-            {
+            if let Some(ctl) = self.bt_ctl() {
                 ctl.defer_paging(Duration::from_millis(500));
                 ctl.request_disconnect(displaced_mac, false);
             }
@@ -1439,9 +1434,7 @@ impl SharedRuntimeState {
                 self.emit_radio_priority(wifi_priority);
             }
             #[cfg(all(target_os = "linux", feature = "bluez-dbus"))]
-            if let Ok(g) = self.bt_ctl.lock()
-                && let Some(ref ctl) = *g
-            {
+            if let Some(ctl) = self.bt_ctl() {
                 ctl.resume_after_pairing_exit();
             }
             if !self.policy.is_autoconnect_suppressed() {

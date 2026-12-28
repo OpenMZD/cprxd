@@ -27,13 +27,13 @@
       "max_prod_loc": 791
     },
     "crates/cprxd/src/session/continuity.rs": {
-      "max_prod_loc": 527
+      "max_prod_loc": 524
     },
     "crates/cprxd/src/session/mod.rs": {
-      "max_prod_loc": 1713
+      "max_prod_loc": 1706
     },
     "crates/cprxd/src/session/rtsp_callbacks.rs": {
-      "max_prod_loc": 920
+      "max_prod_loc": 914
     },
     "crates/cprxd/src/session/tests.rs": {
       "max_test_loc": 3564

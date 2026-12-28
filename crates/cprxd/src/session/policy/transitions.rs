@@ -68,7 +68,14 @@ impl ConnectionPolicy {
     ) -> Option<bool> {
         let mut st = self.lock();
         st.prune_expired(now);
-        let restore_user_disconnect = st.is_user_disconnected();
+        let restore_user_disconnect = st.user_disconnected_scope();
+        let prev_scoped = match st.hold {
+            HoldMode::PairingWindow { scoped_to_mac, .. } => scoped_to_mac,
+            _ => false,
+        };
+        let displaced_has_mac = displaced
+            .as_ref()
+            .is_some_and(|p| p.bt_mac.as_deref().and_then(normalize_mac).is_some());
         let next_until = now + timeout;
         let until = match st.hold {
             HoldMode::PairingWindow { until, .. } if until > next_until => until,
@@ -82,6 +89,7 @@ impl ConnectionPolicy {
         }
         st.hold = HoldMode::PairingWindow {
             until,
+            scoped_to_mac: prev_scoped || displaced_has_mac,
             restore_user_disconnect,
         };
         if let Some(peer) = displaced {
@@ -115,22 +123,20 @@ impl ConnectionPolicy {
                 } => persist_after_pairing_exit,
             });
             st.pin_displaced_peers_indefinitely();
-            st.hold = if restore_user_disconnect {
-                HoldMode::UserDisconnected
-            } else {
-                HoldMode::Open
+            st.hold = match restore_user_disconnect {
+                Some(scoped_to_mac) => HoldMode::UserDisconnected { scoped_to_mac },
+                None => HoldMode::Open,
             };
         }
         let pairing_active = st.is_bt_pairing(now);
         st.coex.on_pairing_changed(pairing_active, false, stop)
     }
 
-    pub fn on_disconnect_session(
+    pub fn on_disconnect_session_peers(
         &self,
         now: Instant,
-        bt_mac: Option<String>,
-        controller_id: Option<String>,
-        peer_ip: Option<IpAddr>,
+        primary: Option<DisplacedPeer>,
+        displaced_active: Option<DisplacedPeer>,
         session_active: bool,
     ) -> bool {
         let mut st = self.lock();
@@ -151,9 +157,32 @@ impl ConnectionPolicy {
                 persist_after_pairing_exit: true,
             },
         };
-        st.record_suppressed(bt_mac, controller_id, peer_ip, kind);
-        if !matches!(st.hold, HoldMode::PairingWindow { until, .. } if now < until) {
-            st.hold = HoldMode::UserDisconnected;
+        let has_mac = [&primary, &displaced_active].into_iter().any(|peer| {
+            peer.as_ref()
+                .is_some_and(|p| p.bt_mac.as_deref().and_then(normalize_mac).is_some())
+        });
+        if let Some(peer) = primary {
+            st.record_suppressed(peer.bt_mac, peer.controller_id, peer.peer_ip, kind);
+        }
+        if let Some(peer) = displaced_active {
+            st.record_suppressed(peer.bt_mac, peer.controller_id, peer.peer_ip, kind);
+        }
+        if let HoldMode::PairingWindow {
+            until,
+            scoped_to_mac,
+            restore_user_disconnect,
+        } = st.hold
+            && now < until
+        {
+            st.hold = HoldMode::PairingWindow {
+                until,
+                scoped_to_mac: scoped_to_mac || has_mac,
+                restore_user_disconnect,
+            };
+        } else {
+            st.hold = HoldMode::UserDisconnected {
+                scoped_to_mac: has_mac,
+            };
         }
         in_pairing
     }
@@ -174,19 +203,27 @@ impl ConnectionPolicy {
         if session_active {
             st.disconnect_cmd_active = true;
         }
+        let has_mac = bt_mac.as_deref().and_then(normalize_mac).is_some();
         st.record_suppressed(bt_mac, controller_id, peer_ip, SuppressionKind::Forgotten);
         if remaining_controllers == 0 {
             st.explicit_pairing_until = None;
             st.hold = HoldMode::Open;
-        } else if let HoldMode::PairingWindow { until, .. } = st.hold
+        } else if let HoldMode::PairingWindow {
+            until,
+            scoped_to_mac,
+            ..
+        } = st.hold
             && now < until
         {
             st.hold = HoldMode::PairingWindow {
                 until,
-                restore_user_disconnect: true,
+                scoped_to_mac: scoped_to_mac || has_mac,
+                restore_user_disconnect: Some(has_mac),
             };
         } else {
-            st.hold = HoldMode::UserDisconnected;
+            st.hold = HoldMode::UserDisconnected {
+                scoped_to_mac: has_mac,
+            };
         }
     }
 
@@ -227,31 +264,6 @@ impl ConnectionPolicy {
         }
         let pairing_active = st.is_bt_pairing(now);
         st.coex.on_pairing_changed(pairing_active, false, stop)
-    }
-
-    #[cfg(test)]
-    pub fn record_peer_disconnected(
-        &self,
-        bt_mac: Option<String>,
-        controller_id: Option<String>,
-        peer_ip: Option<IpAddr>,
-    ) {
-        let now = Instant::now();
-        let mut st = self.lock();
-        st.prune_expired(now);
-        st.bt_handoff_auth_until = None;
-        if matches!(st.hold, HoldMode::TargetedConnect { .. }) {
-            st.hold = HoldMode::Open;
-        }
-        st.record_suppressed(
-            bt_mac,
-            controller_id,
-            peer_ip,
-            SuppressionKind::Displaced {
-                expires_with_pairing_until: None,
-                persist_after_pairing_exit: true,
-            },
-        );
     }
 
     pub fn on_bt_acl_connected(
@@ -395,36 +407,6 @@ impl ConnectionPolicy {
         }
     }
 
-    #[cfg(test)]
-    pub fn apply_post_creds_coex_off(
-        &self,
-        my_gen: u32,
-        stop: &AtomicBool,
-        is_active: impl FnOnce() -> bool,
-    ) -> (bool, bool) {
-        let now = Instant::now();
-        let mut st = self.lock();
-        let pairing_active = st.is_bt_pairing(now);
-        st.coex
-            .set_off_for_handoff(my_gen, "post_wifi_creds", pairing_active, stop, is_active)
-    }
-
-    #[cfg(test)]
-    pub fn allocate_handoff_gen_for_test(&self) -> u32 {
-        let mut st = self.lock();
-        let g = st.coex.begin_bootstrap_handoff();
-        st.coex.clear_pending_bootstrap();
-        g
-    }
-
-    #[cfg(test)]
-    pub fn enter_coex_session_live_for_test(&self, stop: &AtomicBool) -> bool {
-        let now = Instant::now();
-        let mut st = self.lock();
-        let pairing_active = st.is_bt_pairing(now);
-        st.coex.enter_session_live(pairing_active, stop)
-    }
-
     pub fn restore_coex_if_gen(
         &self,
         expected_gen: u32,
@@ -438,21 +420,5 @@ impl ConnectionPolicy {
 
     pub fn restore_coex_unconditional(&self, reason: &str) -> bool {
         self.lock().coex.restore_unconditional(reason)
-    }
-
-    #[cfg(test)]
-    pub fn set_user_disconnected(&self, active: bool) {
-        let mut st = self.lock();
-        if active {
-            st.hold = HoldMode::UserDisconnected;
-        } else if matches!(st.hold, HoldMode::UserDisconnected) {
-            st.hold = HoldMode::Open;
-        } else if let HoldMode::PairingWindow {
-            ref mut restore_user_disconnect,
-            ..
-        } = st.hold
-        {
-            *restore_user_disconnect = false;
-        }
     }
 }

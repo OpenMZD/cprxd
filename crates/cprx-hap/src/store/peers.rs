@@ -318,6 +318,21 @@ impl PairingStore {
         bt_mac: Option<&str>,
         controller_id: Option<&str>,
     ) -> Result<ForgetPeerOutcome, HapError> {
+        let (outcome, err) = self.forget_peer_with_persist_status(bt_mac, controller_id);
+        match err {
+            Some(e) => Err(e),
+            None => Ok(outcome),
+        }
+    }
+
+    /// Removes a forgotten peer in memory and attempts atomic durable persistence, always
+    /// returning the in-memory [`ForgetPeerOutcome`] alongside any persistence error (e.g.
+    /// early-boot `EROFS`, where `self.dirty` remains `true` for deferred `try_flush_pending`).
+    pub fn forget_peer_with_persist_status(
+        &mut self,
+        bt_mac: Option<&str>,
+        controller_id: Option<&str>,
+    ) -> (ForgetPeerOutcome, Option<HapError>) {
         let norm_mac = bt_mac.and_then(normalize_bt_mac);
         let mut matched = ForgetMatchSource::None;
         let target_cid: Option<String> = if let Some(cid) = controller_id {
@@ -401,7 +416,7 @@ impl PairingStore {
             cleared_last_bt_mac = true;
         }
 
-        if removed_controller
+        let persist_err = if removed_controller
             || removed_peer_metadata
             || cleared_last_bt_mac
             || self.dirty
@@ -410,20 +425,26 @@ impl PairingStore {
             if !self.bt_peers.is_empty() || self.last_bt_mac.is_some() {
                 self.format = StoreFormat::Json;
             }
-            self.save_and_finalize()?;
-        } else if !self.pending_legacy_cleanup.is_empty() {
-            let _ = self.cleanup_pending_legacy_files();
-        }
+            self.save_and_finalize().err()
+        } else {
+            if !self.pending_legacy_cleanup.is_empty() {
+                let _ = self.cleanup_pending_legacy_files();
+            }
+            None
+        };
 
-        Ok(ForgetPeerOutcome {
-            resolved_bt_mac,
-            removed_controller_id,
-            matched,
-            removed_controller,
-            removed_peer_metadata,
-            cleared_last_bt_mac,
-            remaining_controllers: self.controllers.len(),
-        })
+        (
+            ForgetPeerOutcome {
+                resolved_bt_mac,
+                removed_controller_id,
+                matched,
+                removed_controller,
+                removed_peer_metadata,
+                cleared_last_bt_mac,
+                remaining_controllers: self.controllers.len(),
+            },
+            persist_err,
+        )
     }
 
     /// Atomically clears all paired HAP controllers, Bluetooth peer mappings, RFCOMM channels,

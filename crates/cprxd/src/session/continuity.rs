@@ -2,7 +2,10 @@
 //! Event-driven Control NDJSON IPC server (`control.sock`) and command dispatcher.
 
 use super::hid_sink::dispatch_continuity_hid;
-use super::{DEFAULT_PAIRING_MODE_TIMEOUT, SharedRuntimeState, format_mode_change_request_summary};
+use super::{
+    DEFAULT_PAIRING_MODE_TIMEOUT, SharedRuntimeState, format_mode_change_request_summary,
+    policy::resolve_disconnect_targets,
+};
 use crate::ipc::{
     ContinuityCommand, ContinuityEvent, ControlServer, Entity, GpsDgramServer, ModeTransferType,
     ResourceConstraint, SpeechMode,
@@ -147,22 +150,20 @@ pub(super) fn handle_continuity_command(state: &Arc<SharedRuntimeState>, cmd: Co
             // by Phone A still associated on Wi-Fi (even when DisconnectSession arrived with bt_mac=None).
             let norm_mac = bt_mac.as_deref().and_then(normalize_mac);
             let active_peer = state.active_session_peer();
-            let active_cid = active_peer.as_ref().map(|(cid, _)| cid.clone());
-            let active_ip = active_peer.as_ref().map(|(_, ip)| *ip);
             let mapped_cid = norm_mac
                 .as_deref()
                 .and_then(|m| state.lookup_controller_for_mac(m));
-            let mapped_mac = active_cid
-                .as_deref()
-                .and_then(|cid| state.lookup_mac_for_controller(cid));
-            let eff_mac = norm_mac.or(mapped_mac);
-            let eff_cid = mapped_cid.or(active_cid);
+            let active_mapped_mac = active_peer
+                .as_ref()
+                .and_then(|(cid, _)| state.lookup_mac_for_controller(cid));
+            let targets =
+                resolve_disconnect_targets(norm_mac, mapped_cid, active_peer, active_mapped_mac);
+            let eff_mac = targets.effective_bt_mac;
             let was_wifi_active = state.session_ctl.is_active();
-            let in_pairing = state.policy.on_disconnect_session(
+            let in_pairing = state.policy.on_disconnect_session_peers(
                 Instant::now(),
-                eff_mac.clone(),
-                eff_cid,
-                active_ip,
+                targets.primary,
+                targets.displaced_active,
                 was_wifi_active,
             );
             cprx_life!(
@@ -179,7 +180,7 @@ pub(super) fn handle_continuity_command(state: &Arc<SharedRuntimeState>, cmd: Co
                 cprx_err!("DisconnectSession clear_last_bt_mac failed: {e}");
             }
             #[cfg(all(target_os = "linux", feature = "bluez-dbus"))]
-            if let Some(ctl) = state.bt_ctl.lock().ok().and_then(|g| g.clone()) {
+            if let Some(ctl) = state.bt_ctl() {
                 ctl.defer_paging(Duration::from_secs(2));
                 if let Some(target_mac) = eff_mac {
                     ctl.request_disconnect(Some(target_mac), clear_flag);
@@ -215,7 +216,7 @@ pub(super) fn handle_continuity_command(state: &Arc<SharedRuntimeState>, cmd: Co
             }
             state.clear_ctrl_inviter_pause();
             #[cfg(all(target_os = "linux", feature = "bluez-dbus"))]
-            if let Some(ctl) = state.bt_ctl.lock().ok().and_then(|g| g.clone()) {
+            if let Some(ctl) = state.bt_ctl() {
                 ctl.trigger_connect(norm_target);
             }
             #[cfg(not(all(target_os = "linux", feature = "bluez-dbus")))]
@@ -237,31 +238,26 @@ pub(super) fn handle_continuity_command(state: &Arc<SharedRuntimeState>, cmd: Co
             state.send_mdns_goodbye();
 
             let norm_mac = bt_mac.as_deref().and_then(normalize_mac);
-            let outcome = state.store.lock().ok().and_then(|mut s| {
+            let (removed, removed_cid, matched, remaining_controllers, eff_mac) = if let Ok(mut s) =
+                state.store.lock()
+            {
                 s.sync_from_disk();
-                match s.forget_peer(bt_mac.as_deref(), controller_id.as_deref()) {
-                    Ok(out) => Some(out),
-                    Err(e) => {
-                        cprx_err!("ForgetDevice PairingStore update failed: {e}");
-                        None
-                    }
+                let (out, persist_err) =
+                    s.forget_peer_with_persist_status(bt_mac.as_deref(), controller_id.as_deref());
+                if let Some(e) = persist_err
+                    && !is_read_only_fs_error(&e)
+                {
+                    cprx_err!("ForgetDevice PairingStore update failed: {e}");
                 }
-            });
-            let (removed, removed_cid, matched, remaining_controllers, eff_mac) = match outcome {
-                Some(out) => (
+                (
                     out.removed_controller,
                     out.removed_controller_id,
                     out.matched.as_str(),
                     out.remaining_controllers,
                     out.resolved_bt_mac.or(norm_mac),
-                ),
-                None => (
-                    false,
-                    None,
-                    "error",
-                    state.store.lock().map(|s| s.paired_count()).unwrap_or(0),
-                    norm_mac,
-                ),
+                )
+            } else {
+                (false, None, "error", 0, norm_mac)
             };
             if let Ok(mut g) = state.last_bt_peer_mac.lock()
                 && (eff_mac.is_none() || g.as_ref().map(|(m, _)| m.as_str()) == eff_mac.as_deref())
@@ -297,7 +293,7 @@ pub(super) fn handle_continuity_command(state: &Arc<SharedRuntimeState>, cmd: Co
             );
 
             #[cfg(all(target_os = "linux", feature = "bluez-dbus"))]
-            if let Some(ctl) = state.bt_ctl.lock().ok().and_then(|g| g.clone()) {
+            if let Some(ctl) = state.bt_ctl() {
                 if remaining_controllers == 0 {
                     ctl.reset_for_cleared_pairings(eff_mac);
                 } else {
@@ -328,6 +324,7 @@ pub(super) fn handle_continuity_command(state: &Arc<SharedRuntimeState>, cmd: Co
             }
             if let Ok(mut s) = state.store.lock()
                 && let Err(e) = s.clear_all_pairings()
+                && !is_read_only_fs_error(&e)
             {
                 cprx_err!("ClearPairings clear_all_pairings failed: {e}");
             }
@@ -335,7 +332,7 @@ pub(super) fn handle_continuity_command(state: &Arc<SharedRuntimeState>, cmd: Co
                 *c = None;
             }
             #[cfg(all(target_os = "linux", feature = "bluez-dbus"))]
-            if let Some(ctl) = state.bt_ctl.lock().ok().and_then(|g| g.clone()) {
+            if let Some(ctl) = state.bt_ctl() {
                 ctl.reset_for_cleared_pairings(None);
             }
             state.session_ctl.disconnect_active();

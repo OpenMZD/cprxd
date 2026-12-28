@@ -317,9 +317,7 @@ impl RtspCallbacks for DaemonRtspCallbacks {
             self.state.emit_radio_priority(true);
         }
         #[cfg(all(target_os = "linux", feature = "bluez-dbus"))]
-        if let Ok(g) = self.state.bt_ctl.lock()
-            && let Some(ref ctl) = *g
-        {
+        if let Some(ctl) = self.state.bt_ctl() {
             ctl.set_wifi_carplay_active(true);
         }
         self.state
@@ -424,9 +422,7 @@ impl RtspCallbacks for DaemonRtspCallbacks {
         self.state.restore_bt_coex("session_ended");
         self.state.clear_carplay_incoming();
         #[cfg(all(target_os = "linux", feature = "bluez-dbus"))]
-        if let Ok(g) = self.state.bt_ctl.lock()
-            && let Some(ref ctl) = *g
-        {
+        if let Some(ctl) = self.state.bt_ctl() {
             ctl.set_wifi_carplay_active(false);
         }
         self.state.clear_phone_time_on_session_end();
@@ -656,9 +652,7 @@ impl RtspCallbacks for DaemonRtspCallbacks {
         cprx_life!("DISABLE_BLUETOOTH", "device_id={safe_id} action={action}");
         self.state.pause_bt_paging(Duration::from_secs(10));
         #[cfg(all(target_os = "linux", feature = "bluez-dbus"))]
-        if let Ok(g) = self.state.bt_ctl.lock()
-            && let Some(ref ctl) = *g
-        {
+        if let Some(ctl) = self.state.bt_ctl() {
             let mac = if device_id.is_empty() {
                 None
             } else {

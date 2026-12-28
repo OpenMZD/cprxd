@@ -450,3 +450,142 @@ fn record_suppressed_does_not_merge_distinct_phones_on_dhcp_ip_reuse() {
             .is_ok()
     );
 }
+
+impl ConnectionPolicy {
+    pub fn on_disconnect_session(
+        &self,
+        now: Instant,
+        bt_mac: Option<String>,
+        controller_id: Option<String>,
+        peer_ip: Option<IpAddr>,
+        session_active: bool,
+    ) -> bool {
+        let primary = if bt_mac.is_some() || controller_id.is_some() || peer_ip.is_some() {
+            Some(DisplacedPeer {
+                bt_mac,
+                controller_id,
+                peer_ip,
+                persist_after_pairing_exit: true,
+            })
+        } else {
+            None
+        };
+        self.on_disconnect_session_peers(now, primary, None, session_active)
+    }
+
+    pub fn record_peer_disconnected(
+        &self,
+        bt_mac: Option<String>,
+        controller_id: Option<String>,
+        peer_ip: Option<IpAddr>,
+    ) {
+        let now = Instant::now();
+        let mut st = self.lock();
+        st.prune_expired(now);
+        st.bt_handoff_auth_until = None;
+        if matches!(st.hold, HoldMode::TargetedConnect { .. }) {
+            st.hold = HoldMode::Open;
+        }
+        st.record_suppressed(
+            bt_mac,
+            controller_id,
+            peer_ip,
+            SuppressionKind::Displaced {
+                expires_with_pairing_until: None,
+                persist_after_pairing_exit: true,
+            },
+        );
+    }
+
+    pub fn apply_post_creds_coex_off(
+        &self,
+        my_gen: u32,
+        stop: &AtomicBool,
+        is_active: impl FnOnce() -> bool,
+    ) -> (bool, bool) {
+        let now = Instant::now();
+        let mut st = self.lock();
+        let pairing_active = st.is_bt_pairing(now);
+        st.coex
+            .set_off_for_handoff(my_gen, "post_wifi_creds", pairing_active, stop, is_active)
+    }
+
+    pub fn allocate_handoff_gen_for_test(&self) -> u32 {
+        let mut st = self.lock();
+        let g = st.coex.begin_bootstrap_handoff();
+        st.coex.clear_pending_bootstrap();
+        g
+    }
+
+    pub fn enter_coex_session_live_for_test(&self, stop: &AtomicBool) -> bool {
+        let now = Instant::now();
+        let mut st = self.lock();
+        let pairing_active = st.is_bt_pairing(now);
+        st.coex.enter_session_live(pairing_active, stop)
+    }
+
+    pub fn set_user_disconnected(&self, active: bool) {
+        let mut st = self.lock();
+        if active {
+            st.hold = HoldMode::UserDisconnected {
+                scoped_to_mac: false,
+            };
+        } else if matches!(st.hold, HoldMode::UserDisconnected { .. }) {
+            st.hold = HoldMode::Open;
+        } else if let HoldMode::PairingWindow {
+            ref mut restore_user_disconnect,
+            ..
+        } = st.hold
+        {
+            *restore_user_disconnect = None;
+        }
+    }
+}
+
+#[test]
+fn unrelated_forgotten_peer_never_defeats_unscoped_user_disconnected_hold() {
+    let stop = AtomicBool::new(false);
+    let policy = ConnectionPolicy::new(true);
+    let t0 = Instant::now();
+    let phone_a = "02:AA:BB:CC:DD:01";
+    let phone_b = "02:AA:BB:CC:DD:02";
+    let phone_c = "02:AA:BB:CC:DD:03";
+    let cid_a = "11111111-1111-4111-8111-111111111111";
+    let cid_c = "33333333-3333-4333-8333-333333333333";
+    let ip_a: IpAddr = "198.51.100.11".parse().unwrap();
+
+    // 1) Earlier in the drive, Phone C is forgotten; Phone A later connects and goes live.
+    policy.on_forget_device(t0, Some(phone_c.into()), Some(cid_c.into()), None, 1, false);
+    assert!(policy.on_session_live(&stop));
+    assert!(!policy.is_user_disconnected());
+
+    // 2) Later unscoped DisconnectSession (idle or unmapped active Wi-Fi) arms a blank hold.
+    let t1 = t0 + Duration::from_secs(30);
+    policy.on_disconnect_session(t1, None, Some(cid_a.into()), Some(ip_a), true);
+    assert!(policy.is_user_disconnected());
+
+    // 3) Background Device1.Connected from Phone A MUST NOT clear the blank hold just because
+    //    unrelated Forgotten Phone C is still in suppressed_peers.
+    let t2 = t1 + Duration::from_secs(2);
+    assert!(!policy.on_device_connected(Some(phone_a), t2, false));
+    assert!(policy.is_user_disconnected());
+    assert!(policy.is_paging_suppressed(t2));
+
+    // 4) Explicit inbound Profile1.NewConnection from Phone A clears the blank hold while keeping
+    //    Forgotten Phone C blocked.
+    let t3 = t2 + Duration::from_secs(2);
+    assert!(policy.on_inbound_profile_connection(Some(phone_a), t3, false));
+    assert!(!policy.is_user_disconnected());
+    assert!(!policy.on_device_connected(Some(phone_c), t3, false));
+    assert!(!policy.on_inbound_profile_connection(Some(phone_c), t3, false));
+
+    // 5) Scoped DisconnectSession(Phone A) still allows unsuppressed Phone B to clear the hold
+    //    on Device1.Connected while keeping both Phone A and Forgotten Phone C blocked.
+    let t4 = t3 + Duration::from_secs(5);
+    policy.on_disconnect_session(t4, Some(phone_a.into()), Some(cid_a.into()), None, false);
+    assert!(!policy.on_device_connected(Some(phone_a), t4, false));
+    assert!(!policy.on_device_connected(Some(phone_c), t4, false));
+    assert!(policy.on_device_connected(Some(phone_b), t4, false));
+    assert!(!policy.is_user_disconnected());
+    assert!(!policy.on_device_connected(Some(phone_a), t4, false));
+}

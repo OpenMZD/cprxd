@@ -45,7 +45,7 @@
    - Immediately closes its `--vpu-sock` connection (sending EOF to the video decoder).
    - Silences and releases ALSA rings, resets the touch tracker, synthetic pulse queue, and knob coalescer, and stays ready for the next phone without exiting.
 4. **Crash-restart idempotency:** Host clients detect EOF on `control.sock` and `vpu-stream.sock`, clear CarPlay overlays/audio/radio priority/phone time, and reconnect to `/run/cprxd/control.sock` once `cprxd` restarts. On accept, `cprxd` immediately sends `Hello` followed by current `RadioPriority`, plus `SessionState`, active `LocationControl`, and any active `TimeObservation` snapshots if a session is live.
-5. **Clean shutdown (`SIGTERM` / `SIGINT`):** Tears down any active session, restores balanced radio coex (`RadioPriority { wifi_priority: false }` / `bt_coex_state=1`), removes its bound Unix sockets cleanly, and exits with status `0`.
+5. **Clean shutdown (`SIGTERM` / `SIGINT`):** Tears down any active session, restores balanced radio coex (`RadioPriority { wifi_priority: false }`), removes its bound Unix sockets cleanly, and exits with status `0`.
 
 ---
 
@@ -152,7 +152,7 @@ Every message is a single UTF-8 JSON object terminated by `\n`:
    - **Paired with active `set_pairing_mode { active: true }` (*Pair New Phone*):** records the disconnected peer MAC inside the bounded pairing window so canceling `set_pairing_mode { active: false }` or letting the 180 s timeout expire resumes discovery cleanly.
 10. **`set_pairing_mode`** — Required field: `active` (`bool`).  
     `{"v":1,"ts_ms":1017,"cmd":{"type":"set_pairing_mode","active":true}}`  
-    Explicitly opens/closes a bounded (`180 s` safety timeout) Bluetooth pairing window: when `active: true`, immediately disconnects any live CarPlay session, clears cached `_carplay-ctrl` peers, sends an mDNS goodbye, restores balanced Wi-Fi/BT coex (`RadioPriority { wifi_priority: false }` / `bt_coex_state=1`), suppresses `_airplay._tcp` mDNS ads / `_carplay-ctrl` invites, refuses incoming Wi-Fi TCP/RTSP auto-reconnects, and holds off the previous BT peer (while immediately allowing any newly paired peer); when `active: false` (or on `WifiCredentialsSent` / timeout expiry), clears the bounded pairing hold and resumes discovery unless a pre-existing standalone `disconnect_session` hold is active.
+    Explicitly opens/closes a bounded (`180 s` safety timeout) Bluetooth pairing window: when `active: true`, immediately disconnects any live CarPlay session, clears cached `_carplay-ctrl` peers, sends an mDNS goodbye, restores balanced Wi-Fi/BT coex (`RadioPriority { wifi_priority: false }`), suppresses `_airplay._tcp` mDNS ads / `_carplay-ctrl` invites, refuses incoming Wi-Fi TCP/RTSP auto-reconnects, and holds off the previous BT peer (while immediately allowing any newly paired peer); when `active: false` (or on `WifiCredentialsSent` / timeout expiry), clears the bounded pairing hold and resumes discovery unless a pre-existing standalone `disconnect_session` hold is active.
 11. **`forget_device`** — Optional fields: `bt_mac` (`string | null`, `1..=32` chars, no control chars), `controller_id` (`string | null`, `1..=128` chars, no control chars).  
     `{"v":1,"ts_ms":1019,"cmd":{"type":"forget_device","bt_mac":"02:00:00:00:00:01","controller_id":"11111111-2222-4333-8444-555555555555"}}`  
     Minimal form: `{"v":1,"ts_ms":1020,"cmd":{"type":"forget_device"}}`  

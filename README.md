@@ -26,7 +26,7 @@ aeharding/cprxd (this repo)        Standalone head-unit-agnostic GPL-3.0 Wireles
 
 - `mzd-kit` owns `/run/mzd/*` (`0750`, L1-binds-all, pure zero-JSON binary C-ABI + `camera.shm` + `mzdd`-owned `/run/mzd/healthy` + sole sysfs `bt_coex_state`).
 - `cprxd` stays strictly head-unit-agnostic & quarantined at `/run/cprxd/{control,hid}.sock` (`cprxd` binds both `0660`; connects to `--vpu-sock /run/mzd/vpu-stream.sock` as a client when layered onto `mzd-kit`).
-- `greenlight` is the pure Guest UI/OS consuming pinned `mzd-kit-base` + optional `cprxd` `mzd-pack` sidecar layer (`--vpu-sock /run/mzd/vpu-stream.sock --bt-coex-path=none --bose-split`).
+- `greenlight` is the pure Guest UI/OS consuming pinned `mzd-kit-base` + optional `cprxd` `mzd-pack` sidecar layer (`--vpu-sock /run/mzd/vpu-stream.sock --bose-split`).
 
 ## Architecture
 

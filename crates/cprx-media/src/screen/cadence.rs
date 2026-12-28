@@ -39,24 +39,6 @@ pub fn ntp_pts_delta_us(prev_ntp: u64, cur_ntp: u64) -> Option<u32> {
         .then_some(dt_us)
 }
 
-/// Compact in-place shellsort (~80 B codegen vs ~8 KiB driftsort; <0.1 ms once/30s).
-fn shellsort_u32(vals: &mut [u32]) {
-    let n = vals.len();
-    let mut gap = n / 2;
-    while gap > 0 {
-        for i in gap..n {
-            let v = vals[i];
-            let mut j = i;
-            while j >= gap && vals[j - gap] > v {
-                vals[j] = vals[j - gap];
-                j -= gap;
-            }
-            vals[j] = v;
-        }
-        gap /= 2;
-    }
-}
-
 #[inline]
 fn percentile_tenths_ms(sorted: &[u32], pct: usize) -> (u32, u32) {
     let n = sorted.len();
@@ -95,7 +77,7 @@ pub fn format_cadence_summary(
 
     let n = dts.len();
     debug_assert!(n > 0);
-    shellsort_u32(dts);
+    dts.sort_unstable();
     let (p50_i, p50_f) = percentile_tenths_ms(dts, 50);
     let (p95_i, p95_f) = percentile_tenths_ms(dts, 95);
     let (p99_i, p99_f) = percentile_tenths_ms(dts, 99);
@@ -125,7 +107,7 @@ pub fn format_cadence_summary(
         metrics.clump_lt4,
     );
     if !pts_dts.is_empty() {
-        shellsort_u32(pts_dts);
+        pts_dts.sort_unstable();
         let (pp50_i, pp50_f) = percentile_tenths_ms(pts_dts, 50);
         let (pp95_i, pp95_f) = percentile_tenths_ms(pts_dts, 95);
         let _ = write!(

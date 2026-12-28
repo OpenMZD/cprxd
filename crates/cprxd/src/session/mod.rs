@@ -4,6 +4,8 @@
 mod bt_map;
 mod coex;
 mod continuity;
+#[cfg(test)]
+mod continuity_tests;
 mod hid_sink;
 mod info_cache;
 mod location;

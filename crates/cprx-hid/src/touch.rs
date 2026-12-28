@@ -93,7 +93,7 @@ impl TouchTracker {
 
         for c in contacts {
             let idx = usize::from(c.slot);
-            if idx >= MAX_SLOTS {
+            if idx >= MAX_SLOTS || (!self.cfg.multitouch && idx != 0) {
                 continue;
             }
             let x = c.x.min(self.cfg.display_width);
@@ -108,7 +108,7 @@ impl TouchTracker {
                     emit_now = true;
                 }
             } else if s.active {
-                if (self.cfg.multitouch || idx == 0) && (x != s.x || y != s.y) {
+                if x != s.x || y != s.y {
                     need_pre_up_move = true;
                 }
                 pending_lifts[idx] = Some((x, y));
@@ -270,6 +270,27 @@ mod tests {
         assert_eq!(
             r.report.unwrap(),
             build_touch_tap_report(false, true, 800, 480)
+        );
+        // Non-zero slots in single-touch mode are ignored without emitting redundant slot-0 reports.
+        assert!(
+            tracker
+                .feed(&[TouchContact {
+                    slot: 1,
+                    down: true,
+                    x: 120,
+                    y: 200,
+                }])
+                .is_empty()
+        );
+        assert!(
+            tracker
+                .feed(&[TouchContact {
+                    slot: 1,
+                    down: false,
+                    x: 120,
+                    y: 200,
+                }])
+                .is_empty()
         );
         tracker.reset();
         let mt_tap = build_touch_tap_report(true, true, 42, 438);

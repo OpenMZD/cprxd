@@ -784,10 +784,10 @@ fn main() -> ExitCode {
 
     cprx_life!("DAEMON_SHUTDOWN", "reason=signal");
     stop.store(true, Ordering::SeqCst);
-    state.signal_shutdown_wakes();
     session_ctl.disconnect_for_shutdown();
     state.clear_carplay_incoming();
     state.restore_bt_coex("shutdown");
+    state.signal_shutdown_wakes();
     if let Some(h) = hid_handle {
         let _ = h.join();
     }

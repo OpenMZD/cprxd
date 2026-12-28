@@ -631,6 +631,15 @@ pub fn spawn_continuity_loop(
                     };
                 }
             }
+
+            // Guarantee final RadioPriority(false) and any queued shutdown events flush before
+            // control.sock closes, even if this loop woke immediately on stop=true.
+            state.restore_bt_coex("shutdown");
+            if let Some(ref mut srv) = server {
+                for ev in state.continuity_out.drain_all() {
+                    srv.broadcast_event(log::mono_ms(), &ev);
+                }
+            }
         })
         .inspect_err(|e| cprx_err!("spawn cprx-control thread failed: {e}"))
         .ok()

@@ -27,7 +27,7 @@
       "max_prod_loc": 798
     },
     "crates/cprxd/src/session/continuity.rs": {
-      "max_prod_loc": 637
+      "max_prod_loc": 646
     },
     "crates/cprxd/src/session/mod.rs": {
       "max_prod_loc": 2091
@@ -36,7 +36,7 @@
       "max_prod_loc": 925
     },
     "crates/cprxd/src/session/tests.rs": {
-      "max_test_loc": 3819
+      "max_test_loc": 3598
     },
     "crates/cprxd/src/sim.rs": {
       "max_prod_loc": 1658,

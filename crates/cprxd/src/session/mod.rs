@@ -9,15 +9,17 @@ mod continuity_tests;
 mod hid_sink;
 mod info_cache;
 mod location;
+mod outbox;
 mod phone_time;
 mod rtsp_callbacks;
 #[cfg(test)]
 mod tests;
 
-pub use continuity::{ContinuityOutbox, spawn_continuity_loop};
+pub use continuity::spawn_continuity_loop;
 #[cfg(feature = "sim")]
 pub(crate) use hid_sink::format_send_hid_detail;
 pub use hid_sink::{DaemonMixerCallbacks, HidBridgeSink};
+pub use outbox::ContinuityOutbox;
 pub use rtsp_callbacks::DaemonRtspCallbacks;
 #[cfg(feature = "sim")]
 pub(crate) use rtsp_callbacks::map_iap2_maneuver;

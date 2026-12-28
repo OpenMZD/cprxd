@@ -9,15 +9,7 @@ use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::thread;
 
-fn spawn_test_control_loop(
-    tag: &str,
-) -> (
-    PathBuf,
-    Arc<SharedRuntimeState>,
-    Arc<AtomicBool>,
-    thread::JoinHandle<()>,
-    BufReader<UnixStream>,
-) {
+fn make_test_state(tag: &str) -> (PathBuf, Arc<SharedRuntimeState>, Arc<AtomicBool>) {
     let dir = std::env::temp_dir().join(format!(
         "cprx-{tag}-{}-{}",
         std::process::id(),
@@ -34,7 +26,7 @@ fn spawn_test_control_loop(
     ));
     let stop = Arc::new(AtomicBool::new(false));
     let st = SharedRuntimeState::new(
-        cfg.clone(),
+        cfg,
         Arc::clone(&stop),
         "02:11:22:33:44:60".into(),
         [2, 0x11, 0x22, 0x33, 0x44, 0x60],
@@ -43,11 +35,13 @@ fn spawn_test_control_loop(
         store,
         ActiveSessionControl::new(),
     );
-    let ctl_handle = spawn_continuity_loop(Arc::clone(&st), Arc::clone(&stop))
-        .expect("cprx-control thread must spawn");
+    (dir, st, stop)
+}
+
+fn connect_test_control_client(sock: &std::path::Path) -> UnixStream {
     let deadline = Instant::now() + Duration::from_secs(1);
     let client = loop {
-        match UnixStream::connect(&cfg.control_sock) {
+        match UnixStream::connect(sock) {
             Ok(s) => break s,
             Err(e)
                 if matches!(
@@ -63,6 +57,35 @@ fn spawn_test_control_loop(
     client
         .set_read_timeout(Some(Duration::from_millis(500)))
         .unwrap();
+    client
+}
+
+fn read_all_lines_until_eof(reader: &mut BufReader<UnixStream>) -> Vec<String> {
+    let mut lines = Vec::new();
+    let mut line = String::new();
+    loop {
+        line.clear();
+        match reader.read_line(&mut line) {
+            Ok(0) | Err(_) => break,
+            Ok(_) => lines.push(line.clone()),
+        }
+    }
+    lines
+}
+
+fn spawn_test_control_loop(
+    tag: &str,
+) -> (
+    PathBuf,
+    Arc<SharedRuntimeState>,
+    Arc<AtomicBool>,
+    thread::JoinHandle<()>,
+    BufReader<UnixStream>,
+) {
+    let (dir, st, stop) = make_test_state(tag);
+    let ctl_handle = spawn_continuity_loop(Arc::clone(&st), Arc::clone(&stop))
+        .expect("cprx-control thread must spawn");
+    let client = connect_test_control_client(&st.cfg.control_sock);
     let mut reader = BufReader::new(client);
     let mut line = String::new();
     reader.read_line(&mut line).unwrap(); // Hello
@@ -73,64 +96,20 @@ fn spawn_test_control_loop(
 
 #[test]
 fn continuity_loop_wakes_immediately_on_eventfd_for_commands_and_events() {
-    let dir = std::env::temp_dir().join(format!(
-        "cprxd-ctl-poll-{}-{}",
-        std::process::id(),
-        log::mono_us()
-    ));
-    std::fs::create_dir_all(&dir).unwrap();
-
-    let mut cfg = EnvConfig::from_env();
-    cfg.homekit_path = dir.join("homekit.bin");
-    cfg.bt_cache_path = dir.join("bt-last.txt");
-    cfg.control_sock = dir.join("control.sock");
-    cfg.gps_sock = dir.join("gps.sock");
-
-    let store = Arc::new(Mutex::new(
-        PairingStore::generate_fresh(cfg.homekit_path.clone()).unwrap(),
-    ));
-    let stop = Arc::new(AtomicBool::new(false));
-    let st = SharedRuntimeState::new(
-        cfg.clone(),
-        Arc::clone(&stop),
-        "02:11:22:33:44:59".into(),
-        [2, 0x11, 0x22, 0x33, 0x44, 0x59],
-        "02:11:22:33:44:59".into(),
-        [2, 0x11, 0x22, 0x33, 0x44, 0x59],
-        store,
-        ActiveSessionControl::new(),
-    );
-
+    let (dir, st, stop) = make_test_state("poll");
     let ctl_handle = spawn_continuity_loop(Arc::clone(&st), Arc::clone(&stop))
         .expect("cprx-control thread must spawn");
     for _ in 0..40 {
-        if cfg.control_sock.exists() {
+        if st.cfg.control_sock.exists() {
             break;
         }
         thread::sleep(Duration::from_millis(5));
     }
-    assert!(cfg.control_sock.exists(), "control.sock must be bound");
+    assert!(st.cfg.control_sock.exists(), "control.sock must be bound");
 
     // 1) Connect -> listener fd wakes poll(2) immediately and sends Hello + RadioPriority (< 200 ms)
     let t_conn = Instant::now();
-    let mut client = {
-        let deadline = Instant::now() + Duration::from_millis(250);
-        loop {
-            match UnixStream::connect(&cfg.control_sock) {
-                Ok(s) => break s,
-                Err(e)
-                    if e.kind() == std::io::ErrorKind::ConnectionRefused
-                        && Instant::now() < deadline =>
-                {
-                    thread::sleep(Duration::from_millis(2));
-                }
-                Err(e) => panic!("failed to connect to control.sock: {e}"),
-            }
-        }
-    };
-    client
-        .set_read_timeout(Some(Duration::from_millis(500)))
-        .unwrap();
+    let mut client = connect_test_control_client(&st.cfg.control_sock);
     let mut reader = BufReader::new(client.try_clone().unwrap());
 
     let mut line1 = String::new();
@@ -189,7 +168,7 @@ fn continuity_loop_wakes_immediately_on_eventfd_for_commands_and_events() {
     st.signal_shutdown_wakes();
     ctl_handle.join().expect("cprx-control thread join");
     assert!(
-        !cfg.control_sock.exists() && t_stop.elapsed().as_millis() < 250,
+        !st.cfg.control_sock.exists() && t_stop.elapsed().as_millis() < 250,
         "cprx-control did not exit promptly on wake-signaled shutdown"
     );
 
@@ -251,14 +230,7 @@ fn continuity_loop_services_coex_watchdog_deadline_and_emits_radio_priority_with
     st.signal_shutdown_wakes();
     ctl_handle.join().expect("cprx-control join");
 
-    let mut tail_events = Vec::new();
-    loop {
-        line.clear();
-        match reader.read_line(&mut line) {
-            Ok(0) | Err(_) => break,
-            Ok(_) => tail_events.push(line.clone()),
-        }
-    }
+    let tail_events = read_all_lines_until_eof(&mut reader);
     let false_count = tail_events
         .iter()
         .filter(|l| l.contains(r#""type":"radio_priority","wifi_priority":false"#))
@@ -274,7 +246,6 @@ fn continuity_loop_services_coex_watchdog_deadline_and_emits_radio_priority_with
 #[test]
 fn shutdown_flushes_radio_priority_false_even_when_control_loop_wakes_before_caller_restore() {
     let (dir, st, stop, ctl_handle, mut reader) = spawn_test_control_loop("sdr");
-    let mut line = String::new();
 
     // Raise wifi_priority=true, then signal stop+wake WITHOUT calling restore_bt_coex first:
     // cprx-control's post-loop shutdown flush must restore coex and deliver wifi_priority=false.
@@ -284,48 +255,83 @@ fn shutdown_flushes_radio_priority_false_even_when_control_loop_wakes_before_cal
     st.signal_shutdown_wakes();
     ctl_handle.join().expect("cprx-control join");
 
-    let mut received = String::new();
-    loop {
-        line.clear();
-        match reader.read_line(&mut line) {
-            Ok(0) | Err(_) => break,
-            Ok(_) => received.push_str(&line),
-        }
-    }
-    assert!(
-        received.contains(r#""type":"radio_priority","wifi_priority":false"#),
-        "post-loop shutdown flush must emit RadioPriority(false) before EOF: {received:?}"
+    let received = read_all_lines_until_eof(&mut reader);
+    let false_count = received
+        .iter()
+        .filter(|l| l.contains(r#""type":"radio_priority","wifi_priority":false"#))
+        .count();
+    assert_eq!(
+        false_count, 1,
+        "post-loop shutdown flush must emit exactly one RadioPriority(false) before EOF: {received:?}"
     );
     assert!(!st.bt_coex.is_wifi_priority());
     let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
-fn stale_generation_timer_arms_cannot_clobber_newer_coex_watchdog_or_iap2_defer() {
-    let dir = std::env::temp_dir().join(format!(
-        "cprx-tgen-{}-{}",
-        std::process::id(),
-        log::mono_us()
-    ));
-    std::fs::create_dir_all(&dir).unwrap();
-
-    let mut cfg = EnvConfig::from_env();
-    cfg.homekit_path = dir.join("homekit.bin");
-    cfg.bt_cache_path = dir.join("bt-last.txt");
-    let store = Arc::new(Mutex::new(
-        PairingStore::generate_fresh(cfg.homekit_path.clone()).unwrap(),
-    ));
-    let stop = Arc::new(AtomicBool::new(false));
-    let st = SharedRuntimeState::new(
-        cfg,
-        Arc::clone(&stop),
-        "02:11:22:33:44:62".into(),
-        [2, 0x11, 0x22, 0x33, 0x44, 0x62],
-        "02:11:22:33:44:62".into(),
-        [2, 0x11, 0x22, 0x33, 0x44, 0x62],
-        store,
-        ActiveSessionControl::new(),
+fn shutdown_emits_radio_priority_false_when_caller_restore_preempted_before_emit() {
+    // Case A: Client observed broadcast `RadioPriority(true)`, then another thread won
+    // `bt_coex.restore_unconditional()` (`true -> false`) and was preempted BEFORE pushing
+    // `RadioPriority(false)` into `continuity_out`. Shutdown must still emit exactly one `false`.
+    let (dir1, st1, stop1, ctl1, mut reader1) = spawn_test_control_loop("pre1");
+    assert!(st1.bt_coex.enter_session_live(&stop1));
+    st1.emit_radio_priority(true);
+    let mut line = String::new();
+    reader1.read_line(&mut line).unwrap();
+    assert!(
+        line.contains(r#""type":"radio_priority","wifi_priority":true"#),
+        "expected broadcast RadioPriority(true), got {line:?}"
     );
+    // Simulate caller winning `restore_unconditional()` without yet pushing `RadioPriority(false)`.
+    assert!(st1.bt_coex.restore_unconditional("preempted_caller"));
+    stop1.store(true, Ordering::SeqCst);
+    st1.signal_shutdown_wakes();
+    ctl1.join().expect("cprx-control join");
+    let tail1 = read_all_lines_until_eof(&mut reader1);
+    let false_count1 = tail1
+        .iter()
+        .filter(|l| l.contains(r#""type":"radio_priority","wifi_priority":false"#))
+        .count();
+    assert_eq!(
+        false_count1, 1,
+        "broadcast preempted-restore shutdown must still emit exactly one RadioPriority(false): {tail1:?}"
+    );
+    let _ = std::fs::remove_dir_all(&dir1);
+
+    // Case B: Client observed `RadioPriority(true)` via `accept_pending` initial snapshot, then
+    // another thread won `restore_unconditional()` and was preempted before pushing `false`.
+    let (dir2, st2, stop2) = make_test_state("pre2");
+    assert!(st2.bt_coex.enter_session_live(&stop2));
+    let ctl2 = spawn_continuity_loop(Arc::clone(&st2), Arc::clone(&stop2))
+        .expect("cprx-control thread must spawn");
+    let mut reader2 = BufReader::new(connect_test_control_client(&st2.cfg.control_sock));
+    line.clear();
+    reader2.read_line(&mut line).unwrap(); // Hello
+    line.clear();
+    reader2.read_line(&mut line).unwrap(); // Initial RadioPriority(true)
+    assert!(
+        line.contains(r#""type":"radio_priority","wifi_priority":true"#),
+        "expected initial RadioPriority(true), got {line:?}"
+    );
+    assert!(st2.bt_coex.restore_unconditional("preempted_initial"));
+    stop2.store(true, Ordering::SeqCst);
+    st2.signal_shutdown_wakes();
+    ctl2.join().expect("cprx-control join");
+    let tail2 = read_all_lines_until_eof(&mut reader2);
+    let false_count2 = tail2
+        .iter()
+        .filter(|l| l.contains(r#""type":"radio_priority","wifi_priority":false"#))
+        .count();
+    assert_eq!(
+        false_count2, 1,
+        "initial-snapshot preempted-restore shutdown must still emit exactly one RadioPriority(false): {tail2:?}"
+    );
+    let _ = std::fs::remove_dir_all(&dir2);
+}
+
+#[test]
+fn stale_generation_timer_arms_cannot_clobber_newer_coex_watchdog_or_iap2_defer() {
+    let (dir, st, stop) = make_test_state("tgen");
 
     // 1) Coex watchdog: g1 enters wifi_priority=true, then g2 supersedes g1 and arms its own
     //    watchdog. A preempted stale `arm_coex_watchdog(g1, ...)` MUST NOT clobber g2!
@@ -381,30 +387,7 @@ fn mark_hid_session_reset_cancels_prior_pulses_synchronously_and_keeps_post_rese
     use cprx_hid::descriptors::HID_MEDIA_UUID;
     use cprx_hid::pulse::HidPulseSpec;
 
-    let dir = std::env::temp_dir().join(format!(
-        "cprx-hrst-{}-{}",
-        std::process::id(),
-        log::mono_us()
-    ));
-    std::fs::create_dir_all(&dir).unwrap();
-
-    let mut cfg = EnvConfig::from_env();
-    cfg.homekit_path = dir.join("homekit.bin");
-    cfg.bt_cache_path = dir.join("bt-last.txt");
-    let store = Arc::new(Mutex::new(
-        PairingStore::generate_fresh(cfg.homekit_path.clone()).unwrap(),
-    ));
-    let stop = Arc::new(AtomicBool::new(false));
-    let st = SharedRuntimeState::new(
-        cfg,
-        Arc::clone(&stop),
-        "02:11:22:33:44:63".into(),
-        [2, 0x11, 0x22, 0x33, 0x44, 0x63],
-        "02:11:22:33:44:63".into(),
-        [2, 0x11, 0x22, 0x33, 0x44, 0x63],
-        store,
-        ActiveSessionControl::new(),
-    );
+    let (dir, st, _stop) = make_test_state("hrst");
 
     // Session #1: one holding pulse + one pending pulse.
     assert!(st.hid_pulses.enqueue(HidPulseSpec::hid_report(

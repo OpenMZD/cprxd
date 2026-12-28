@@ -10,80 +10,16 @@ use crate::ipc::{
 };
 use crate::log;
 use crate::{cprx_err, cprx_info, cprx_life};
-use cprx_hid::wake::WakeNotifier;
 use cprx_iap2::bt_cache::{
     bt_rfcomm_channels_path, clear_bt_last, clear_bt_rfcomm_channels, format_mac,
     is_read_only_fs_err, parse_mac, remove_bt_rfcomm_channel,
 };
 use cprx_rtsp::events::EventPriority;
 use cprx_rtsp::server::build_change_modes_plist;
-use std::collections::VecDeque;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
-
-/// Thread-safe outbound Continuity event queue flushed by the event-driven Control IPC thread.
-#[derive(Clone)]
-pub struct ContinuityOutbox {
-    queue: Arc<Mutex<VecDeque<ContinuityEvent>>>,
-    wake: Option<Arc<WakeNotifier>>,
-}
-
-impl Default for ContinuityOutbox {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl ContinuityOutbox {
-    pub fn new() -> Self {
-        let wake = match WakeNotifier::new() {
-            Ok(w) => Some(Arc::new(w)),
-            Err(e) => {
-                cprx_err!("ContinuityOutbox WakeNotifier init failed (falling back to poll): {e}");
-                None
-            }
-        };
-        Self {
-            queue: Arc::new(Mutex::new(VecDeque::new())),
-            wake,
-        }
-    }
-
-    pub fn push(&self, evt: ContinuityEvent) {
-        if let Ok(mut q) = self.queue.lock() {
-            if q.len() >= 128 {
-                q.pop_front();
-            }
-            q.push_back(evt);
-        }
-        if let Some(ref w) = self.wake {
-            w.signal();
-        }
-    }
-
-    pub fn drain_all(&self) -> Vec<ContinuityEvent> {
-        self.queue
-            .lock()
-            .map(|mut q| q.drain(..).collect())
-            .unwrap_or_default()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.queue.lock().map(|q| q.is_empty()).unwrap_or(true)
-    }
-
-    pub fn wake_notifier(&self) -> Option<Arc<WakeNotifier>> {
-        self.wake.clone()
-    }
-
-    pub fn signal_wake(&self) {
-        if let Some(ref w) = self.wake {
-            w.signal();
-        }
-    }
-}
 
 #[allow(clippy::cognitive_complexity, clippy::too_many_lines)]
 pub(super) fn handle_continuity_command(state: &Arc<SharedRuntimeState>, cmd: ContinuityCommand) {
@@ -520,6 +456,52 @@ pub(super) fn handle_continuity_command(state: &Arc<SharedRuntimeState>, cmd: Co
     }
 }
 
+fn accept_control_clients(
+    srv: &mut ControlServer,
+    state: &SharedRuntimeState,
+    last_sent_wifi_priority: &mut bool,
+) {
+    // Only latch `last_sent_wifi_priority = true` (never clear to false) so an already-connected
+    // peer that observed `true` stays tracked until a broadcast `false` reaches every client.
+    let mut sent_initial_wifi_priority = false;
+    let accepted = srv.accept_pending(log::mono_ms(), || {
+        let initial = state.initial_control_events();
+        if initial.iter().any(|ev| {
+            matches!(
+                ev,
+                ContinuityEvent::RadioPriority {
+                    wifi_priority: true
+                }
+            )
+        }) {
+            sent_initial_wifi_priority = true;
+        }
+        initial
+    });
+    if accepted > 0 {
+        if sent_initial_wifi_priority {
+            *last_sent_wifi_priority = true;
+        }
+        cprx_info!(
+            "Control Unix IPC client connected (count={})",
+            srv.client_count()
+        );
+    }
+}
+
+fn flush_control_events(
+    srv: &mut ControlServer,
+    events: Vec<ContinuityEvent>,
+    last_sent_wifi_priority: &mut bool,
+) {
+    for ev in events {
+        if let ContinuityEvent::RadioPriority { wifi_priority } = ev {
+            *last_sent_wifi_priority = wifi_priority;
+        }
+        srv.broadcast_event(log::mono_ms(), &ev);
+    }
+}
+
 /// Spawns the event-driven Control NDJSON IPC server thread (`cprxd` binds `/run/cprxd/control.sock`
 /// `0660`), blocking in `poll(2)` over `[outbox_wake_fd, listener_fd, client_fds...]` for sub-ms
 /// command/event dispatch, session deadline timers, and zero idle polling wakeups.
@@ -547,6 +529,9 @@ pub fn spawn_continuity_loop(
 
             let wake = state.continuity_out.wake_notifier();
             let mut pfds: Vec<libc::pollfd> = Vec::with_capacity(12);
+            // Tracks whether any connected client has received `RadioPriority { wifi_priority: true }`
+            // without a subsequent broadcast `RadioPriority { wifi_priority: false }`.
+            let mut last_sent_wifi_priority = false;
 
             while !stop.load(Ordering::Acquire) {
                 // Drain wake fd strictly BEFORE checking inbound sockets, timers, & outbound queue
@@ -574,21 +559,14 @@ pub fn spawn_continuity_loop(
                 state.poll_session_timers(Instant::now());
 
                 // 2. Accept pending connections lazily (zero allocs/locks when no peer is pending)
-                if let Some(ref mut srv) = server
-                    && srv.accept_pending(log::mono_ms(), || state.initial_control_events()) > 0
-                {
-                    cprx_info!(
-                        "Control Unix IPC client connected (count={})",
-                        srv.client_count()
-                    );
+                if let Some(ref mut srv) = server {
+                    accept_control_clients(srv, &state, &mut last_sent_wifi_priority);
                 }
 
                 // 3. Flush outbound Control events to all connected Unix clients
                 let events = state.continuity_out.drain_all();
                 if let Some(ref mut srv) = server {
-                    for ev in events {
-                        srv.broadcast_event(log::mono_ms(), &ev);
-                    }
+                    flush_control_events(srv, events, &mut last_sent_wifi_priority);
                 }
 
                 if stop.load(Ordering::Acquire) {
@@ -633,11 +611,23 @@ pub fn spawn_continuity_loop(
             }
 
             // Guarantee final RadioPriority(false) and any queued shutdown events flush before
-            // control.sock closes, even if this loop woke immediately on stop=true.
+            // control.sock closes — even if this loop woke immediately on stop=true OR another
+            // thread won `bt_coex.restore_unconditional()` and was preempted before pushing
+            // `RadioPriority(false)` to `continuity_out`.
             state.restore_bt_coex("shutdown");
             if let Some(ref mut srv) = server {
-                for ev in state.continuity_out.drain_all() {
-                    srv.broadcast_event(log::mono_ms(), &ev);
+                flush_control_events(
+                    srv,
+                    state.continuity_out.drain_all(),
+                    &mut last_sent_wifi_priority,
+                );
+                if last_sent_wifi_priority {
+                    srv.broadcast_event(
+                        log::mono_ms(),
+                        &ContinuityEvent::RadioPriority {
+                            wifi_priority: false,
+                        },
+                    );
                 }
             }
         })

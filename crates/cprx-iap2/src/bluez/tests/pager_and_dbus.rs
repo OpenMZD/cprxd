@@ -392,6 +392,20 @@ fn bt_disconnect_resolution_prefers_mgmt_0x0e_and_surfaces_mgmt_err_without_dbus
 }
 
 #[cfg(all(target_os = "linux", feature = "bluez-dbus"))]
+fn wait_for_flag_clear(flag: &std::sync::atomic::AtomicBool, timeout: Duration) -> bool {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if !flag.load(std::sync::atomic::Ordering::SeqCst) {
+            return true;
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+#[cfg(all(target_os = "linux", feature = "bluez-dbus"))]
 #[test]
 fn spawn_rfcomm_worker_sends_iap2_detect_before_acl_connected_callback_finishes() {
     use std::io::Read;
@@ -499,7 +513,12 @@ fn spawn_rfcomm_worker_sends_iap2_detect_before_acl_connected_callback_finishes(
         .recv_timeout(Duration::from_secs(2))
         .expect("cprx-iap2-bt worker should exit cleanly after peer close");
     assert_eq!(closed_mac, peer_mac);
-    assert!(!shared.active_rfcomm.load(Ordering::SeqCst));
+    // `BtBootstrapComplete` intentionally runs before `drop(_active_guard)` so downstream
+    // state transitions serialize ahead of the next RFCOMM claim; wait briefly for that drop.
+    assert!(
+        wait_for_flag_clear(&shared.active_rfcomm, Duration::from_millis(500)),
+        "active_rfcomm must clear promptly after BtBootstrapComplete returns"
+    );
 
     let _ = std::fs::remove_dir_all(&dir);
 }

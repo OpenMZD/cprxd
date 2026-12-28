@@ -9,7 +9,7 @@ use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::thread;
 
-fn make_test_state(tag: &str) -> (PathBuf, Arc<SharedRuntimeState>, Arc<AtomicBool>) {
+pub(super) fn make_test_state(tag: &str) -> (PathBuf, Arc<SharedRuntimeState>, Arc<AtomicBool>) {
     let dir = std::env::temp_dir().join(format!(
         "cprx-{tag}-{}-{}",
         std::process::id(),

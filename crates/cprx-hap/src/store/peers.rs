@@ -216,7 +216,24 @@ impl PairingStore {
 
     /// Clears `last_bt_mac` atomically. Skips writing when already `None`.
     pub fn clear_last_bt_mac(&mut self) -> Result<bool, HapError> {
-        if self.last_bt_mac.is_none() {
+        self.clear_last_bt_mac_if_matches(None)
+    }
+
+    /// Clears `last_bt_mac` atomically when `target_mac` is `None` or matches the currently
+    /// stored MAC. Skips touching disk completely (returning `Ok(false)`) when already `None`,
+    /// pointing to a different peer, or given a malformed MAC.
+    pub fn clear_last_bt_mac_if_matches(
+        &mut self,
+        target_mac: Option<&str>,
+    ) -> Result<bool, HapError> {
+        let Some(ref current) = self.last_bt_mac else {
+            return Ok(false);
+        };
+        let should_clear = match target_mac {
+            None => true,
+            Some(raw) => normalize_bt_mac(raw).as_deref() == Some(current.as_str()),
+        };
+        if !should_clear {
             return Ok(false);
         }
         self.last_bt_mac = None;
@@ -252,6 +269,23 @@ impl PairingStore {
             && peer.rfcomm_channel.take().is_some()
         {
             changed = true;
+        }
+        if !changed {
+            return Ok(false);
+        }
+        self.prune_empty_peers();
+        self.save_and_finalize()?;
+        Ok(true)
+    }
+
+    /// Clears all cached outbound RFCOMM channels atomically in ONE single durable write.
+    /// Skips touching disk completely (returning `Ok(false)`) when no peer holds a channel.
+    pub fn clear_rfcomm_channels(&mut self) -> Result<bool, HapError> {
+        let mut changed = false;
+        for peer in &mut self.bt_peers {
+            if peer.rfcomm_channel.take().is_some() {
+                changed = true;
+            }
         }
         if !changed {
             return Ok(false);
@@ -370,12 +404,15 @@ impl PairingStore {
         if removed_controller
             || removed_peer_metadata
             || cleared_last_bt_mac
-            || self.has_pending_flush()
+            || self.dirty
+            || self.migration_pending
         {
             if !self.bt_peers.is_empty() || self.last_bt_mac.is_some() {
                 self.format = StoreFormat::Json;
             }
             self.save_and_finalize()?;
+        } else if !self.pending_legacy_cleanup.is_empty() {
+            let _ = self.cleanup_pending_legacy_files();
         }
 
         Ok(ForgetPeerOutcome {
@@ -397,8 +434,10 @@ impl PairingStore {
         self.controllers.clear();
         self.bt_peers.clear();
         self.last_bt_mac = None;
-        if changed || self.has_pending_flush() {
+        if changed || self.dirty || self.migration_pending {
             self.save_and_finalize()?;
+        } else if !self.pending_legacy_cleanup.is_empty() {
+            let _ = self.cleanup_pending_legacy_files();
         }
         Ok(changed)
     }

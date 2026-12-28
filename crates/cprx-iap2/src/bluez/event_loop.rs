@@ -9,7 +9,7 @@ use super::handlers::{
 };
 use super::pager::maybe_launch_page_attempt;
 use super::policy::AdapterPairingTracker;
-use super::shared::{BluezConfig, BluezShared, BtStatusEvent};
+use super::shared::{BluezConfig, BluezShared, BtStatusEvent, DisconnectRequest};
 use super::{
     HCI_WAIT_WARN_INITIAL, HCI_WAIT_WARN_INTERVAL, dbus_connect_retry_interval,
     late_bluez_suppress_wait_or_page,
@@ -223,16 +223,28 @@ impl LoopTickState {
     }
 }
 
-fn drain_disconnect_requests(shared: &Arc<BluezShared>) {
-    let pending_disc = shared.disconnect_req.lock().ok().and_then(|mut g| g.take());
-    if let Some((target_mac_opt, clear_cache)) = pending_disc {
-        let target_mac = shared.resolve_target_mac(target_mac_opt);
-        if clear_cache && let Ok(mut g) = shared.last_connected_mac.lock() {
-            *g = None;
+pub(super) fn take_pending_disconnect_targets(shared: &BluezShared) -> Vec<String> {
+    let pending: Vec<DisconnectRequest> = shared
+        .disconnect_req
+        .lock()
+        .map(|mut g| std::mem::take(&mut *g))
+        .unwrap_or_default();
+    let mut targets = Vec::with_capacity(pending.len());
+    for req in pending {
+        let target_mac = shared.resolve_target_mac(req.target_mac);
+        if req.clear_cache {
+            shared.clear_last_connected_mac_if_matches(req.clear_scope.as_deref());
         }
         if let Some(mac) = target_mac {
-            dispatch_async_disconnect(shared, mac);
+            targets.push(mac);
         }
+    }
+    targets
+}
+
+fn drain_disconnect_requests(shared: &Arc<BluezShared>) {
+    for mac in take_pending_disconnect_targets(shared) {
+        dispatch_async_disconnect(shared, mac);
     }
 }
 

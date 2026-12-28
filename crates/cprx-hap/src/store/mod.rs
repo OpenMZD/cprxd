@@ -380,22 +380,20 @@ impl PairingStore {
 
     /// Flushes deferred read-only early-boot migration or BT cache mutations once storage becomes
     /// writable, removing legacy sidecar files ONLY after the unified store write succeeds.
-    /// Returns `Ok(false)` with zero disk I/O when nothing is pending.
+    /// Returns `Ok(false)` with zero disk I/O when nothing is pending; when only legacy sidecar
+    /// cleanup remains, retries unlinking without rewriting `homekit.bin`.
     pub fn try_flush_pending(&mut self) -> Result<bool, HapError> {
         if !self.has_pending_flush() {
             return Ok(false);
+        }
+        if !self.dirty && !self.migration_pending {
+            return Ok(self.cleanup_pending_legacy_files() > 0);
         }
         self.save_and_finalize()?;
         Ok(true)
     }
 
-    pub(super) fn save_and_finalize(&mut self) -> Result<(), HapError> {
-        if let Err(e) = self.save() {
-            self.dirty = true;
-            return Err(e);
-        }
-        self.dirty = false;
-        self.migration_pending = false;
+    pub(super) fn cleanup_pending_legacy_files(&mut self) -> usize {
         self.last_cleanup_removed = 0;
         if !self.pending_legacy_cleanup.is_empty() {
             let paths = std::mem::take(&mut self.pending_legacy_cleanup);
@@ -407,6 +405,17 @@ impl PairingStore {
                 }
             }
         }
+        self.last_cleanup_removed
+    }
+
+    pub(super) fn save_and_finalize(&mut self) -> Result<(), HapError> {
+        if let Err(e) = self.save() {
+            self.dirty = true;
+            return Err(e);
+        }
+        self.dirty = false;
+        self.migration_pending = false;
+        let _ = self.cleanup_pending_legacy_files();
         Ok(())
     }
 

@@ -87,7 +87,17 @@ pub struct BluezConfig {
     pub peer_cache: Arc<dyn BtPeerCache>,
 }
 
-pub(super) type DisconnectReqSlot = Mutex<Option<(Option<String>, bool)>>;
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct DisconnectRequest {
+    /// Target peer MAC to disconnect (`None` falls back to `resolve_target_mac`).
+    pub target_mac: Option<String>,
+    /// Optional MAC scope for clearing `last_connected_mac` when `clear_cache` is `true`
+    /// (`None` clears unconditionally; `Some(mac)` clears only when matching `mac`).
+    pub clear_scope: Option<String>,
+    pub clear_cache: bool,
+}
+
+pub(super) type DisconnectReqSlot = Mutex<Vec<DisconnectRequest>>;
 
 /// RAII guard releasing `BluezShared::active_rfcomm` when dropped.
 pub(super) struct ActiveRfcommGuard(Arc<BluezShared>);
@@ -147,7 +157,7 @@ impl BluezShared {
             bluez_online: AtomicBool::new(false),
             pause_paging: Mutex::new(PagingPause::default()),
             last_connected_mac: Mutex::new(None),
-            disconnect_req: Mutex::new(None),
+            disconnect_req: Mutex::new(Vec::new()),
             acl_disconnected: Mutex::new(AclDisconnectTracker::default()),
             adapter_mac_state: Mutex::new(initial_adapter_mac),
             active_rfcomm: AtomicBool::new(false),
@@ -182,6 +192,27 @@ impl BluezShared {
             .and_then(normalize_mac)
             .or_else(|| self.last_connected_mac.lock().ok().and_then(|g| g.clone()))
             .or_else(|| self.cfg.peer_cache.last_bt_mac())
+    }
+
+    /// Clears in-memory `last_connected_mac` when `target_mac` is `None` or matches the stored
+    /// MAC. Malformed `Some(...)` targets are ignored fail-closed.
+    pub fn clear_last_connected_mac_if_matches(&self, target_mac: Option<&str>) {
+        let norm_target = match target_mac {
+            None => None,
+            Some(raw) => match normalize_mac(raw) {
+                Some(m) => Some(m),
+                None => return,
+            },
+        };
+        if let Ok(mut g) = self.last_connected_mac.lock() {
+            let should_clear = match norm_target.as_deref() {
+                None => true,
+                Some(target) => g.as_deref() == Some(target),
+            };
+            if should_clear {
+                *g = None;
+            }
+        }
     }
 
     pub fn is_external_pairing_active(&self, tracker: &Mutex<AdapterPairingTracker>) -> bool {

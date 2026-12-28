@@ -398,3 +398,154 @@ fn symlink_refusal_and_deferred_readonly_migration_flush_cleanly() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn clear_last_bt_mac_if_matches_preserves_other_phone_without_writing() {
+    let dir = fresh_test_dir("scoped-last-mac-clear");
+    let path = dir.join("homekit.bin");
+    let mac_a = "AA:BB:CC:DD:EE:01";
+    let mac_b = "AA:BB:CC:DD:EE:02";
+
+    let mut store = PairingStore::load_or_init(&path).unwrap();
+    assert!(store.set_last_bt_mac(mac_a).unwrap());
+
+    #[cfg(unix)]
+    let ino_before = {
+        use std::os::unix::fs::MetadataExt;
+        fs::metadata(&path).unwrap().ino()
+    };
+
+    // Non-matching or malformed target must preserve Phone A's last_bt_mac with zero writes.
+    assert!(!store.clear_last_bt_mac_if_matches(Some(mac_b)).unwrap());
+    assert!(
+        !store
+            .clear_last_bt_mac_if_matches(Some("not-a-mac"))
+            .unwrap()
+    );
+    assert_eq!(store.last_bt_mac(), Some(mac_a));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        assert_eq!(fs::metadata(&path).unwrap().ino(), ino_before);
+    }
+
+    // Matching MAC (case-insensitive) clears once; repeat is a zero-write no-op.
+    assert!(
+        store
+            .clear_last_bt_mac_if_matches(Some("aa:bb:cc:dd:ee:01"))
+            .unwrap()
+    );
+    assert_eq!(store.last_bt_mac(), None);
+    #[cfg(unix)]
+    let ino_after_clear = {
+        use std::os::unix::fs::MetadataExt;
+        fs::metadata(&path).unwrap().ino()
+    };
+    assert!(!store.clear_last_bt_mac_if_matches(Some(mac_a)).unwrap());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        assert_eq!(fs::metadata(&path).unwrap().ino(), ino_after_clear);
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn clear_rfcomm_channels_batches_into_one_write_and_skips_when_empty() {
+    let dir = fresh_test_dir("batch-clear-rfcomm-ch");
+    let path = dir.join("homekit.bin");
+    let mac_a = "AA:BB:CC:DD:EE:01";
+    let mac_b = "AA:BB:CC:DD:EE:02";
+    let mac_c = "AA:BB:CC:DD:EE:03";
+    let cid_a = "11111111-1111-4111-8111-111111111111";
+
+    let mut store = PairingStore::load_or_init(&path).unwrap();
+    assert!(store.associate_controller_mac(mac_a, cid_a).unwrap());
+    assert!(store.set_rfcomm_channel(mac_a, 1).unwrap());
+    assert!(store.set_rfcomm_channel(mac_b, 5).unwrap());
+    assert!(store.set_rfcomm_channel(mac_c, 9).unwrap());
+
+    // Batch clear_rfcomm_channels wipes all 3 channels atomically in one write, prunes empty
+    // peers (B, C), and preserves Phone A's controller_id mapping.
+    assert!(store.clear_rfcomm_channels().unwrap());
+    assert_eq!(store.rfcomm_channel(mac_a), None);
+    assert_eq!(store.rfcomm_channel(mac_b), None);
+    assert_eq!(store.rfcomm_channel(mac_c), None);
+    assert_eq!(store.controller_for_mac(mac_a), Some(cid_a));
+    assert_eq!(store.bt_peers().len(), 1);
+
+    #[cfg(unix)]
+    let ino_after_ch_clear = {
+        use std::os::unix::fs::MetadataExt;
+        fs::metadata(&path).unwrap().ino()
+    };
+    assert!(!store.clear_rfcomm_channels().unwrap());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        assert_eq!(fs::metadata(&path).unwrap().ino(), ino_after_ch_clear);
+    }
+
+    let reloaded = PairingStore::load_existing(&path).unwrap();
+    assert_eq!(reloaded.controller_for_mac(mac_a), Some(cid_a));
+    assert_eq!(reloaded.rfcomm_channel(mac_a), None);
+    assert_eq!(reloaded.bt_peers().len(), 1);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+#[test]
+fn try_flush_pending_retries_legacy_cleanup_without_rewriting_homekit_bin() {
+    use std::os::unix::fs::MetadataExt;
+
+    // SAFETY: `geteuid` has no preconditions and returns the current process effective UID.
+    if unsafe { libc::geteuid() } == 0 {
+        return;
+    }
+
+    let dir = fresh_test_dir("cleanup-only-flush");
+    let rw_dir = dir.join("rw");
+    let ro_sidecar_dir = dir.join("ro-sidecars");
+    fs::create_dir_all(&rw_dir).unwrap();
+    fs::create_dir_all(&ro_sidecar_dir).unwrap();
+
+    let homekit_path = rw_dir.join("homekit.bin");
+    let ro_last = ro_sidecar_dir.join("bt-last.txt");
+    let ro_ch = ro_sidecar_dir.join("bt-rfcomm-channels.txt");
+    fs::write(&ro_last, "AA:BB:CC:DD:EE:09\n").unwrap();
+    fs::write(&ro_ch, "AA:BB:CC:DD:EE:09=12\n").unwrap();
+
+    let mut store = PairingStore::load_or_init(&homekit_path).unwrap();
+    // Make the sidecar directory non-writable while homekit.bin's directory stays writable.
+    fs::set_permissions(&ro_sidecar_dir, fs::Permissions::from_mode(0o500)).unwrap();
+
+    let report = store.migrate_legacy_bt_files(&ro_last);
+    assert!(report.migrated);
+    assert!(report.persisted);
+    assert_eq!(report.removed_legacy_files, 0);
+    assert!(store.has_pending_flush());
+    let ino_before = fs::metadata(&homekit_path).unwrap().ino();
+
+    // Repeated try_flush_pending retries (and no-op forget_peer) must NOT rewrite homekit.bin.
+    assert!(!store.try_flush_pending().unwrap());
+    assert!(!store.try_flush_pending().unwrap());
+    assert!(store.has_pending_flush());
+    assert_eq!(fs::metadata(&homekit_path).unwrap().ino(), ino_before);
+
+    let noop = store.forget_peer(Some("AA:BB:CC:DD:EE:FF"), None).unwrap();
+    assert!(!noop.removed_controller && !noop.removed_peer_metadata);
+    assert_eq!(fs::metadata(&homekit_path).unwrap().ino(), ino_before);
+
+    // Once the sidecar directory becomes writable, try_flush_pending unlinks legacy files
+    // without touching homekit.bin.
+    fs::set_permissions(&ro_sidecar_dir, fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(store.try_flush_pending().unwrap());
+    assert!(!store.has_pending_flush());
+    assert!(!ro_last.exists());
+    assert!(!ro_ch.exists());
+    assert_eq!(fs::metadata(&homekit_path).unwrap().ino(), ino_before);
+
+    let _ = fs::remove_dir_all(&dir);
+}

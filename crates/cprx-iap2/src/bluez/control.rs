@@ -5,7 +5,7 @@
 //! executes strictly transport-level actions against the shared BlueZ runtime.
 
 use super::disconnect::dispatch_async_disconnect;
-use super::shared::BluezShared;
+use super::shared::{BluezShared, DisconnectRequest};
 use crate::bt_cache::normalize_mac;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -109,19 +109,31 @@ impl BluezControl {
     }
 
     /// Resolves `target_mac` (falling back to in-memory `last_connected_mac` and cached
-    /// `last_bt_mac`), optionally clears cached peer hints, and dispatches an async ACL teardown.
+    /// `last_bt_mac`), optionally clears cached peer hints scoped to `mac` (or unconditionally
+    /// when `mac` is `None`), and dispatches an async ACL teardown.
     pub fn request_disconnect(&self, mac: Option<String>, clear_cache: bool) {
-        let resolved_before_clear = self.shared.resolve_target_mac(mac.clone());
+        let norm_mac = match mac {
+            None => None,
+            Some(raw) => {
+                let Some(valid) = normalize_mac(&raw) else {
+                    return;
+                };
+                Some(valid)
+            }
+        };
+        let resolved_before_clear = self.shared.resolve_target_mac(norm_mac.clone());
         if clear_cache {
-            self.shared.cfg.peer_cache.clear_last_bt_mac();
+            self.shared
+                .cfg
+                .peer_cache
+                .clear_last_bt_mac_if_matches(norm_mac.as_deref());
             if let Some(ref peer) = resolved_before_clear
                 && let Ok(mut rc) = self.shared.refused_rfcomm.lock()
             {
                 rc.clear_peer(peer);
             }
-            if let Ok(mut g) = self.shared.last_connected_mac.lock() {
-                *g = None;
-            }
+            self.shared
+                .clear_last_connected_mac_if_matches(norm_mac.as_deref());
             // Pause briefly so a forgotten phone is never re-paged before Disconnect completes.
             self.pause_paging_for(Duration::from_secs(2));
         }
@@ -134,10 +146,19 @@ impl BluezControl {
             return;
         }
         if let Ok(mut guard) = self.shared.disconnect_req.lock() {
-            *guard = Some(match guard.take() {
-                Some((prev_mac, prev_clear)) => (mac.or(prev_mac), clear_cache || prev_clear),
-                None => (mac, clear_cache),
-            });
+            let req = DisconnectRequest {
+                target_mac: resolved_before_clear,
+                clear_scope: norm_mac,
+                clear_cache,
+            };
+            if let Some(existing) = guard
+                .iter_mut()
+                .find(|r| r.target_mac == req.target_mac && r.clear_scope == req.clear_scope)
+            {
+                existing.clear_cache |= req.clear_cache;
+            } else {
+                guard.push(req);
+            }
         }
     }
 

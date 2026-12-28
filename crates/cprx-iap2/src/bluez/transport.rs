@@ -4,7 +4,7 @@
 
 use crate::bt_cache::{
     bt_rfcomm_channels_path, clear_bt_last, clear_bt_rfcomm_channels, is_read_only_fs_err,
-    read_bt_last, read_bt_rfcomm_channel, remove_bt_rfcomm_channel, write_bt_last,
+    normalize_mac, read_bt_last, read_bt_rfcomm_channel, remove_bt_rfcomm_channel, write_bt_last,
     write_bt_rfcomm_channel,
 };
 use std::path::PathBuf;
@@ -89,6 +89,22 @@ pub trait BtPeerCache: Send + Sync + 'static {
     fn set_last_bt_mac(&self, peer_mac: &str) -> Result<(), String>;
 
     fn clear_last_bt_mac(&self);
+
+    /// Clears `last_bt_mac` when `target_mac` is `None` or matches the currently cached MAC.
+    /// Malformed `Some(...)` targets are ignored fail-closed.
+    fn clear_last_bt_mac_if_matches(&self, target_mac: Option<&str>) {
+        match target_mac {
+            None => self.clear_last_bt_mac(),
+            Some(raw) => {
+                let Some(target) = normalize_mac(raw) else {
+                    return;
+                };
+                if self.last_bt_mac().as_deref() == Some(target.as_str()) {
+                    self.clear_last_bt_mac();
+                }
+            }
+        }
+    }
 
     fn rfcomm_channel(&self, peer_mac: &str) -> Option<u8>;
 

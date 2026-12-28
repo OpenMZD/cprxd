@@ -503,3 +503,141 @@ fn spawn_rfcomm_worker_sends_iap2_detect_before_acl_connected_callback_finishes(
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[cfg(all(target_os = "linux", feature = "bluez-dbus"))]
+#[test]
+fn request_disconnect_scopes_cache_clears_to_target_mac_and_preserves_other_phone() {
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    struct CountingPeerCache {
+        last_bt_mac: Mutex<Option<String>>,
+        clear_calls: AtomicUsize,
+    }
+
+    impl BtPeerCache for CountingPeerCache {
+        fn last_bt_mac(&self) -> Option<String> {
+            self.last_bt_mac.lock().unwrap().clone()
+        }
+
+        fn set_last_bt_mac(&self, peer_mac: &str) -> Result<(), String> {
+            *self.last_bt_mac.lock().unwrap() = Some(peer_mac.to_ascii_uppercase());
+            Ok(())
+        }
+
+        fn clear_last_bt_mac(&self) {
+            self.clear_calls.fetch_add(1, Ordering::SeqCst);
+            *self.last_bt_mac.lock().unwrap() = None;
+        }
+
+        fn rfcomm_channel(&self, _peer_mac: &str) -> Option<u8> {
+            None
+        }
+
+        fn set_rfcomm_channel(&self, _peer_mac: &str, _channel: u8) -> Result<(), String> {
+            Ok(())
+        }
+
+        fn remove_rfcomm_channel(&self, _peer_mac: &str) -> Result<(), String> {
+            Ok(())
+        }
+
+        fn clear_rfcomm_channels(&self) {}
+    }
+
+    let mac_a = "AA:BB:CC:DD:EE:01";
+    let mac_b = "AA:BB:CC:DD:EE:02";
+    let cache = Arc::new(CountingPeerCache {
+        last_bt_mac: Mutex::new(Some(mac_a.to_string())),
+        clear_calls: AtomicUsize::new(0),
+    });
+
+    let cfg = dbus_impl::BluezConfig {
+        hci: "hci0".into(),
+        alias: "cprxd-test".into(),
+        bt_lib_dir: PathBuf::from("/nonexistent"),
+        explicit_bt_mac: Some("02:11:22:33:44:56".into()),
+        wifi_bssid: [0x02, 0x11, 0x22, 0x33, 0x44, 0x55],
+        wifi_ssid: "TestAP".into(),
+        wifi_passphrase: "test-passphrase".into(),
+        wifi_channel: 11,
+        firmware_version: "0.1.0".into(),
+        disconnect_acl_on_bootstrap: true,
+        audio_output_ready: Arc::new(AtomicBool::new(true)),
+        policy: Arc::new(AllowAllBtPolicy),
+        peer_cache: Arc::clone(&cache) as Arc<dyn BtPeerCache>,
+    };
+    let mfi: Arc<dyn cprx_mfi::MfiProvider> = Arc::new(cprx_mfi::MockMfiProvider::new(
+        vec![0x30; 128],
+        vec![0xAA; 128],
+    ));
+    let shared =
+        dbus_impl::BluezShared::new(cfg, mfi, Arc::new(AtomicBool::new(false)), Arc::new(|_| {}));
+    shared.bluez_online.store(true, Ordering::SeqCst);
+    *shared.last_connected_mac.lock().unwrap() = Some(mac_a.to_string());
+    let ctl = super::super::control::BluezControl::new(Arc::clone(&shared));
+
+    // 1) Forgetting Phone B while Phone A is last_bt_mac & last_connected_mac preserves BOTH.
+    ctl.request_disconnect(Some(mac_b.to_string()), true);
+    assert_eq!(cache.clear_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(cache.last_bt_mac().as_deref(), Some(mac_a));
+    assert_eq!(
+        shared.last_connected_mac.lock().unwrap().as_deref(),
+        Some(mac_a)
+    );
+    assert_eq!(
+        super::super::event_loop::take_pending_disconnect_targets(&shared),
+        vec![mac_b.to_string()]
+    );
+    assert_eq!(
+        shared.last_connected_mac.lock().unwrap().as_deref(),
+        Some(mac_a)
+    );
+
+    // 2) Queuing Phone B (clear_cache=true) followed by Phone A (clear_cache=false) must NOT
+    //    bleed clear_cache onto Phone A and must preserve both disconnect targets.
+    ctl.request_disconnect(Some(mac_b.to_string()), true);
+    ctl.request_disconnect(Some(mac_a.to_string()), false);
+    assert_eq!(
+        super::super::event_loop::take_pending_disconnect_targets(&shared),
+        vec![mac_b.to_string(), mac_a.to_string()]
+    );
+    assert_eq!(cache.clear_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(cache.last_bt_mac().as_deref(), Some(mac_a));
+    assert_eq!(
+        shared.last_connected_mac.lock().unwrap().as_deref(),
+        Some(mac_a)
+    );
+
+    // 3) Malformed explicit MAC fails closed without touching Phone A caches.
+    ctl.request_disconnect(Some("not-a-mac".to_string()), true);
+    assert!(super::super::event_loop::take_pending_disconnect_targets(&shared).is_empty());
+    assert_eq!(cache.clear_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(cache.last_bt_mac().as_deref(), Some(mac_a));
+
+    // 4) Forgetting Phone A clears BOTH last_bt_mac and last_connected_mac cleanly.
+    ctl.request_disconnect(Some(mac_a.to_string()), true);
+    assert_eq!(cache.clear_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(cache.last_bt_mac(), None);
+    assert_eq!(*shared.last_connected_mac.lock().unwrap(), None);
+    // Even if an in-flight signal temporarily re-populates Phone A before loop drain, drain clears it.
+    *shared.last_connected_mac.lock().unwrap() = Some(mac_a.to_string());
+    assert_eq!(
+        super::super::event_loop::take_pending_disconnect_targets(&shared),
+        vec![mac_a.to_string()]
+    );
+    assert_eq!(*shared.last_connected_mac.lock().unwrap(), None);
+
+    // 5) Unscoped disconnect (`None, clear_cache=true`) resolves target before clearing caches.
+    *cache.last_bt_mac.lock().unwrap() = Some(mac_a.to_string());
+    *shared.last_connected_mac.lock().unwrap() = Some(mac_a.to_string());
+    ctl.request_disconnect(None, true);
+    assert_eq!(cache.clear_calls.load(Ordering::SeqCst), 2);
+    assert_eq!(cache.last_bt_mac(), None);
+    assert_eq!(*shared.last_connected_mac.lock().unwrap(), None);
+    assert_eq!(
+        super::super::event_loop::take_pending_disconnect_targets(&shared),
+        vec![mac_a.to_string()]
+    );
+}

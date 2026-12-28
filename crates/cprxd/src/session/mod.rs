@@ -699,10 +699,19 @@ impl SharedRuntimeState {
     }
 
     pub(super) fn arm_coex_watchdog(&self, gen_id: u32, dur: Duration) {
-        if let Ok(mut t) = self.timers.lock() {
+        // Lock order `timers -> bt_coex` is strictly acyclic (`bt_coex` is a leaf lock).
+        // Checking `current_gen()` under `timers` prevents a preempted older caller from
+        // clobbering a newer generation's watchdog or resurrecting a cancelled one.
+        let armed = self.timers.lock().is_ok_and(|mut t| {
+            if self.bt_coex.current_gen() != gen_id {
+                return false;
+            }
             t.coex_watchdog = Some((gen_id, Instant::now() + dur));
+            true
+        });
+        if armed {
+            self.continuity_out.signal_wake();
         }
-        self.continuity_out.signal_wake();
     }
 
     pub(super) fn cancel_coex_watchdog(&self) {
@@ -712,10 +721,16 @@ impl SharedRuntimeState {
     }
 
     pub(super) fn arm_iap2_defer(&self, sess_gen: u32, dur: Duration) {
-        if let Ok(mut t) = self.timers.lock() {
+        let armed = self.timers.lock().is_ok_and(|mut t| {
+            if self.session_gen.load(Ordering::SeqCst) != sess_gen {
+                return false;
+            }
             t.iap2_defer = Some((sess_gen, Instant::now() + dur));
+            true
+        });
+        if armed {
+            self.continuity_out.signal_wake();
         }
-        self.continuity_out.signal_wake();
     }
 
     pub(super) fn cancel_iap2_defer(&self) {
@@ -1617,11 +1632,14 @@ impl SharedRuntimeState {
     /// Always restores balanced Wi-Fi/BT coex (`wifi_priority=false`) and cancels any pending
     /// handoff or connect watchdog. Safe to call from any lifecycle exit or shutdown path.
     pub fn restore_bt_coex(&self, reason: &str) {
-        self.cancel_coex_watchdog();
         if let Ok(mut g) = self.pending_bootstrap_gen.lock() {
             *g = None;
         }
-        if self.bt_coex.restore_unconditional(reason) {
+        let restored = self.bt_coex.restore_unconditional(reason);
+        // Cancel AFTER `bt_coex` advances `gen_id` so a preempted older `arm_coex_watchdog`
+        // either gets cleared here or sees the newer `gen_id` and declines to arm.
+        self.cancel_coex_watchdog();
+        if restored {
             self.emit_radio_priority(false);
         }
     }
@@ -1629,13 +1647,14 @@ impl SharedRuntimeState {
     /// Updates BlueZ `Adapter1` pairing-window state (`Discoverable` / post-SSP `Pairable` grace).
     #[allow(dead_code)]
     pub fn set_bt_pairing_window(&self, active: bool) {
+        if active && let Ok(mut g) = self.pending_bootstrap_gen.lock() {
+            *g = None;
+        }
+        let transition = self.bt_coex.set_bt_pairing(active, &self.stop);
         if active {
             self.cancel_coex_watchdog();
-            if let Ok(mut g) = self.pending_bootstrap_gen.lock() {
-                *g = None;
-            }
         }
-        if let Some(wifi_priority) = self.bt_coex.set_bt_pairing(active, &self.stop) {
+        if let Some(wifi_priority) = transition {
             self.emit_radio_priority(wifi_priority);
         }
     }
@@ -1653,13 +1672,12 @@ impl SharedRuntimeState {
                 "active=true timeout_s={} pairing_mode=true: suppressing CarPlay auto-reconnect",
                 timeout.as_secs()
             );
-            self.cancel_coex_watchdog();
             if let Ok(mut g) = self.pending_bootstrap_gen.lock() {
                 *g = None;
             }
-            if let Some(wifi_priority) =
-                self.bt_coex.set_explicit_pairing(true, timeout, &self.stop)
-            {
+            let transition = self.bt_coex.set_explicit_pairing(true, timeout, &self.stop);
+            self.cancel_coex_watchdog();
+            if let Some(wifi_priority) = transition {
                 self.emit_radio_priority(wifi_priority);
             }
             // Record any currently active CarPlay peer as displaced BEFORE tearing down the

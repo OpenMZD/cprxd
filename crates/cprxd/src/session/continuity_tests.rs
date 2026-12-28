@@ -232,8 +232,9 @@ fn continuity_loop_services_coex_watchdog_deadline_and_emits_radio_priority_with
     );
     assert!(!st.bt_coex.is_wifi_priority());
 
-    // Arm + cancel iap2_defer verifies clean deadline cancellation.
-    st.arm_iap2_defer(99, Duration::from_millis(50));
+    // Arm + cancel iap2_defer verifies clean deadline cancellation and stale-gen rejection.
+    let sess_gen = st.session_gen.load(Ordering::SeqCst);
+    st.arm_iap2_defer(sess_gen, Duration::from_millis(50));
     assert!(st.next_timer_deadline().is_some());
     st.cancel_iap2_defer();
     assert!(st.next_timer_deadline().is_none());
@@ -296,5 +297,81 @@ fn shutdown_flushes_radio_priority_false_even_when_control_loop_wakes_before_cal
         "post-loop shutdown flush must emit RadioPriority(false) before EOF: {received:?}"
     );
     assert!(!st.bt_coex.is_wifi_priority());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn stale_generation_timer_arms_cannot_clobber_newer_coex_watchdog_or_iap2_defer() {
+    let dir = std::env::temp_dir().join(format!(
+        "cprx-tgen-{}-{}",
+        std::process::id(),
+        log::mono_us()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let mut cfg = EnvConfig::from_env();
+    cfg.homekit_path = dir.join("homekit.bin");
+    cfg.bt_cache_path = dir.join("bt-last.txt");
+    let store = Arc::new(Mutex::new(
+        PairingStore::generate_fresh(cfg.homekit_path.clone()).unwrap(),
+    ));
+    let stop = Arc::new(AtomicBool::new(false));
+    let st = SharedRuntimeState::new(
+        cfg,
+        Arc::clone(&stop),
+        "02:11:22:33:44:62".into(),
+        [2, 0x11, 0x22, 0x33, 0x44, 0x62],
+        "02:11:22:33:44:62".into(),
+        [2, 0x11, 0x22, 0x33, 0x44, 0x62],
+        store,
+        ActiveSessionControl::new(),
+    );
+
+    // 1) Coex watchdog: g1 enters wifi_priority=true, then g2 supersedes g1 and arms its own
+    //    watchdog. A preempted stale `arm_coex_watchdog(g1, ...)` MUST NOT clobber g2!
+    let (g1_opt, t1) = st
+        .bt_coex
+        .enter_off_if_needed("mdns_ctrl_found", &stop, || false);
+    assert!(t1);
+    let g1 = g1_opt.expect("g1 watchdog gen");
+    let g2 = st.bt_coex.allocate_handoff_gen();
+    assert_eq!(
+        st.bt_coex
+            .set_off_for_handoff(g2, "post_wifi_creds", &stop, || false),
+        (true, false)
+    );
+    st.arm_coex_watchdog(g2, Duration::from_secs(10));
+    let g2_deadline = st.next_timer_deadline().expect("g2 deadline armed");
+
+    // Preempted g1 caller tries to arm shorter 1 ms deadline -> rejected, g2 intact!
+    st.arm_coex_watchdog(g1, Duration::from_millis(1));
+    assert_eq!(st.next_timer_deadline(), Some(g2_deadline));
+
+    // When g2's deadline expires, wifi_priority cleanly restores to false (never stranded!).
+    st.poll_session_timers(g2_deadline + Duration::from_millis(1));
+    assert!(!st.bt_coex.is_wifi_priority());
+    assert!(st.next_timer_deadline().is_none());
+
+    // Stale g2 cannot re-arm after restore_if_gen bumped gen_id either.
+    st.arm_coex_watchdog(g2, Duration::from_secs(1));
+    assert!(st.next_timer_deadline().is_none());
+
+    // 2) Wi-Fi iAP2 defer timer: stale sess_gen cannot clobber newer session's deadline.
+    let s1 = st
+        .session_gen
+        .fetch_add(1, Ordering::SeqCst)
+        .wrapping_add(1);
+    let s2 = st
+        .session_gen
+        .fetch_add(1, Ordering::SeqCst)
+        .wrapping_add(1);
+    st.arm_iap2_defer(s2, Duration::from_millis(600));
+    let s2_deadline = st.next_timer_deadline().expect("s2 deadline armed");
+    st.arm_iap2_defer(s1, Duration::from_millis(1));
+    assert_eq!(st.next_timer_deadline(), Some(s2_deadline));
+    st.cancel_iap2_defer();
+    st.arm_iap2_defer(s1, Duration::from_millis(1));
+    assert!(st.next_timer_deadline().is_none());
+
     let _ = std::fs::remove_dir_all(&dir);
 }

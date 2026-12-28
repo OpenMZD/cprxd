@@ -86,6 +86,7 @@ enum ActivePulse {
 struct PulseQueueInner {
     pending: VecDeque<HidPulseSpec>,
     active: ActivePulse,
+    reset_gen: u64,
 }
 
 enum NextAction {
@@ -94,7 +95,10 @@ enum NextAction {
         label: &'static str,
         step: HidPulseStep,
     },
-    SendDown(HidPulseSpec),
+    SendDown {
+        spec: HidPulseSpec,
+        start_gen: u64,
+    },
 }
 
 /// Thread-safe FIFO synthetic HID pulse scheduler driven by `HidWorker`'s `poll`/`ppoll` loop.
@@ -109,6 +113,7 @@ impl HidPulseQueue {
             inner: Mutex::new(PulseQueueInner {
                 pending: VecDeque::new(),
                 active: ActivePulse::Idle,
+                reset_gen: 0,
             }),
             wake,
         }
@@ -142,6 +147,7 @@ impl HidPulseQueue {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         inner.pending.clear();
         inner.active = ActivePulse::Idle;
+        inner.reset_gen = inner.reset_gen.wrapping_add(1);
     }
 
     /// Returns the next monotonic deadline when [`Self::tick`] needs to run, or `None` when idle.
@@ -205,7 +211,10 @@ impl HidPulseQueue {
                     }
                     ActivePulse::Holding { .. } | ActivePulse::Cooldown { .. } => NextAction::Done,
                     ActivePulse::Idle => match inner.pending.pop_front() {
-                        Some(spec) => NextAction::SendDown(spec),
+                        Some(spec) => NextAction::SendDown {
+                            spec,
+                            start_gen: inner.reset_gen,
+                        },
                         None => NextAction::Done,
                     },
                 }
@@ -216,18 +225,20 @@ impl HidPulseQueue {
                 NextAction::SendUp { label, step } => {
                     let _ = send_step(&step, label, "up");
                 }
-                NextAction::SendDown(spec) => {
+                NextAction::SendDown { spec, start_gen } => {
                     if send_step(&spec.down, spec.label, "down") {
                         let mut inner = self
                             .inner
                             .lock()
                             .unwrap_or_else(std::sync::PoisonError::into_inner);
-                        inner.active = ActivePulse::Holding {
-                            label: spec.label,
-                            up: spec.up,
-                            release_at: now + spec.hold_duration,
-                            gap_duration: spec.gap_duration,
-                        };
+                        if inner.reset_gen == start_gen {
+                            inner.active = ActivePulse::Holding {
+                                label: spec.label,
+                                up: spec.up,
+                                release_at: now + spec.hold_duration,
+                                gap_duration: spec.gap_duration,
+                            };
+                        }
                     }
                 }
             }
@@ -352,6 +363,33 @@ mod tests {
             true
         });
         assert_eq!(edges, vec!["down", "down"]);
+    }
+
+    #[test]
+    fn concurrent_reset_during_down_callback_prevents_holding_resurrection() {
+        let q = HidPulseQueue::new(None);
+        let t0 = Instant::now();
+        assert!(q.enqueue(media_pulse(0x03)));
+        assert!(q.enqueue(media_pulse(0x04)));
+
+        let mut edges = Vec::new();
+        q.tick(t0, |_step, _label, edge| {
+            edges.push(edge);
+            // Simulate another thread (or callback) calling reset() while `tick` dropped the lock.
+            q.reset();
+            true
+        });
+        assert_eq!(edges, vec!["down"]);
+        assert_eq!(q.next_deadline(t0), None);
+        q.tick(t0 + Duration::from_millis(200), |_step, _label, edge| {
+            edges.push(edge);
+            true
+        });
+        assert_eq!(
+            edges,
+            vec!["down"],
+            "reset during down send_step must never resurrect Holding or emit an orphan up"
+        );
     }
 
     #[test]

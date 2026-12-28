@@ -311,11 +311,12 @@ impl RtspCallbacks for DaemonRtspCallbacks {
         self.state.reset_location_forwarder();
         self.state.consume_bt_handoff_on_session_live();
         self.state.clear_bt_call_active();
-        self.state.cancel_coex_watchdog();
         self.state
             .disconnect_cmd_active
             .store(false, Ordering::SeqCst);
-        if self.state.bt_coex.enter_session_live(&self.state.stop) {
+        let entered_live_coex = self.state.bt_coex.enter_session_live(&self.state.stop);
+        self.state.cancel_coex_watchdog();
+        if entered_live_coex {
             self.state.emit_radio_priority(true);
         }
         #[cfg(all(target_os = "linux", feature = "bluez-dbus"))]

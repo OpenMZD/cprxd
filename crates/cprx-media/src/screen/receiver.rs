@@ -30,31 +30,46 @@ pub struct ScreenStreamConfig {
     pub screen_rcvbuf: u32,
 }
 
+struct ScreenShared {
+    stop: AtomicBool,
+    expect_teardown: AtomicBool,
+    frames_decoded: AtomicU32,
+    force_sps_pps: AtomicBool,
+}
+
+impl ScreenShared {
+    fn new() -> Self {
+        Self {
+            stop: AtomicBool::new(false),
+            expect_teardown: AtomicBool::new(false),
+            frames_decoded: AtomicU32::new(0),
+            force_sps_pps: AtomicBool::new(true),
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct ScreenStreamHandle {
-    stop: Arc<AtomicBool>,
-    expect_teardown: Arc<AtomicBool>,
-    frames_decoded: Arc<AtomicU32>,
-    force_sps_pps: Arc<AtomicBool>,
+    shared: Arc<ScreenShared>,
 }
 
 impl ScreenStreamHandle {
     pub fn stop(&self) {
-        self.stop.store(true, Ordering::SeqCst);
+        self.shared.stop.store(true, Ordering::SeqCst);
     }
 
     /// Signals that an imminent frame-boundary TCP EOF is expected (e.g. host requested
     /// `changeModes` MainScreen Take or RTSP `TEARDOWN streams:[110]`).
     pub fn mark_expect_teardown(&self) {
-        self.expect_teardown.store(true, Ordering::SeqCst);
+        self.shared.expect_teardown.store(true, Ordering::SeqCst);
     }
 
     pub fn request_sps_pps_prepend(&self) {
-        self.force_sps_pps.store(true, Ordering::SeqCst);
+        self.shared.force_sps_pps.store(true, Ordering::SeqCst);
     }
 
     pub fn frames_decoded(&self) -> u32 {
-        self.frames_decoded.load(Ordering::Relaxed)
+        self.shared.frames_decoded.load(Ordering::Relaxed)
     }
 }
 
@@ -79,19 +94,13 @@ enum LoopStep {
 struct ScreenWorkerSetup<C: ScreenCallbacks> {
     cfg: ScreenStreamConfig,
     cb: C,
-    stop: Arc<AtomicBool>,
-    expect_teardown: Arc<AtomicBool>,
-    frames_decoded: Arc<AtomicU32>,
-    force_sps_pps: Arc<AtomicBool>,
+    shared: Arc<ScreenShared>,
 }
 
 struct ScreenWorker<C: ScreenCallbacks> {
     cfg: ScreenStreamConfig,
     cb: C,
-    stop: Arc<AtomicBool>,
-    expect_teardown: Arc<AtomicBool>,
-    frames_decoded: Arc<AtomicU32>,
-    force_sps_pps: Arc<AtomicBool>,
+    shared: Arc<ScreenShared>,
     decrypt_key: [u8; 32],
     vpu_sink: Option<VpuSink>,
     rx_buf: Vec<u8>,
@@ -110,10 +119,7 @@ impl<C: ScreenCallbacks> ScreenWorker<C> {
         Self {
             cfg: setup.cfg,
             cb: setup.cb,
-            stop: setup.stop,
-            expect_teardown: setup.expect_teardown,
-            frames_decoded: setup.frames_decoded,
-            force_sps_pps: setup.force_sps_pps,
+            shared: setup.shared,
             decrypt_key: keys.server_read_key,
             vpu_sink,
             // Pre-allocated reusable buffers -> ZERO per-frame heap allocations!
@@ -136,11 +142,11 @@ impl<C: ScreenCallbacks> ScreenWorker<C> {
 
     fn read_body(&mut self, stream: &mut TcpStream, body_size: usize, kind: &str) -> LoopStep {
         self.rx_buf.resize(body_size, 0);
-        match read_exact_stoppable(stream, &mut self.rx_buf[..body_size], &self.stop) {
+        match read_exact_stoppable(stream, &mut self.rx_buf[..body_size], &self.shared.stop) {
             Ok(ReadExactOutcome::Complete) => LoopStep::Continue,
             Ok(ReadExactOutcome::Stopped) => LoopStep::CleanClose("teardown"),
             Ok(ReadExactOutcome::CleanEof) => {
-                if !self.stop.load(Ordering::Relaxed) {
+                if !self.shared.stop.load(Ordering::Relaxed) {
                     self.cb
                         .on_error(format!("screen TCP peer closed mid-{kind} body"));
                     return LoopStep::Error;
@@ -162,7 +168,7 @@ impl<C: ScreenCallbacks> ScreenWorker<C> {
         quickack(stream.as_raw_fd());
         if let Some(parsed) = parse_avcc_config(&self.rx_buf[..body_size]) {
             self.avcc_cfg = Some(parsed);
-            self.force_sps_pps.store(true, Ordering::Relaxed);
+            self.shared.force_sps_pps.store(true, Ordering::Relaxed);
         }
         LoopStep::Continue
     }
@@ -220,7 +226,7 @@ impl<C: ScreenCallbacks> ScreenWorker<C> {
             self.cb.on_cadence(is_early, summary);
         }
 
-        let want_sps = self.force_sps_pps.swap(false, Ordering::Relaxed);
+        let want_sps = self.shared.force_sps_pps.swap(false, Ordering::Relaxed);
         if let Some(is_idr) = encode_avcc_to_vpu_frame(
             &self.rx_buf[..ct_len],
             self.avcc_cfg.as_ref(),
@@ -228,7 +234,7 @@ impl<C: ScreenCallbacks> ScreenWorker<C> {
             &mut self.vpu_buf,
         ) {
             self.forward_to_vpu(is_idr, now_us);
-            self.frames_decoded.fetch_add(1, Ordering::Relaxed);
+            self.shared.frames_decoded.fetch_add(1, Ordering::Relaxed);
         }
         LoopStep::Continue
     }
@@ -249,7 +255,7 @@ impl<C: ScreenCallbacks> ScreenWorker<C> {
                 self.cb
                     .on_error(format!("VPU write failed ({e}); reconnecting"));
                 self.vpu_sink = None;
-                self.force_sps_pps.store(true, Ordering::Relaxed);
+                self.shared.force_sps_pps.store(true, Ordering::Relaxed);
                 self.cb.on_need_keyframe();
             } else if is_idr && !self.first_idr_seen {
                 self.first_idr_seen = true;
@@ -267,12 +273,16 @@ impl<C: ScreenCallbacks> ScreenWorker<C> {
         // 150 ms) for the matching RTSP TEARDOWN/ChangeModes signal so normal yields classify
         // cleanly without false SCREEN_ERROR.
         for _ in 0..15 {
-            if self.stop.load(Ordering::Acquire) || self.expect_teardown.load(Ordering::Acquire) {
+            if self.shared.stop.load(Ordering::Acquire)
+                || self.shared.expect_teardown.load(Ordering::Acquire)
+            {
                 break;
             }
             thread::sleep(Duration::from_millis(10));
         }
-        if self.stop.load(Ordering::Acquire) || self.expect_teardown.load(Ordering::Acquire) {
+        if self.shared.stop.load(Ordering::Acquire)
+            || self.shared.expect_teardown.load(Ordering::Acquire)
+        {
             "teardown"
         } else {
             "peer_eof"
@@ -325,8 +335,8 @@ impl<C: ScreenCallbacks> ScreenWorker<C> {
         let mut clean_close_reason: Option<&'static str> = None;
         let mut saw_error = false;
 
-        while !self.stop.load(Ordering::Relaxed) {
-            match read_exact_stoppable(stream, &mut hdr, &self.stop) {
+        while !self.shared.stop.load(Ordering::Relaxed) {
+            match read_exact_stoppable(stream, &mut hdr, &self.shared.stop) {
                 Ok(ReadExactOutcome::Complete) => {}
                 Ok(ReadExactOutcome::Stopped) => {
                     clean_close_reason = Some("teardown");
@@ -391,7 +401,7 @@ fn run_screen_thread<C: ScreenCallbacks>(
         Err(_) => None,
     };
 
-    let Some(mut stream) = accept_stoppable(&listener, &setup.stop, &setup.cb) else {
+    let Some(mut stream) = accept_stoppable(&listener, &setup.shared.stop, &setup.cb) else {
         return;
     };
 
@@ -459,26 +469,11 @@ pub fn spawn_screen_receiver<C: ScreenCallbacks>(
     let port = listener.local_addr()?.port();
     listener.set_nonblocking(true)?;
 
-    let stop = Arc::new(AtomicBool::new(false));
-    let expect_teardown = Arc::new(AtomicBool::new(false));
-    let frames_decoded = Arc::new(AtomicU32::new(0));
-    let force_sps_pps = Arc::new(AtomicBool::new(true));
-
+    let shared = Arc::new(ScreenShared::new());
     let handle = ScreenStreamHandle {
-        stop: Arc::clone(&stop),
-        expect_teardown: Arc::clone(&expect_teardown),
-        frames_decoded: Arc::clone(&frames_decoded),
-        force_sps_pps: Arc::clone(&force_sps_pps),
+        shared: Arc::clone(&shared),
     };
-
-    let setup = ScreenWorkerSetup {
-        cfg,
-        cb,
-        stop,
-        expect_teardown,
-        frames_decoded,
-        force_sps_pps,
-    };
+    let setup = ScreenWorkerSetup { cfg, cb, shared };
 
     thread::Builder::new()
         .name("cprx-screen".into())

@@ -9,7 +9,7 @@ use super::dbus_ops::{
 use super::policy::AdapterPairingTracker;
 use super::rfcomm::spawn_rfcomm_worker;
 use super::shared::{BluezShared, BtStatusEvent};
-use crate::bt_cache::parse_mac;
+use crate::bt_cache::normalize_mac;
 use dbus::Message;
 use dbus::arg::{ArgType, Iter, OwnedFd};
 use dbus::blocking::Connection;
@@ -19,9 +19,6 @@ use std::os::unix::io::AsRawFd;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
-
-#[cfg(target_os = "linux")]
-use crate::bt_cache::{bt_rfcomm_channels_path, is_read_only_fs_err, write_bt_rfcomm_channel};
 
 /// Subscribes to `org.freedesktop.DBus.NameOwnerChanged` strictly BEFORE querying
 /// `GetNameOwner("org.bluez")` so a `bluetoothd` restart during startup is never missed.
@@ -148,26 +145,11 @@ fn handle_device_properties_changed(
 
     let now = Instant::now();
     let ext_pairing = shared.is_external_pairing_active(pairing_tracker);
-    let allowed = match peer_mac.as_deref() {
-        Some(mac) => shared
-            .hold
-            .lock()
-            .map(|mut h| {
-                let in_pairing = h.is_explicit_pairing_active(now) || ext_pairing;
-                h.policy.on_device_connected(mac, now, in_pairing)
-            })
-            .unwrap_or(true),
-        None => shared
-            .hold
-            .lock()
-            .map(|h| {
-                let in_pairing = h.is_explicit_pairing_active(now) || ext_pairing;
-                !h.policy.is_paging_suppressed(now)
-                    && (in_pairing || h.policy.active_connect_target(now).is_none())
-            })
-            .unwrap_or(false),
-    };
-    if !allowed {
+    if !shared
+        .cfg
+        .policy
+        .on_device_connected(peer_mac.as_deref(), now, ext_pairing)
+    {
         return;
     }
 
@@ -282,30 +264,12 @@ fn handle_profile_new_connection(
 
     let now = Instant::now();
     let ext_pairing = shared.is_external_pairing_active(pairing_tracker);
-    let allowed = if parse_mac(&peer_mac).is_some() && peer_mac != "00:00:00:00:00:00" {
-        shared
-            .hold
-            .lock()
-            .map(|mut h| {
-                let in_pairing = h.is_explicit_pairing_active(now) || ext_pairing;
-                h.policy
-                    .on_inbound_profile_connection(&peer_mac, now, in_pairing)
-            })
-            .unwrap_or(true)
-    } else {
-        shared
-            .hold
-            .lock()
-            .map(|h| {
-                let in_pairing = h.is_explicit_pairing_active(now) || ext_pairing;
-                in_pairing
-                    || (h.policy.active_connect_target(now).is_none()
-                        && (!h.policy.is_user_disconnected()
-                            || h.policy.suppressed_mac().is_none()))
-            })
-            .unwrap_or(true)
-    };
-    if !allowed {
+    let valid_mac = normalize_mac(&peer_mac).filter(|m| m != "00:00:00:00:00:00");
+    if !shared
+        .cfg
+        .policy
+        .on_inbound_profile_connection(valid_mac.as_deref(), now, ext_pairing)
+    {
         if conn
             .send(msg.error(
                 &dbus::strings::ErrorName::from("org.bluez.Error.Rejected"),
@@ -356,19 +320,15 @@ fn accept_profile_fd(
     // profile (never pollute the cache with our own inbound server channel 19).
     #[cfg(target_os = "linux")]
     if is_client_profile
-        && parse_mac(&peer_mac).is_some()
-        && peer_mac != "00:00:00:00:00:00"
+        && let Some(valid_mac) = normalize_mac(&peer_mac).filter(|m| m != "00:00:00:00:00:00")
         && let Some(ch) = crate::bt_mgmt::linux::get_rfcomm_peer_channel(dup_fd)
     {
         if let Ok(mut rc) = shared.refused_rfcomm.lock() {
-            rc.clear_peer(&peer_mac);
+            rc.clear_peer(&valid_mac);
         }
-        let ch_path = bt_rfcomm_channels_path(&shared.cfg.bt_cache_path);
-        if let Err(e) = write_bt_rfcomm_channel(&ch_path, &peer_mac, ch)
-            && !is_read_only_fs_err(&e)
-        {
+        if let Err(e) = shared.cfg.peer_cache.set_rfcomm_channel(&valid_mac, ch) {
             shared.emit(BtStatusEvent::Error(format!(
-                "write bt-rfcomm-channels cache failed: {e}"
+                "write rfcomm channel cache failed: {e}"
             )));
         }
     }

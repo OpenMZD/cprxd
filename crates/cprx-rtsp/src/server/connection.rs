@@ -1,8 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Per-connection RTSP/1.0 state-driven request dispatcher.
 
+use super::auth::{
+    AuthContext, handle_auth_setup, handle_info, handle_options, handle_pair_setup,
+    handle_pair_verify,
+};
 use super::callbacks::RtspCallbacks;
-use super::command::{CommandContext, handle_command};
+use super::command::{CommandContext, WifiIap2Channel, handle_command};
 use super::control::ActiveSessionControl;
 use super::listener::{PollFdResult, RtspAcceptContext, poll_fd_readable};
 use super::modes::WireModesState;
@@ -20,7 +24,6 @@ use cprx_hap::pair_setup::PairSetupSession;
 use cprx_hap::pair_verify::PairVerifySession;
 use cprx_hap::store::PairingStore;
 use cprx_iap2::control::Iap2ControlSession;
-use cprx_iap2::link::{Iap2Link, LinkStreamParser};
 use cprx_mfi::MfiProvider;
 use std::io;
 use std::net::{IpAddr, SocketAddr, TcpStream};
@@ -41,27 +44,25 @@ enum PollWait {
 }
 
 pub(super) struct RtspConnection {
-    pub(super) conn: RtspConn,
-    pub(super) peer_addr: SocketAddr,
-    pub(super) peer_ip: IpAddr,
+    conn: RtspConn,
+    peer_addr: SocketAddr,
+    peer_ip: IpAddr,
     peer_scope: u32,
-    pub(super) store: Arc<Mutex<PairingStore>>,
-    pub(super) mfi: Option<Arc<dyn MfiProvider>>,
-    pub(super) cb: Arc<dyn RtspCallbacks>,
-    pub(super) session_ctl: ActiveSessionControl,
-    pub(super) wifi_iap2_link: Arc<Mutex<Option<Iap2Link>>>,
-    pub(super) sess_stop: Arc<SessionStopSignal>,
+    store: Arc<Mutex<PairingStore>>,
+    mfi: Option<Arc<dyn MfiProvider>>,
+    cb: Arc<dyn RtspCallbacks>,
+    session_ctl: ActiveSessionControl,
+    sess_stop: Arc<SessionStopSignal>,
     daemon_stop: Arc<AtomicBool>,
-    pub(super) pair_setup: PairSetupSession,
-    pub(super) pair_verify: PairVerifySession,
-    pub(super) phase: RtspSessionPhase,
+    pair_setup: PairSetupSession,
+    pair_verify: PairVerifySession,
+    phase: RtspSessionPhase,
     event_tx: Option<ReverseEventSender>,
     timesync_boost: Option<TimeSyncBoostHandle>,
     device_name: Option<String>,
     modes: WireModesState,
-    pub(super) liveness: Arc<SessionLiveness>,
-    wifi_iap2_parser: LinkStreamParser,
-    wifi_iap2_ctrl: Option<Iap2ControlSession>,
+    liveness: Arc<SessionLiveness>,
+    wifi_iap2: WifiIap2Channel,
 }
 
 impl RtspConnection {
@@ -89,7 +90,6 @@ impl RtspConnection {
             mfi: ctx.mfi.clone(),
             cb: Arc::clone(&ctx.cb),
             session_ctl: ctx.session_ctl.clone(),
-            wifi_iap2_link: Arc::new(Mutex::new(None)),
             sess_stop: Arc::new(SessionStopSignal::new()),
             daemon_stop: Arc::clone(&ctx.daemon_stop),
             pair_setup: PairSetupSession::new(),
@@ -100,12 +100,29 @@ impl RtspConnection {
             device_name: None,
             modes: WireModesState::initial(),
             liveness: Arc::new(SessionLiveness::new(Instant::now())),
-            wifi_iap2_parser: LinkStreamParser::default(),
-            wifi_iap2_ctrl,
+            wifi_iap2: WifiIap2Channel::new(wifi_iap2_ctrl),
         }
     }
 
-    pub(super) fn write_bytes(&mut self, bytes: &[u8]) -> DispatchAction {
+    fn auth_ctx(&mut self) -> AuthContext<'_> {
+        AuthContext {
+            conn: &mut self.conn,
+            peer_addr: self.peer_addr,
+            peer_ip: self.peer_ip,
+            store: &self.store,
+            mfi: self.mfi.as_deref(),
+            cb: self.cb.as_ref(),
+            session_ctl: &self.session_ctl,
+            wifi_iap2_link: self.wifi_iap2.shared_link(),
+            sess_stop: &self.sess_stop,
+            pair_setup: &mut self.pair_setup,
+            pair_verify: &mut self.pair_verify,
+            phase: &mut self.phase,
+            liveness: &self.liveness,
+        }
+    }
+
+    fn write_bytes(&mut self, bytes: &[u8]) -> DispatchAction {
         if self.conn.write_all_rtsp(bytes).is_err() {
             DispatchAction::Break(Some("write_error"))
         } else {
@@ -215,9 +232,7 @@ impl RtspConnection {
             modes: &mut self.modes,
             event_tx: &self.event_tx,
             timesync_boost: self.timesync_boost.as_ref(),
-            wifi_iap2_link: &self.wifi_iap2_link,
-            wifi_iap2_parser: &mut self.wifi_iap2_parser,
-            wifi_iap2_ctrl: &mut self.wifi_iap2_ctrl,
+            wifi_iap2: &mut self.wifi_iap2,
             mfi: self.mfi.as_deref(),
             cb: self.cb.as_ref(),
         };
@@ -325,11 +340,11 @@ impl RtspConnection {
         ));
 
         match (req.method.as_str(), path) {
-            ("OPTIONS", _) => self.handle_options(&cseq),
-            ("POST", "/pair-setup") => self.handle_pair_setup(req, &cseq),
-            ("POST", "/pair-verify") => self.handle_pair_verify(req, &cseq),
-            ("POST", "/auth-setup") => self.handle_auth_setup(req, &cseq),
-            ("GET" | "POST", "/info") => self.handle_info(req, &cseq),
+            ("OPTIONS", _) => handle_options(&mut self.conn, &cseq),
+            ("POST", "/pair-setup") => handle_pair_setup(&mut self.auth_ctx(), req, &cseq),
+            ("POST", "/pair-verify") => handle_pair_verify(&mut self.auth_ctx(), req, &cseq),
+            ("POST", "/auth-setup") => handle_auth_setup(&mut self.auth_ctx(), req, &cseq),
+            ("GET" | "POST", "/info") => handle_info(&mut self.auth_ctx(), req, &cseq),
             ("SETUP", _) => self.handle_setup_req(req, &cseq),
             ("RECORD", _) => self.handle_record(&cseq),
             ("FLUSH" | "FLUSHBUFFERED", _) => self.handle_authorized_ok(&cseq, true),

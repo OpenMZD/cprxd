@@ -182,11 +182,14 @@ fn continuity_loop_services_coex_watchdog_deadline_and_emits_radio_priority_with
 
     // Arm wifi_priority=true with a short 35 ms coex watchdog deadline; cprx-control's poll(2)
     // loop must wake promptly on the deadline and restore wifi_priority=false in the same tick.
-    let (wd_gen, transitioned) = st
-        .bt_coex
-        .enter_off_if_needed("timer_test", &stop, || false);
-    assert!(transitioned);
-    let my_gen = wd_gen.expect("watchdog generation");
+    let CoexEnterOutcome::Entered {
+        watchdog_gen: Some(my_gen),
+    } = st
+        .policy
+        .enter_coex_off_if_needed("timer_test", &stop, || false)
+    else {
+        panic!("expected Entered with watchdog generation");
+    };
     st.emit_radio_priority(true);
     let t0 = Instant::now();
     st.arm_coex_watchdog(my_gen, Duration::from_millis(35));
@@ -209,7 +212,7 @@ fn continuity_loop_services_coex_watchdog_deadline_and_emits_radio_priority_with
         saw_false && t0.elapsed() < Duration::from_millis(350),
         "expected coex watchdog deadline to fire inside cprx-control poll(2) loop"
     );
-    assert!(!st.bt_coex.is_wifi_priority());
+    assert!(!st.policy.is_wifi_priority());
 
     // Arm + cancel iap2_defer verifies clean deadline cancellation and stale-gen rejection.
     let sess_gen = st.session_gen.load(Ordering::SeqCst);
@@ -220,10 +223,11 @@ fn continuity_loop_services_coex_watchdog_deadline_and_emits_radio_priority_with
 
     // Standard main.rs shutdown sequence while wifi_priority=true MUST flush exactly one final
     // RadioPriority(false) before control.sock closes (idempotent with post-loop flush).
-    let (_, tr2) = st
-        .bt_coex
-        .enter_off_if_needed("pre_shutdown", &stop, || false);
-    assert!(tr2);
+    assert!(matches!(
+        st.policy
+            .enter_coex_off_if_needed("pre_shutdown", &stop, || false),
+        CoexEnterOutcome::Entered { .. }
+    ));
     st.emit_radio_priority(true);
     stop.store(true, Ordering::SeqCst);
     st.restore_bt_coex("shutdown");
@@ -239,7 +243,7 @@ fn continuity_loop_services_coex_watchdog_deadline_and_emits_radio_priority_with
         false_count, 1,
         "shutdown must deliver exactly one final RadioPriority(false) before EOF: {tail_events:?}"
     );
-    assert!(!st.bt_coex.is_wifi_priority());
+    assert!(!st.policy.is_wifi_priority());
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -249,7 +253,7 @@ fn shutdown_flushes_radio_priority_false_even_when_control_loop_wakes_before_cal
 
     // Raise wifi_priority=true, then signal stop+wake WITHOUT calling restore_bt_coex first:
     // cprx-control's post-loop shutdown flush must restore coex and deliver wifi_priority=false.
-    assert!(st.bt_coex.enter_session_live(&stop));
+    assert!(st.policy.enter_coex_session_live_for_test(&stop));
     st.emit_radio_priority(true);
     stop.store(true, Ordering::SeqCst);
     st.signal_shutdown_wakes();
@@ -264,17 +268,17 @@ fn shutdown_flushes_radio_priority_false_even_when_control_loop_wakes_before_cal
         false_count, 1,
         "post-loop shutdown flush must emit exactly one RadioPriority(false) before EOF: {received:?}"
     );
-    assert!(!st.bt_coex.is_wifi_priority());
+    assert!(!st.policy.is_wifi_priority());
     let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn shutdown_emits_radio_priority_false_when_caller_restore_preempted_before_emit() {
     // Case A: Client observed broadcast `RadioPriority(true)`, then another thread won
-    // `bt_coex.restore_unconditional()` (`true -> false`) and was preempted BEFORE pushing
+    // `restore_coex_unconditional()` (`true -> false`) and was preempted BEFORE pushing
     // `RadioPriority(false)` into `continuity_out`. Shutdown must still emit exactly one `false`.
     let (dir1, st1, stop1, ctl1, mut reader1) = spawn_test_control_loop("pre1");
-    assert!(st1.bt_coex.enter_session_live(&stop1));
+    assert!(st1.policy.enter_coex_session_live_for_test(&stop1));
     st1.emit_radio_priority(true);
     let mut line = String::new();
     reader1.read_line(&mut line).unwrap();
@@ -282,8 +286,8 @@ fn shutdown_emits_radio_priority_false_when_caller_restore_preempted_before_emit
         line.contains(r#""type":"radio_priority","wifi_priority":true"#),
         "expected broadcast RadioPriority(true), got {line:?}"
     );
-    // Simulate caller winning `restore_unconditional()` without yet pushing `RadioPriority(false)`.
-    assert!(st1.bt_coex.restore_unconditional("preempted_caller"));
+    // Simulate caller winning `restore_coex_unconditional()` without yet pushing `RadioPriority(false)`.
+    assert!(st1.policy.restore_coex_unconditional("preempted_caller"));
     stop1.store(true, Ordering::SeqCst);
     st1.signal_shutdown_wakes();
     ctl1.join().expect("cprx-control join");
@@ -299,9 +303,9 @@ fn shutdown_emits_radio_priority_false_when_caller_restore_preempted_before_emit
     let _ = std::fs::remove_dir_all(&dir1);
 
     // Case B: Client observed `RadioPriority(true)` via `accept_pending` initial snapshot, then
-    // another thread won `restore_unconditional()` and was preempted before pushing `false`.
+    // another thread won `restore_coex_unconditional()` and was preempted before pushing `false`.
     let (dir2, st2, stop2) = make_test_state("pre2");
-    assert!(st2.bt_coex.enter_session_live(&stop2));
+    assert!(st2.policy.enter_coex_session_live_for_test(&stop2));
     let ctl2 = spawn_continuity_loop(Arc::clone(&st2), Arc::clone(&stop2))
         .expect("cprx-control thread must spawn");
     let mut reader2 = BufReader::new(connect_test_control_client(&st2.cfg.control_sock));
@@ -313,7 +317,7 @@ fn shutdown_emits_radio_priority_false_when_caller_restore_preempted_before_emit
         line.contains(r#""type":"radio_priority","wifi_priority":true"#),
         "expected initial RadioPriority(true), got {line:?}"
     );
-    assert!(st2.bt_coex.restore_unconditional("preempted_initial"));
+    assert!(st2.policy.restore_coex_unconditional("preempted_initial"));
     stop2.store(true, Ordering::SeqCst);
     st2.signal_shutdown_wakes();
     ctl2.join().expect("cprx-control join");
@@ -335,15 +339,17 @@ fn stale_generation_timer_arms_cannot_clobber_newer_coex_watchdog_or_iap2_defer(
 
     // 1) Coex watchdog: g1 enters wifi_priority=true, then g2 supersedes g1 and arms its own
     //    watchdog. A preempted stale `arm_coex_watchdog(g1, ...)` MUST NOT clobber g2!
-    let (g1_opt, t1) = st
-        .bt_coex
-        .enter_off_if_needed("mdns_ctrl_found", &stop, || false);
-    assert!(t1);
-    let g1 = g1_opt.expect("g1 watchdog gen");
-    let g2 = st.bt_coex.allocate_handoff_gen();
+    let CoexEnterOutcome::Entered {
+        watchdog_gen: Some(g1),
+    } = st
+        .policy
+        .enter_coex_off_if_needed("mdns_ctrl_found", &stop, || false)
+    else {
+        panic!("expected g1 watchdog gen");
+    };
+    let g2 = st.policy.allocate_handoff_gen_for_test();
     assert_eq!(
-        st.bt_coex
-            .set_off_for_handoff(g2, "post_wifi_creds", &stop, || false),
+        st.policy.apply_post_creds_coex_off(g2, &stop, || false),
         (true, false)
     );
     st.arm_coex_watchdog(g2, Duration::from_secs(10));
@@ -355,7 +361,7 @@ fn stale_generation_timer_arms_cannot_clobber_newer_coex_watchdog_or_iap2_defer(
 
     // When g2's deadline expires, wifi_priority cleanly restores to false (never stranded!).
     st.poll_session_timers(g2_deadline + Duration::from_millis(1));
-    assert!(!st.bt_coex.is_wifi_priority());
+    assert!(!st.policy.is_wifi_priority());
     assert!(st.next_timer_deadline().is_none());
 
     // Stale g2 cannot re-arm after restore_if_gen bumped gen_id either.

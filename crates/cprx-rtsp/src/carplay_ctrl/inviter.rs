@@ -10,7 +10,7 @@ use super::{
 use crate::mdns::CarPlayCtrlPeer;
 use crate::server::ActiveSessionControl;
 use std::collections::HashMap;
-use std::net::{IpAddr, SocketAddr};
+use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
@@ -46,34 +46,15 @@ struct DuePeer {
     candidates: Vec<SocketAddr>,
 }
 
-#[derive(Default)]
-struct PassOutcome {
-    got_200: bool,
-    connected_any: bool,
-    succeeded_ip: Option<IpAddr>,
-    unreachable_ips: Vec<IpAddr>,
-    refused_ips: Vec<IpAddr>,
-    failed_ips: Vec<IpAddr>,
-    aborted_by_state: bool,
-}
-
-impl PassOutcome {
-    fn record_failure(&mut self, ip: IpAddr, err: &InviteErr) {
-        if err.unreachable {
-            self.unreachable_ips.push(ip);
-        } else if err.refused {
-            self.refused_ips.push(ip);
-        } else {
-            self.failed_ips.push(ip);
-        }
-    }
+struct InviterShared {
+    peers: (Mutex<HashMap<String, PeerRecord>>, Condvar),
+    iface_state: Mutex<([u8; 6], u32)>,
+    pause_until: Mutex<Option<Instant>>,
+    on_stale_port: Mutex<Option<StalePortCallback>>,
 }
 
 struct InviterWorker<FSup, FEvent> {
-    peers: Arc<(Mutex<HashMap<String, PeerRecord>>, Condvar)>,
-    iface_state: Arc<Mutex<([u8; 6], u32)>>,
-    pause_until: Arc<Mutex<Option<Instant>>>,
-    on_stale_port: Arc<Mutex<Option<StalePortCallback>>>,
+    shared: Arc<InviterShared>,
     session_ctl: ActiveSessionControl,
     stop: Arc<AtomicBool>,
     fallback_mac: [u8; 6],
@@ -94,7 +75,8 @@ where
     }
 
     fn is_paused(&self) -> bool {
-        self.pause_until
+        self.shared
+            .pause_until
             .lock()
             .ok()
             .and_then(|g| *g)
@@ -113,10 +95,17 @@ where
         &self,
         peer_instance: &str,
         errs: Vec<(SocketAddr, InviteErr)>,
-        pass: &mut PassOutcome,
+        outcome: &mut AttemptOutcome,
     ) {
         for (faddr, ferr) in errs {
-            pass.record_failure(faddr.ip(), &ferr);
+            let ip = faddr.ip();
+            if ferr.unreachable {
+                outcome.unreachable_ips.push(ip);
+            } else if ferr.refused {
+                outcome.refused_ips.push(ip);
+            } else {
+                outcome.failed_ips.push(ip);
+            }
             self.emit(CtrlInviteEvent::Error {
                 peer: peer_instance.to_string(),
                 addr: Some(faddr),
@@ -126,7 +115,7 @@ where
     }
 
     fn select_due_peer(&self, cur_if_index: u32) -> Result<Option<DuePeer>, ()> {
-        let (lock, cv) = &*self.peers;
+        let (lock, cv) = &self.shared.peers;
         let Ok(mut map) = lock.lock() else {
             return Err(());
         };
@@ -160,12 +149,12 @@ where
         Ok(due)
     }
 
-    fn run_invite_pass(&self, due: &DuePeer, cur_mac: [u8; 6]) -> PassOutcome {
-        let mut pass = PassOutcome::default();
+    fn run_invite_pass(&self, due: &DuePeer, cur_mac: [u8; 6]) -> AttemptOutcome {
+        let mut outcome = AttemptOutcome::default();
         let should_abort_invite = || self.should_abort();
         for batch in plan_parallel_race_batches(&due.candidates) {
             if should_abort_invite() {
-                pass.aborted_by_state = true;
+                outcome.aborted_by_state = true;
                 break;
             }
             match connect_parallel_race(&batch, CTRL_CONNECT_TIMEOUT, &should_abort_invite) {
@@ -174,14 +163,14 @@ where
                     stream,
                     failures,
                 } => {
-                    pass.connected_any = true;
-                    self.record_batch_failures(&due.instance, failures, &mut pass);
+                    outcome.connected_any = true;
+                    self.record_batch_failures(&due.instance, failures, &mut outcome);
                     match send_invite_on_stream(stream, addr, due.port, cur_mac) {
                         Ok(status) => {
                             let accepted = status.contains("200");
                             if accepted {
-                                pass.got_200 = true;
-                                pass.succeeded_ip = Some(addr.ip());
+                                outcome.got_200 = true;
+                                outcome.succeeded_ip = Some(addr.ip());
                             }
                             self.emit(CtrlInviteEvent::Invited {
                                 peer: due.instance.clone(),
@@ -193,47 +182,34 @@ where
                             break;
                         }
                         Err(err) => {
-                            pass.record_failure(addr.ip(), &err);
-                            self.emit(CtrlInviteEvent::Error {
-                                peer: due.instance.clone(),
-                                addr: Some(addr),
-                                error: err.message,
-                            });
+                            self.record_batch_failures(
+                                &due.instance,
+                                vec![(addr, err)],
+                                &mut outcome,
+                            );
                         }
                     }
                 }
                 RaceConnectOutcome::AllFailed { failures } => {
-                    self.record_batch_failures(&due.instance, failures, &mut pass);
+                    self.record_batch_failures(&due.instance, failures, &mut outcome);
                 }
                 RaceConnectOutcome::Aborted { failures } => {
-                    self.record_batch_failures(&due.instance, failures, &mut pass);
-                    pass.aborted_by_state = true;
+                    self.record_batch_failures(&due.instance, failures, &mut outcome);
+                    outcome.aborted_by_state = true;
                     break;
                 }
             }
         }
-        pass
+        outcome
     }
 
-    fn apply_pass_outcome(&self, due: &DuePeer, pass: &PassOutcome) {
+    fn apply_pass_outcome(&self, due: &DuePeer, pass: &AttemptOutcome) {
         let mut stale_evicted = false;
-        let (lock, _) = &*self.peers;
+        let (lock, _) = &self.shared.peers;
         if let Ok(mut map) = lock.lock() {
             let outcome = map
                 .get_mut(&due.key)
-                .map(|rec| {
-                    rec.record_attempt_outcome(AttemptOutcome {
-                        attempted_port: due.port,
-                        succeeded_ip: pass.succeeded_ip,
-                        connected_any: pass.connected_any,
-                        got_200: pass.got_200,
-                        unreachable_ips: &pass.unreachable_ips,
-                        refused_ips: &pass.refused_ips,
-                        failed_ips: &pass.failed_ips,
-                        aborted_by_state: pass.aborted_by_state,
-                        now: Instant::now(),
-                    })
-                })
+                .map(|rec| rec.record_attempt_outcome(due.port, pass, Instant::now()))
                 .unwrap_or_default();
             if outcome.remove_key {
                 map.remove(&due.key);
@@ -245,7 +221,12 @@ where
                 peer: due.instance.clone(),
                 port: due.port,
             });
-            let cb = self.on_stale_port.lock().ok().and_then(|g| g.clone());
+            let cb = self
+                .shared
+                .on_stale_port
+                .lock()
+                .ok()
+                .and_then(|g| g.clone());
             if let Some(cb) = cb {
                 cb(&due.instance, due.port);
             }
@@ -255,7 +236,7 @@ where
     fn run(self) {
         while !self.stop.load(Ordering::Relaxed) {
             if self.is_suppressed() {
-                let (lock, cv) = &*self.peers;
+                let (lock, cv) = &self.shared.peers;
                 if let Ok(g) = lock.lock() {
                     let _ = cv.wait_timeout(g, Duration::from_millis(100));
                 }
@@ -263,6 +244,7 @@ where
             }
 
             let (cur_mac, cur_if_index) = self
+                .shared
                 .iface_state
                 .lock()
                 .map(|g| *g)
@@ -286,10 +268,7 @@ where
 /// Thread-safe handle feeding discovered `_carplay-ctrl._tcp` peers into the background inviter.
 #[derive(Clone)]
 pub struct CarPlayCtrlInviter {
-    peers: Arc<(Mutex<HashMap<String, PeerRecord>>, Condvar)>,
-    iface_state: Arc<Mutex<([u8; 6], u32)>>,
-    pause_until: Arc<Mutex<Option<Instant>>>,
-    on_stale_port: Arc<Mutex<Option<StalePortCallback>>>,
+    shared: Arc<InviterShared>,
 }
 
 impl CarPlayCtrlInviter {
@@ -305,18 +284,16 @@ impl CarPlayCtrlInviter {
         FSup: Fn() -> bool + Send + 'static,
         FEvent: Fn(CtrlInviteEvent) + Send + 'static,
     {
-        let peers: Arc<(Mutex<HashMap<String, PeerRecord>>, Condvar)> =
-            Arc::new((Mutex::new(HashMap::new()), Condvar::new()));
-        let iface_state = Arc::new(Mutex::new((receiver_mac, if_index)));
-        let pause_until: Arc<Mutex<Option<Instant>>> = Arc::new(Mutex::new(None));
-        let on_stale_port: Arc<Mutex<Option<StalePortCallback>>> = Arc::new(Mutex::new(None));
+        let shared = Arc::new(InviterShared {
+            peers: (Mutex::new(HashMap::new()), Condvar::new()),
+            iface_state: Mutex::new((receiver_mac, if_index)),
+            pause_until: Mutex::new(None),
+            on_stale_port: Mutex::new(None),
+        });
         let on_event = Arc::new(Mutex::new(on_event));
 
         let worker = InviterWorker {
-            peers: Arc::clone(&peers),
-            iface_state: Arc::clone(&iface_state),
-            pause_until: Arc::clone(&pause_until),
-            on_stale_port: Arc::clone(&on_stale_port),
+            shared: Arc::clone(&shared),
             session_ctl,
             stop,
             fallback_mac: receiver_mac,
@@ -337,12 +314,7 @@ impl CarPlayCtrlInviter {
             });
         }
 
-        Self {
-            peers,
-            iface_state,
-            pause_until,
-            on_stale_port,
-        }
+        Self { shared }
     }
 
     /// Registers a callback invoked once whenever all reachable candidates of a cached
@@ -352,14 +324,14 @@ impl CarPlayCtrlInviter {
     where
         F: Fn(&str, u16) + Send + Sync + 'static,
     {
-        if let Ok(mut g) = self.on_stale_port.lock() {
+        if let Ok(mut g) = self.shared.on_stale_port.lock() {
             *g = Some(Arc::new(cb));
         }
     }
 
     /// Updates live `(receiver_mac, if_index)` once `wlan0` is ready after early boot.
     pub fn update_iface(&self, receiver_mac: [u8; 6], if_index: u32) {
-        if let Ok(mut g) = self.iface_state.lock() {
+        if let Ok(mut g) = self.shared.iface_state.lock() {
             *g = (receiver_mac, if_index);
         }
     }
@@ -368,7 +340,7 @@ impl CarPlayCtrlInviter {
     /// `DisconnectSession`, `SetPairingMode(true)`, `ForgetDevice`, and `ClearPairings`)
     /// so a disconnected phone is never re-invited from stale cache entries.
     pub fn clear_peers(&self) {
-        let (lock, cv) = &*self.peers;
+        let (lock, cv) = &self.shared.peers;
         if let Ok(mut map) = lock.lock() {
             map.clear();
             cv.notify_one();
@@ -379,7 +351,7 @@ impl CarPlayCtrlInviter {
     /// prior to Pair-Verify M4 so duplicate `/ctrl-int/1/connect` requests never disrupt setup).
     pub fn pause_for(&self, dur: Duration) {
         let next = Instant::now() + dur;
-        if let Ok(mut g) = self.pause_until.lock() {
+        if let Ok(mut g) = self.shared.pause_until.lock() {
             *g = Some(match *g {
                 Some(prev) if prev > next => prev,
                 _ => next,
@@ -389,7 +361,8 @@ impl CarPlayCtrlInviter {
 
     /// Returns `true` while an explicit handshake pause (`pause_for`) is active.
     pub fn is_paused(&self) -> bool {
-        self.pause_until
+        self.shared
+            .pause_until
             .lock()
             .ok()
             .and_then(|g| *g)
@@ -398,10 +371,10 @@ impl CarPlayCtrlInviter {
 
     /// Clears any temporary handshake pause and wakes the inviter immediately.
     pub fn clear_pause(&self) {
-        if let Ok(mut g) = self.pause_until.lock() {
+        if let Ok(mut g) = self.shared.pause_until.lock() {
             *g = None;
         }
-        let (lock, cv) = &*self.peers;
+        let (lock, cv) = &self.shared.peers;
         if let Ok(_g) = lock.lock() {
             cv.notify_one();
         }
@@ -412,7 +385,7 @@ impl CarPlayCtrlInviter {
         if peer.port == 0 || peer.addrs.is_empty() {
             return;
         }
-        let (lock, cv) = &*self.peers;
+        let (lock, cv) = &self.shared.peers;
         if let Ok(mut map) = lock.lock() {
             let now = Instant::now();
             match map.get_mut(&peer.instance) {

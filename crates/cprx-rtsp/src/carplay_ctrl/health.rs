@@ -215,16 +215,15 @@ pub fn prioritized_peer_addrs(peer: &CarPlayCtrlPeer, if_index: u32) -> Vec<Sock
     ordered_peer_addrs(peer, if_index, None, &[], &[])
 }
 
-pub(super) struct AttemptOutcome<'a> {
-    pub(super) attempted_port: u16,
+#[derive(Default)]
+pub(super) struct AttemptOutcome {
     pub(super) succeeded_ip: Option<IpAddr>,
     pub(super) connected_any: bool,
     pub(super) got_200: bool,
-    pub(super) unreachable_ips: &'a [IpAddr],
-    pub(super) refused_ips: &'a [IpAddr],
-    pub(super) failed_ips: &'a [IpAddr],
+    pub(super) unreachable_ips: Vec<IpAddr>,
+    pub(super) refused_ips: Vec<IpAddr>,
+    pub(super) failed_ips: Vec<IpAddr>,
     pub(super) aborted_by_state: bool,
-    pub(super) now: Instant,
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -310,14 +309,19 @@ impl PeerRecord {
     ///   tombstone so stale mDNS echoes of the closed ephemeral port cannot re-trigger retries,
     ///   and signals `stale_port_evicted = true` so the caller can issue one rate-limited mDNS
     ///   browse query for the peer's new ephemeral port.
-    pub(super) fn record_attempt_outcome(&mut self, outcome: AttemptOutcome<'_>) -> RecordOutcome {
-        if self.peer.port != outcome.attempted_port {
+    pub(super) fn record_attempt_outcome(
+        &mut self,
+        attempted_port: u16,
+        outcome: &AttemptOutcome,
+        now: Instant,
+    ) -> RecordOutcome {
+        if self.peer.port != attempted_port {
             return RecordOutcome::default();
         }
-        for &ip in outcome.unreachable_ips {
+        for &ip in &outcome.unreachable_ips {
             self.ip_health.mark_unreachable(ip);
         }
-        for &ip in outcome.refused_ips {
+        for &ip in &outcome.refused_ips {
             self.ip_health.mark_refused(ip);
         }
         if !outcome.unreachable_ips.is_empty() || !outcome.refused_ips.is_empty() {
@@ -325,7 +329,7 @@ impl PeerRecord {
                 .addrs
                 .retain(|&ip| !self.ip_health.is_excluded(ip));
         }
-        for &ip in outcome.failed_ips {
+        for &ip in &outcome.failed_ips {
             self.ip_health.mark_demoted(ip);
         }
         if let Some(ok_ip) = outcome.succeeded_ip {
@@ -343,7 +347,7 @@ impl PeerRecord {
                 && outcome.failed_ips.is_empty()
                 && !outcome.refused_ips.is_empty();
             if all_refused {
-                self.stale_since = Some(outcome.now);
+                self.stale_since = Some(now);
                 return RecordOutcome {
                     remove_key: false,
                     stale_port_evicted: true,
@@ -356,14 +360,14 @@ impl PeerRecord {
         }
         if outcome.got_200 {
             self.consecutive_errors = 0;
-            self.last_invite_ok_at = Some(outcome.now);
-            self.next_try = outcome.now + INVITE_OK_COOLDOWN;
+            self.last_invite_ok_at = Some(now);
+            self.next_try = now + INVITE_OK_COOLDOWN;
         } else if outcome.aborted_by_state {
-            self.next_try = outcome.now + Duration::from_millis(200);
+            self.next_try = now + Duration::from_millis(200);
         } else {
             let delay = invite_error_backoff(self.consecutive_errors);
             self.consecutive_errors = self.consecutive_errors.saturating_add(1);
-            self.next_try = outcome.now + delay;
+            self.next_try = now + delay;
         }
         RecordOutcome::default()
     }

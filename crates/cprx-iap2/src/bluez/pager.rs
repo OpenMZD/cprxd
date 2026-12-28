@@ -16,7 +16,7 @@ use super::rfcomm::try_direct_rfcomm_page;
 #[cfg(feature = "bluez-dbus")]
 use super::shared::{BluezShared, BtStatusEvent, PageInFlightGuard};
 #[cfg(feature = "bluez-dbus")]
-use crate::bt_cache::{list_bonded_peers, read_bt_last};
+use crate::bt_cache::list_bonded_peers;
 #[cfg(feature = "bluez-dbus")]
 use dbus::blocking::Connection;
 #[cfg(feature = "bluez-dbus")]
@@ -324,11 +324,7 @@ pub(super) fn maybe_launch_page_attempt(
         .lock()
         .map(|p| p.is_paused(now))
         .unwrap_or(false);
-    let hold_active = shared
-        .hold
-        .lock()
-        .map(|h| h.policy.is_paging_suppressed(now))
-        .unwrap_or(false);
+    let hold_active = shared.cfg.policy.is_paging_suppressed(now);
     let disc_suppress = pairing_now
         || pairing_tracker
             .lock()
@@ -356,7 +352,7 @@ pub(super) fn maybe_launch_page_attempt(
         .lock()
         .ok()
         .and_then(|g| g.clone());
-    let bt_last_opt = read_bt_last(&shared.cfg.bt_cache_path);
+    let bt_last_opt = shared.cfg.peer_cache.last_bt_mac();
     let bonded = list_bonded_peers(&shared.cfg.bt_lib_dir, &adapter_mac);
     let raw_candidates = collect_paging_candidates(
         &adapter_mac,
@@ -366,10 +362,9 @@ pub(super) fn maybe_launch_page_attempt(
         &bonded,
     );
     let candidates = shared
-        .hold
-        .lock()
-        .map(|h| h.policy.filter_paging_candidates(raw_candidates, now))
-        .unwrap_or_default();
+        .cfg
+        .policy
+        .filter_paging_candidates(raw_candidates, now);
 
     let target_and_gen = shared.pager.lock().ok().and_then(|mut pg| {
         if let Some(mac) = pg.pick_candidate(&candidates).map(str::to_string) {

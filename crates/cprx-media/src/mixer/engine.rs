@@ -2,7 +2,7 @@
 //! Thread-safe `AudioMixerHandle` facade and `MixerCallbacks` trait.
 
 use super::core::MixerCore;
-use super::worker::{MixerWorker, RingStatsTracker, dispatch_edges, mono_ms};
+use super::worker::{MixerWorker, dispatch_edges, mono_ms};
 use super::{AudioRingStats, MediaLaneProfile, MixerLane};
 use crate::aec::AecRefRing;
 use crate::alsa::{AlsaStreamInfo, StereoPlaybackSink};
@@ -24,16 +24,20 @@ pub trait MixerCallbacks: Send + Sync + 'static {
     fn on_audio_ring_stats(&self, _stats: AudioRingStats) {}
 }
 
+pub(super) struct MixerShared {
+    pub(super) core: Mutex<MixerCore>,
+    pub(super) wake: Condvar,
+    pub(super) cb: Arc<dyn MixerCallbacks>,
+    pub(super) flush_pending: AtomicBool,
+    pub(super) alsa_xruns: AtomicU32,
+    pub(super) rt_sched_fifo: AtomicBool,
+    pub(super) aec_ref: Arc<AecRefRing>,
+}
+
 /// Thread-safe handle to the shared 48 kHz stereo ALSA mixer engine.
 #[derive(Clone)]
 pub struct AudioMixerHandle {
-    core: Arc<Mutex<MixerCore>>,
-    wake: Arc<Condvar>,
-    cb: Arc<dyn MixerCallbacks>,
-    flush_pending: Arc<AtomicBool>,
-    alsa_xruns: Arc<AtomicU32>,
-    rt_sched_fifo: Arc<AtomicBool>,
-    aec_ref: Arc<AecRefRing>,
+    shared: Arc<MixerShared>,
 }
 
 impl AudioMixerHandle {
@@ -43,60 +47,40 @@ impl AudioMixerHandle {
         cb: Arc<dyn MixerCallbacks>,
         stop: Arc<AtomicBool>,
     ) -> Self {
-        let core = Arc::new(Mutex::new(MixerCore::new(bose_nav_split)));
-        let wake = Arc::new(Condvar::new());
-        let flush_pending = Arc::new(AtomicBool::new(false));
-        let alsa_xruns = Arc::new(AtomicU32::new(0));
-        let rt_sched_fifo = Arc::new(AtomicBool::new(false));
-        let aec_ref = Arc::new(AecRefRing::new());
+        let shared = Arc::new(MixerShared {
+            core: Mutex::new(MixerCore::new(bose_nav_split)),
+            wake: Condvar::new(),
+            cb,
+            flush_pending: AtomicBool::new(false),
+            alsa_xruns: AtomicU32::new(0),
+            rt_sched_fifo: AtomicBool::new(false),
+            aec_ref: Arc::new(AecRefRing::new()),
+        });
 
-        let rt_t = Arc::clone(&rt_sched_fifo);
-        let was_open = sink.is_open();
-        let worker = MixerWorker {
-            core: Arc::clone(&core),
-            wake: Arc::clone(&wake),
-            cb: Arc::clone(&cb),
-            flush_pending: Arc::clone(&flush_pending),
-            alsa_xruns: Arc::clone(&alsa_xruns),
-            aec_ref: Arc::clone(&aec_ref),
-            stop,
-            sink,
-            open_err_logged: false,
-            was_open,
-            last_xrun_log: None,
-            suppressed_xruns: 0,
-            ring_stats: RingStatsTracker::new(),
-        };
-
+        let worker = MixerWorker::new(Arc::clone(&shared), stop, sink);
         if let Err(e) = thread::Builder::new()
             .name("cprx-alsa-mix".into())
-            .spawn(move || worker.run(&rt_t))
+            .spawn(move || worker.run())
         {
-            cb.on_audio_error(&format!("spawn cprx-alsa-mix thread failed: {e}"));
+            shared
+                .cb
+                .on_audio_error(&format!("spawn cprx-alsa-mix thread failed: {e}"));
         }
 
-        Self {
-            core,
-            wake,
-            cb,
-            flush_pending,
-            alsa_xruns,
-            rt_sched_fifo,
-            aec_ref,
-        }
+        Self { shared }
     }
 
     /// Returns the shared lock-free 48 kHz mono far-end playback reference ring used by
     /// duplex telephony AEC (zero overhead when no telephony stream is active).
     pub fn aec_ref_ring(&self) -> Arc<AecRefRing> {
-        Arc::clone(&self.aec_ref)
+        Arc::clone(&self.shared.aec_ref)
     }
 
     /// Returns the achieved scheduling policy label for `cprx-alsa-mix` (`fifo:50` or `nice:-15`).
     pub fn sched_label(&self) -> &'static str {
         #[cfg(target_os = "linux")]
         {
-            if self.rt_sched_fifo.load(Ordering::Acquire) {
+            if self.shared.rt_sched_fifo.load(Ordering::Acquire) {
                 "fifo:50"
             } else {
                 "nice:-15"
@@ -104,7 +88,7 @@ impl AudioMixerHandle {
         }
         #[cfg(not(target_os = "linux"))]
         {
-            let _ = &self.rt_sched_fifo;
+            let _ = &self.shared.rt_sched_fifo;
             "default"
         }
     }
@@ -112,7 +96,8 @@ impl AudioMixerHandle {
     /// Returns a live snapshot of `Media` ring depth, drift ppm, underruns, trims, and
     /// `AltPrompt` mid-stream underruns.
     pub fn ring_stats(&self) -> AudioRingStats {
-        self.core
+        self.shared
+            .core
             .lock()
             .map(|c| c.ring_stats_snapshot())
             .unwrap_or_default()
@@ -120,7 +105,8 @@ impl AudioMixerHandle {
 
     /// Monotonic count of `AltPrompt` mid-stream underrun episodes across daemon uptime.
     pub fn alt_underrun_count(&self) -> u32 {
-        self.core
+        self.shared
+            .core
             .lock()
             .map(|c| c.alt_underrun_count())
             .unwrap_or(0)
@@ -128,17 +114,17 @@ impl AudioMixerHandle {
 
     /// Wakes the idle mixer thread immediately (used during daemon shutdown).
     pub fn signal_wake(&self) {
-        if let Ok(_guard) = self.core.lock() {
-            self.wake.notify_all();
+        if let Ok(_guard) = self.shared.core.lock() {
+            self.shared.wake.notify_all();
         }
     }
 
     pub fn push_pcm(&self, lane: MixerLane, stereo_48k: &[i16]) {
-        if let Ok(mut c) = self.core.lock() {
+        if let Ok(mut c) = self.shared.core.lock() {
             let edges = c.push_pcm(lane, stereo_48k, mono_ms());
-            self.wake.notify_one();
+            self.shared.wake.notify_one();
             drop(c);
-            dispatch_edges(&*self.cb, edges);
+            dispatch_edges(&*self.shared.cb, edges);
         }
     }
 
@@ -151,42 +137,42 @@ impl AudioMixerHandle {
         lane: MixerLane,
         media_profile: Option<MediaLaneProfile>,
     ) {
-        if let Ok(mut c) = self.core.lock() {
+        if let Ok(mut c) = self.shared.core.lock() {
             let edges = c.on_stream_opened_with_profile(lane, media_profile, mono_ms());
-            self.wake.notify_one();
+            self.shared.wake.notify_one();
             drop(c);
-            dispatch_edges(&*self.cb, edges);
+            dispatch_edges(&*self.shared.cb, edges);
         }
     }
 
     pub fn on_stream_closed(&self, lane: MixerLane) {
-        if let Ok(mut c) = self.core.lock() {
+        if let Ok(mut c) = self.shared.core.lock() {
             let edges = c.on_stream_closed(lane, mono_ms());
-            self.wake.notify_one();
+            self.shared.wake.notify_one();
             drop(c);
-            dispatch_edges(&*self.cb, edges);
+            dispatch_edges(&*self.shared.cb, edges);
         }
     }
 
     pub fn set_modes_preemption(&self, siri_or_call: bool) {
-        if let Ok(mut c) = self.core.lock() {
+        if let Ok(mut c) = self.shared.core.lock() {
             let edges = c.set_modes_preemption(siri_or_call, mono_ms());
-            self.wake.notify_one();
+            self.shared.wake.notify_one();
             drop(c);
-            dispatch_edges(&*self.cb, edges);
+            dispatch_edges(&*self.shared.cb, edges);
         }
     }
 
     /// Applies an incoming AirPlay `duckAudio` command and returns whether external hardware L/R
     /// split is actively bypassing software ducking to unity `1.0` (`hw_split_bypass`).
     pub fn on_duck_audio(&self, volume_db: f64, duration_ms: f64) -> bool {
-        if let Ok(mut c) = self.core.lock() {
+        if let Ok(mut c) = self.shared.core.lock() {
             let now = mono_ms();
             let edges = c.on_duck_audio(volume_db, duration_ms, now);
             let hw_split_bypass = volume_db.is_finite() && c.hw_split_bypass_active(now);
-            self.wake.notify_one();
+            self.shared.wake.notify_one();
             drop(c);
-            dispatch_edges(&*self.cb, edges);
+            dispatch_edges(&*self.shared.cb, edges);
             hw_split_bypass
         } else {
             false
@@ -194,60 +180,65 @@ impl AudioMixerHandle {
     }
 
     pub fn on_unduck_audio(&self, volume_db: f64, duration_ms: f64) {
-        if let Ok(mut c) = self.core.lock() {
+        if let Ok(mut c) = self.shared.core.lock() {
             let edges = c.on_unduck_audio(volume_db, duration_ms, mono_ms());
-            self.wake.notify_one();
+            self.shared.wake.notify_one();
             drop(c);
-            dispatch_edges(&*self.cb, edges);
+            dispatch_edges(&*self.shared.cb, edges);
         }
     }
 
     pub fn set_nav_gain_db(&self, gain_db: f32) {
-        if let Ok(mut c) = self.core.lock() {
+        if let Ok(mut c) = self.shared.core.lock() {
             c.set_nav_gain_db(gain_db);
         }
     }
 
     pub fn set_nav_split(&self, enabled: bool, hold: bool) {
-        if let Ok(mut c) = self.core.lock() {
+        if let Ok(mut c) = self.shared.core.lock() {
             let edges = c.set_nav_split(enabled, hold, mono_ms());
-            self.wake.notify_one();
+            self.shared.wake.notify_one();
             drop(c);
-            dispatch_edges(&*self.cb, edges);
+            dispatch_edges(&*self.shared.cb, edges);
         }
     }
 
     pub fn nav_split_config(&self) -> (bool, bool) {
-        self.core
+        self.shared
+            .core
             .lock()
             .map(|c| c.nav_split_config())
             .unwrap_or((false, false))
     }
 
     pub fn flush(&self) {
-        self.flush_pending.store(true, Ordering::Release);
+        self.shared.flush_pending.store(true, Ordering::Release);
         self.signal_wake();
     }
 
     pub fn reset_session(&self) {
-        if let Ok(mut c) = self.core.lock() {
+        if let Ok(mut c) = self.shared.core.lock() {
             let edges = c.reset_session(mono_ms());
-            self.flush_pending.store(true, Ordering::Release);
-            self.wake.notify_one();
+            self.shared.flush_pending.store(true, Ordering::Release);
+            self.shared.wake.notify_one();
             drop(c);
-            dispatch_edges(&*self.cb, edges);
+            dispatch_edges(&*self.shared.cb, edges);
         } else {
-            self.flush_pending.store(true, Ordering::Release);
+            self.shared.flush_pending.store(true, Ordering::Release);
             self.signal_wake();
         }
     }
 
     pub fn trim_count(&self) -> u64 {
-        self.core.lock().map(|c| c.total_trim_count()).unwrap_or(0)
+        self.shared
+            .core
+            .lock()
+            .map(|c| c.total_trim_count())
+            .unwrap_or(0)
     }
 
     /// Monotonic count of ALSA playback XRUN (`EPIPE`/`ESTRPIPE`) recoveries across daemon uptime.
     pub fn xrun_count(&self) -> u32 {
-        self.alsa_xruns.load(Ordering::Relaxed)
+        self.shared.alsa_xruns.load(Ordering::Relaxed)
     }
 }

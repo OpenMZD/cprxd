@@ -151,11 +151,11 @@ pub enum MdnsDiscoveryMode {
 #[derive(Debug)]
 pub struct MdnsDiscoveryState {
     mode: MdnsDiscoveryMode,
-    pub last_neigh_burst: Option<Instant>,
-    pub last_peer_query_boost: Option<Instant>,
-    pub last_ctrl_announce: Option<Instant>,
-    pub last_stale_refresh: Option<Instant>,
-    pub last_ctrl_query: Instant,
+    last_neigh_burst: Option<Instant>,
+    last_peer_query_boost: Option<Instant>,
+    last_ctrl_announce: Option<Instant>,
+    last_stale_refresh: Option<Instant>,
+    last_ctrl_query: Instant,
     trace_emitted: u8,
 }
 

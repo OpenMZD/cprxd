@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! BlueZ D-Bus iAP2 RFCOMM profile, CarPlay EIR UUID, and fast-reconnect manager
+//! BlueZ D-Bus iAP2 RFCOMM profile, CarPlay EIR UUID, and fast-reconnect transport manager
 //! (`docs/WIRE_SPEC.md` §5.1).
 
 #[cfg(feature = "bluez-dbus")]
@@ -10,7 +10,6 @@ mod disconnect;
 mod event_loop;
 #[cfg(feature = "bluez-dbus")]
 mod handlers;
-mod hold;
 mod pager;
 mod policy;
 #[cfg(feature = "bluez-dbus")]
@@ -19,6 +18,7 @@ mod rfcomm;
 mod shared;
 #[cfg(test)]
 mod tests;
+mod transport;
 
 use crate::bt_cache::parse_mac;
 use std::time::Duration;
@@ -28,12 +28,12 @@ pub use disconnect::{
     AclDisconnectTracker, BtAclDisconnectResult, is_already_disconnected_dbus_err,
     resolve_bt_disconnect_with, system_dbus_socket_ready, wait_for_bt_disconnect,
 };
-pub use hold::BtHoldPolicy;
 pub use pager::{
     BtPagerState, PageAttemptOutcome, RefusedRfcommCache, classify_page_error,
     collect_paging_candidates,
 };
-pub use policy::{AdapterPairingState, AdapterPairingTracker, BtHoldState, PagingPause};
+pub use policy::{AdapterPairingState, AdapterPairingTracker, PagingPause};
+pub use transport::{AllowAllBtPolicy, BtPeerCache, BtTransportPolicy, LegacyFileBtPeerCache};
 
 /// Maximum synchronous wait for BlueZ `Device1.Connected=false` after `WifiCredentialsSent`
 /// so `LMP_DETACH` completes over the air while `bt_coex_state=1` is still enabled.
@@ -56,10 +56,6 @@ pub const BT_DISCONNECT_DBUS_TIMEOUT_MAX: Duration = Duration::from_millis(3_500
 /// `5.12 s` and `is_suppressed()` still aborts in `<= 50 ms` on Wi-Fi connect, disconnect,
 /// pairing mode, or daemon stop.
 pub const DIRECT_RFCOMM_BOOT_TIMEOUT: Duration = Duration::from_millis(6_200);
-/// Bounded target-pinning window for an explicit `ConnectSession { bt_mac: Some(mac) }` so
-/// outbound BT paging and inbound `Device1` / `Profile1.NewConnection` signals never fall back
-/// to a displaced phone during a multi-phone hot-swap or first-time `"Use CarPlay?"` consent dwell.
-pub const BT_CONNECT_TARGET_WINDOW: Duration = Duration::from_secs(120);
 pub const BT_DISCONNECT_POLL_INTERVAL: Duration = Duration::from_millis(20);
 /// Settle window after `Device1.Connected=true` before firing an outbound `ConnectProfile` page,
 /// letting SSP/SDP and iPhone's inbound RFCOMM ch 19 connection win without RFCOMM glare.
@@ -93,9 +89,9 @@ pub fn disconnect_dbus_timeout(timeout: Duration) -> Duration {
         .min(BT_DISCONNECT_DBUS_TIMEOUT_MAX)
 }
 
-/// Returns `true` when `spawn_rfcomm_worker` should persist `peer_mac` to `bt-last.txt` after
+/// Returns `true` when `spawn_rfcomm_worker` should persist `peer_mac` to the peer cache after
 /// spawning the `cprx-iap2-bt` thread. Skipped on the direct-RFCOMM cold-boot fast path (which
-/// just read `peer_mac` verbatim from `bt-last.txt`) and for invalid or all-zero MACs.
+/// just read `peer_mac` verbatim from the cache) and for invalid or all-zero MACs.
 #[inline]
 pub fn should_persist_bt_last(persist_bt_last: bool, peer_mac: &str) -> bool {
     persist_bt_last && parse_mac(peer_mac).is_some_and(|m| m != [0u8; 6])

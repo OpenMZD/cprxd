@@ -244,6 +244,7 @@ impl RtspCallbacks for DaemonRtspCallbacks {
         log::emit_boot_stage("rtsp_accept", Some(peer));
         self.state.touch_carplay_incoming();
         self.state.try_persist_mfi_cert_cache();
+        self.state.try_flush_pending_store();
         // Always pause outbound `/ctrl-int/1/connect` invites while an RTSP handshake is active
         // (even when `should_defer_preauth_rtsp_radio_switch()` defers BT coex/paging changes);
         // `on_rtsp_closed(false)` immediately clears the pause if a pre-auth probe closes.
@@ -298,6 +299,7 @@ impl RtspCallbacks for DaemonRtspCallbacks {
             "device={device_name:?} wireless=true peer_ip={peer_ip:?} bt_mac={bt_mac:?}"
         );
         self.state.try_persist_mfi_cert_cache();
+        self.state.try_flush_pending_store();
         if let Ok(mut g) = self.state.live_device_name.lock() {
             *g = device_name.clone();
         }
@@ -309,12 +311,7 @@ impl RtspCallbacks for DaemonRtspCallbacks {
             *g = LocationMask::default();
         }
         self.state.reset_location_forwarder();
-        self.state.consume_bt_handoff_on_session_live();
-        self.state.clear_bt_call_active();
-        self.state
-            .disconnect_cmd_active
-            .store(false, Ordering::SeqCst);
-        let entered_live_coex = self.state.bt_coex.enter_session_live(&self.state.stop);
+        let entered_live_coex = self.state.policy.on_session_live(&self.state.stop);
         self.state.cancel_coex_watchdog();
         if entered_live_coex {
             self.state.emit_radio_priority(true);
@@ -418,10 +415,7 @@ impl RtspCallbacks for DaemonRtspCallbacks {
         if let Some(m) = self.state.audio_mixer() {
             m.reset_session();
         }
-        let from_disconnect_cmd = self
-            .state
-            .disconnect_cmd_active
-            .swap(false, Ordering::SeqCst);
+        let from_disconnect_cmd = self.state.policy.take_disconnect_cmd_active();
         if !from_disconnect_cmd && !self.state.is_mdns_autoconnect_suppressed() {
             self.state.clear_ctrl_inviter_pause();
             #[cfg(target_os = "linux")]

@@ -9,16 +9,16 @@ use super::{
 };
 
 pub(super) struct MediaTrackState {
-    pub(super) open_streams: u32,
-    pub(super) profile: MediaLaneProfile,
-    pub(super) resampler: MediaDriftResampler,
+    open_streams: u32,
+    profile: MediaLaneProfile,
+    resampler: MediaDriftResampler,
     depth_ema: Option<f64>,
-    pub(super) drift_ppm: i32,
-    pub(super) underruns: u32,
-    pub(super) win_min_frames: Option<usize>,
-    pub(super) win_max_frames: usize,
-    pub(super) last_sample: (i16, i16),
-    pub(super) declick_fade: MediaDeclickFade,
+    drift_ppm: i32,
+    underruns: u32,
+    win_min_frames: Option<usize>,
+    win_max_frames: usize,
+    last_sample: (i16, i16),
+    declick_fade: MediaDeclickFade,
 }
 
 impl MediaTrackState {
@@ -35,6 +35,44 @@ impl MediaTrackState {
             last_sample: (0, 0),
             declick_fade: MediaDeclickFade::Idle,
         }
+    }
+
+    pub(super) fn profile(&self) -> MediaLaneProfile {
+        self.profile
+    }
+
+    pub(super) fn underruns(&self) -> u32 {
+        self.underruns
+    }
+
+    pub(super) fn drift_ppm(&self) -> i32 {
+        self.drift_ppm
+    }
+
+    pub(super) fn has_buffered_resampler(&self) -> bool {
+        self.resampler.has_next()
+    }
+
+    pub(super) fn is_declick_active(&self) -> bool {
+        self.declick_fade.is_active()
+    }
+
+    #[cfg(test)]
+    pub(super) fn declick_fade(&self) -> MediaDeclickFade {
+        self.declick_fade
+    }
+
+    pub(super) fn reset_window_bounds(&mut self) {
+        self.win_min_frames = None;
+        self.win_max_frames = 0;
+    }
+
+    pub(super) fn reset_session(&mut self, ring: &mut LaneRing) {
+        self.clear_lane(ring);
+        self.profile = MediaLaneProfile::MainLowLatency;
+        ring.set_prefill_frames(self.profile.prefill_frames());
+        self.open_streams = 0;
+        self.reset_window_bounds();
     }
 
     pub(super) fn reset_drift(&mut self) {
@@ -165,12 +203,12 @@ impl MediaTrackState {
 }
 
 pub(super) struct AltPromptState {
-    pub(super) open_streams: u32,
-    pub(super) underruns: u32,
-    pub(super) win_max_frames: usize,
-    pub(super) forced_flush: bool,
-    pub(super) last_pkt_ms: Option<u64>,
-    pub(super) closed_at_ms: Option<u64>,
+    open_streams: u32,
+    underruns: u32,
+    win_max_frames: usize,
+    forced_flush: bool,
+    last_pkt_ms: Option<u64>,
+    closed_at_ms: Option<u64>,
 }
 
 impl AltPromptState {
@@ -182,6 +220,67 @@ impl AltPromptState {
             forced_flush: false,
             last_pkt_ms: None,
             closed_at_ms: None,
+        }
+    }
+
+    pub(super) fn is_open(&self) -> bool {
+        self.open_streams > 0
+    }
+
+    pub(super) fn underruns(&self) -> u32 {
+        self.underruns
+    }
+
+    pub(super) fn clear_closed_at(&mut self) {
+        self.closed_at_ms = None;
+    }
+
+    pub(super) fn clear_forced_flush(&mut self) {
+        self.forced_flush = false;
+    }
+
+    pub(super) fn reset_window_bounds(&mut self) {
+        self.win_max_frames = 0;
+    }
+
+    pub(super) fn reset_session(&mut self) {
+        self.win_max_frames = 0;
+        self.open_streams = 0;
+        self.forced_flush = false;
+        self.last_pkt_ms = None;
+        self.closed_at_ms = None;
+    }
+
+    pub(super) fn observe_depth(&mut self, ring: &LaneRing) {
+        if self.open_streams > 0 || !ring.is_empty() {
+            self.win_max_frames = self.win_max_frames.max(ring.len_frames());
+        }
+    }
+
+    pub(super) fn auto_unduck_deadline_ms(&self, ring: &LaneRing) -> Option<u64> {
+        if self.open_streams == 0 && ring.is_empty() {
+            self.closed_at_ms
+                .map(|t| t.saturating_add(ALT_AUTO_UNDUCK_GRACE_MS))
+        } else {
+            None
+        }
+    }
+
+    pub(super) fn short_chime_deadline_ms(&self, ring: &LaneRing) -> Option<u64> {
+        if !ring.primed && !ring.is_empty() {
+            self.last_pkt_ms
+                .map(|t| t.saturating_add(ALT_SHORT_CHIME_FLUSH_MS))
+        } else {
+            None
+        }
+    }
+
+    pub(super) fn stall_watchdog_deadline_ms(&self, ring: &LaneRing) -> Option<u64> {
+        if self.open_streams > 0 || !ring.is_empty() {
+            self.last_pkt_ms
+                .map(|t| t.saturating_add(ALT_STALL_WATCHDOG_MS).saturating_add(1))
+        } else {
+            None
         }
     }
 

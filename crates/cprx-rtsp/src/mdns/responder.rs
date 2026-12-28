@@ -85,36 +85,25 @@ where
     }
 
     fn is_boosted(&self, now: Instant) -> bool {
-        self.ctl
-            .boost_until
-            .lock()
-            .ok()
-            .and_then(|g| *g)
-            .is_some_and(|until| now < until)
+        self.ctl.is_boosted(now)
     }
 
     fn handle_control_flags(&mut self, now: Instant) {
-        if self.ctl.clear_cache.swap(false, Ordering::SeqCst) {
+        if self.ctl.take_clear_cache() {
             self.peer_cache.clear();
             self.sched.on_clear_cache();
         }
-        if self.ctl.goodbye_now.swap(false, Ordering::SeqCst) {
+        if self.ctl.take_goodbye() {
             self.sched.on_goodbye();
             self.send_announce(true);
         }
-        if self.ctl.trigger_now.swap(false, Ordering::SeqCst) {
-            self.ctl.refresh_query_now.store(false, Ordering::SeqCst);
-            {
-                let mut g = self
-                    .ctl
-                    .boost_until
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
+        if self.ctl.take_trigger() {
+            self.ctl.with_boost_until(|g| {
                 let min_until = now + MDNS_BOOST_WINDOW;
                 if g.is_none_or(|u| u < min_until) {
                     *g = Some(min_until);
                 }
-            }
+            });
             let idle = (self.is_idle)();
             let fire = self.sched.on_trigger(now, idle);
             if self.sched.allow_trace(idle) {
@@ -133,7 +122,7 @@ where
                     ));
                 }
             }
-        } else if self.ctl.refresh_query_now.swap(false, Ordering::SeqCst) {
+        } else if self.ctl.take_refresh_query() {
             let idle = (self.is_idle)();
             if self.sched.on_stale_peer_refresh(now, idle) {
                 self.send_ctrl_query();
@@ -175,14 +164,9 @@ where
         if nl_wake.neighbor_active {
             let now_nl = Instant::now();
             let idle = (self.is_idle)();
-            let outcome = {
-                let mut g = self
-                    .ctl
-                    .boost_until
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
-                self.sched.on_neighbor_active_outcome(now_nl, idle, &mut g)
-            };
+            let outcome = self
+                .ctl
+                .with_boost_until(|g| self.sched.on_neighbor_active_outcome(now_nl, idle, g));
             if self.sched.allow_trace(idle) {
                 self.trace(&format_mdns_trace_neigh_active(outcome));
             }
@@ -231,14 +215,9 @@ where
                     if let Some(s) = sock {
                         let _ = s.send_to(&resp, dst);
                     }
-                    let arm_query_boost = {
-                        let mut g = self
-                            .ctl
-                            .boost_until
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner());
-                        self.sched.on_peer_query(Instant::now(), true, &mut g)
-                    };
+                    let arm_query_boost = self
+                        .ctl
+                        .with_boost_until(|g| self.sched.on_peer_query(Instant::now(), true, g));
                     if arm_query_boost {
                         self.send_ctrl_query();
                     }
@@ -256,15 +235,9 @@ where
                 }
             } else if let Some(ctrl) = self.peer_cache.ingest(pkt, Some(peer.ip())) {
                 let idle = (self.is_idle)();
-                let do_announce = {
-                    let mut g = self
-                        .ctl
-                        .boost_until
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner());
-                    self.sched
-                        .on_ctrl_peer_discovered(Instant::now(), idle, &mut g)
-                };
+                let do_announce = self.ctl.with_boost_until(|g| {
+                    self.sched.on_ctrl_peer_discovered(Instant::now(), idle, g)
+                });
                 if do_announce {
                     self.send_announce(false);
                 }

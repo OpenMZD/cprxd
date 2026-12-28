@@ -1,0 +1,154 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! `BtTransportPolicy` implementation for [`ConnectionPolicy`].
+//!
+//! Translates BlueZ transport queries (`is_explicit_pairing_active`, `is_paging_suppressed`,
+//! `filter_paging_candidates`, `on_device_connected`, `on_inbound_profile_connection`) directly
+//! against the single authoritative `ConnectionPolicy` state.
+
+use super::{ConnectionPolicy, ConnectionPolicyInner, HoldMode};
+use cprx_iap2::bluez::BtTransportPolicy;
+use cprx_iap2::bt_cache::normalize_mac;
+use std::time::Instant;
+
+impl ConnectionPolicyInner {
+    fn eval_held_peer_signal(&mut self, peer_up: &str, allow_blank: bool, now: Instant) -> bool {
+        if self.is_bt_mac_suppressed(peer_up, now) {
+            return false;
+        }
+        if self.has_any_suppressed_bt_mac(now) {
+            self.pin_displaced_peers_indefinitely();
+            self.hold = HoldMode::Open;
+            return true;
+        }
+        if allow_blank {
+            self.hold = HoldMode::Open;
+            return true;
+        }
+        false
+    }
+
+    fn on_bt_device_connected(
+        &mut self,
+        peer_mac: Option<&str>,
+        now: Instant,
+        external_pairing_active: bool,
+    ) -> bool {
+        let in_pairing = self.is_explicit_pairing_active(now) || external_pairing_active;
+        let Some(up) = peer_mac.and_then(normalize_mac) else {
+            return !self.is_paging_suppressed(now)
+                && (in_pairing || self.active_connect_target(now).is_none());
+        };
+        match self.hold.clone() {
+            HoldMode::TargetedConnect {
+                target_mac,
+                inbound_guard_until,
+                ..
+            } => {
+                if !in_pairing && now < inbound_guard_until {
+                    up == target_mac
+                } else {
+                    !self.is_bt_mac_suppressed(&up, now)
+                }
+            }
+            HoldMode::Open => !self.is_bt_mac_suppressed(&up, now),
+            HoldMode::PairingWindow {
+                until,
+                restore_user_disconnect,
+            } => {
+                let pairing_live = now < until;
+                if !restore_user_disconnect && !pairing_live {
+                    self.prune_expired(now);
+                    return !self.is_bt_mac_suppressed(&up, now);
+                }
+                let allow_blank = in_pairing || pairing_live;
+                self.eval_held_peer_signal(&up, allow_blank, now)
+            }
+            HoldMode::UserDisconnected => self.eval_held_peer_signal(&up, in_pairing, now),
+        }
+    }
+
+    fn on_bt_inbound_profile_connection(
+        &mut self,
+        peer_mac: Option<&str>,
+        now: Instant,
+        external_pairing_active: bool,
+    ) -> bool {
+        let in_pairing = self.is_explicit_pairing_active(now) || external_pairing_active;
+        let Some(up) = peer_mac.and_then(normalize_mac) else {
+            return in_pairing
+                || (self.active_connect_target(now).is_none()
+                    && (!self.is_user_disconnected() || !self.has_any_suppressed_bt_mac(now)));
+        };
+        if in_pairing || self.is_pairing_hold_active(now) {
+            self.release_peer(Some(&up), None);
+            self.pin_displaced_peers_indefinitely();
+            self.hold = HoldMode::Open;
+            return true;
+        }
+        match self.hold.clone() {
+            HoldMode::TargetedConnect {
+                target_mac,
+                inbound_guard_until,
+                ..
+            } => {
+                if now < inbound_guard_until {
+                    up == target_mac
+                } else {
+                    !self.is_bt_mac_suppressed(&up, now)
+                }
+            }
+            HoldMode::Open => !self.is_bt_mac_suppressed(&up, now),
+            HoldMode::PairingWindow {
+                restore_user_disconnect: false,
+                ..
+            } => {
+                self.prune_expired(now);
+                !self.is_bt_mac_suppressed(&up, now)
+            }
+            HoldMode::UserDisconnected
+            | HoldMode::PairingWindow {
+                restore_user_disconnect: true,
+                ..
+            } => self.eval_held_peer_signal(&up, true, now),
+        }
+    }
+}
+
+impl BtTransportPolicy for ConnectionPolicy {
+    fn is_explicit_pairing_active(&self, now: Instant) -> bool {
+        self.lock().is_explicit_pairing_active(now)
+    }
+
+    fn is_paging_suppressed(&self, now: Instant) -> bool {
+        self.lock().is_paging_suppressed(now)
+    }
+
+    fn filter_paging_candidates(&self, mut candidates: Vec<String>, now: Instant) -> Vec<String> {
+        let st = self.lock();
+        if let HoldMode::TargetedConnect { ref target_mac, .. } = st.hold {
+            return vec![target_mac.clone()];
+        }
+        candidates.retain(|m| !st.is_bt_mac_suppressed(m, now));
+        candidates
+    }
+
+    fn on_device_connected(
+        &self,
+        peer_mac: Option<&str>,
+        now: Instant,
+        external_pairing_active: bool,
+    ) -> bool {
+        self.lock()
+            .on_bt_device_connected(peer_mac, now, external_pairing_active)
+    }
+
+    fn on_inbound_profile_connection(
+        &self,
+        peer_mac: Option<&str>,
+        now: Instant,
+        external_pairing_active: bool,
+    ) -> bool {
+        self.lock()
+            .on_bt_inbound_profile_connection(peer_mac, now, external_pairing_active)
+    }
+}

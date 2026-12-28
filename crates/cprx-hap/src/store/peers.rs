@@ -1,0 +1,405 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! Unified Bluetooth peer metadata (MAC <-> controller mapping, last BT MAC, cached
+//! RFCOMM server channels) and atomic forget/clear operations on `PairingStore`.
+
+use super::format::{is_valid_controller_id, normalize_bt_mac};
+use super::{
+    MAX_PAIRED_CONTROLLERS, MAX_RFCOMM_CHANNEL, MIN_RFCOMM_CHANNEL, PairingStore, StoreFormat,
+};
+use crate::HapError;
+use serde::{Deserialize, Serialize};
+
+/// Unified per-peer Bluetooth metadata persisted atomically alongside HAP pairings.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BtPeerRecord {
+    pub bt_mac: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub controller_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rfcomm_channel: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_used_seq: Option<u64>,
+}
+
+/// How `forget_peer()` resolved the target HAP controller to delete.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ForgetMatchSource {
+    None,
+    ExplicitId,
+    PeerMap,
+    SingleControllerFallback,
+    OtherPhoneMapped,
+    Unmapped,
+}
+
+impl ForgetMatchSource {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::ExplicitId => "explicit_id",
+            Self::PeerMap => "bt_map",
+            Self::SingleControllerFallback => "single_controller_fallback",
+            Self::OtherPhoneMapped => "other_phone_mapped",
+            Self::Unmapped => "unmapped",
+        }
+    }
+}
+
+/// Result summary of an atomic `PairingStore::forget_peer()` operation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ForgetPeerOutcome {
+    pub resolved_bt_mac: Option<String>,
+    pub removed_controller_id: Option<String>,
+    pub matched: ForgetMatchSource,
+    pub removed_controller: bool,
+    pub removed_peer_metadata: bool,
+    pub cleared_last_bt_mac: bool,
+    pub remaining_controllers: usize,
+}
+
+impl PairingStore {
+    pub fn bt_peers(&self) -> &[BtPeerRecord] {
+        &self.bt_peers
+    }
+
+    pub fn last_bt_mac(&self) -> Option<&str> {
+        self.last_bt_mac.as_deref()
+    }
+
+    pub fn rfcomm_channel(&self, bt_mac: &str) -> Option<u8> {
+        let norm = normalize_bt_mac(bt_mac)?;
+        self.bt_peers
+            .iter()
+            .find(|p| p.bt_mac == norm)
+            .and_then(|p| p.rfcomm_channel)
+    }
+
+    pub fn controller_for_mac(&self, bt_mac: &str) -> Option<&str> {
+        let norm = normalize_bt_mac(bt_mac)?;
+        self.bt_peers
+            .iter()
+            .find(|p| p.bt_mac == norm)
+            .and_then(|p| p.controller_id.as_deref())
+    }
+
+    pub fn mac_for_controller(&self, controller_id: &str) -> Option<&str> {
+        self.bt_peers
+            .iter()
+            .find(|p| {
+                p.controller_id
+                    .as_deref()
+                    .is_some_and(|cid| cid.eq_ignore_ascii_case(controller_id))
+            })
+            .map(|p| p.bt_mac.as_str())
+    }
+
+    pub(super) fn next_last_used_seq(&self) -> u64 {
+        self.bt_peers
+            .iter()
+            .filter_map(|p| p.last_used_seq)
+            .max()
+            .unwrap_or(0)
+            .saturating_add(1)
+    }
+
+    pub(super) fn ensure_peer_slot(&mut self, norm_mac: &str) -> &mut BtPeerRecord {
+        if let Some(pos) = self.bt_peers.iter().position(|p| p.bt_mac == norm_mac) {
+            return &mut self.bt_peers[pos];
+        }
+        if self.bt_peers.len() >= MAX_PAIRED_CONTROLLERS {
+            // Evict the oldest unmapped peer first, else lowest `last_used_seq` / first entry.
+            let evict_idx = self
+                .bt_peers
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, p)| {
+                    (
+                        p.controller_id.is_some(),
+                        p.last_used_seq.unwrap_or(0),
+                        p.bt_mac.as_str(),
+                    )
+                })
+                .map(|(i, _)| i)
+                .unwrap_or(0);
+            self.bt_peers.remove(evict_idx);
+        }
+        self.bt_peers.push(BtPeerRecord {
+            bt_mac: norm_mac.to_string(),
+            controller_id: None,
+            rfcomm_channel: None,
+            last_used_seq: None,
+        });
+        self.bt_peers.sort_by(|a, b| a.bt_mac.cmp(&b.bt_mac));
+        let pos = self
+            .bt_peers
+            .iter()
+            .position(|p| p.bt_mac == norm_mac)
+            .unwrap_or(0);
+        &mut self.bt_peers[pos]
+    }
+
+    pub(super) fn prune_empty_peers(&mut self) {
+        self.bt_peers.retain(|p| {
+            p.controller_id.is_some() || p.rfcomm_channel.is_some() || p.last_used_seq.is_some()
+        });
+        self.bt_peers.sort_by(|a, b| a.bt_mac.cmp(&b.bt_mac));
+    }
+
+    pub(super) fn associate_controller_mac_in_mem(
+        &mut self,
+        bt_mac: &str,
+        controller_id: &str,
+    ) -> bool {
+        let Some(norm_mac) = normalize_bt_mac(bt_mac) else {
+            return false;
+        };
+        let cid = controller_id.trim();
+        if !is_valid_controller_id(cid) {
+            return false;
+        }
+        if self.bt_peers.iter().any(|p| {
+            p.bt_mac == norm_mac
+                && p.controller_id
+                    .as_deref()
+                    .is_some_and(|existing| existing.eq_ignore_ascii_case(cid))
+        }) {
+            return false;
+        }
+        // Enforce 1:1 `bt_mac <-> controller_id` uniqueness across peers.
+        for peer in &mut self.bt_peers {
+            if peer.bt_mac != norm_mac
+                && peer
+                    .controller_id
+                    .as_deref()
+                    .is_some_and(|existing| existing.eq_ignore_ascii_case(cid))
+            {
+                peer.controller_id = None;
+            }
+        }
+        let slot = self.ensure_peer_slot(&norm_mac);
+        slot.controller_id = Some(cid.to_string());
+        self.prune_empty_peers();
+        true
+    }
+
+    pub(super) fn set_rfcomm_channel_in_mem(&mut self, bt_mac: &str, channel: u8) -> bool {
+        let Some(norm_mac) = normalize_bt_mac(bt_mac) else {
+            return false;
+        };
+        if !(MIN_RFCOMM_CHANNEL..=MAX_RFCOMM_CHANNEL).contains(&channel) {
+            return false;
+        }
+        if self.rfcomm_channel(&norm_mac) == Some(channel) {
+            return false;
+        }
+        let slot = self.ensure_peer_slot(&norm_mac);
+        slot.rfcomm_channel = Some(channel);
+        true
+    }
+
+    /// Persists the most recently used Bluetooth peer MAC (`AA:BB:CC:DD:EE:FF`).
+    /// Skips touching disk completely (returning `Ok(false)`) when unchanged.
+    pub fn set_last_bt_mac(&mut self, bt_mac: &str) -> Result<bool, HapError> {
+        let norm = normalize_bt_mac(bt_mac)
+            .ok_or_else(|| HapError::InvalidFormat("invalid Bluetooth MAC".into()))?;
+        if self.last_bt_mac.as_deref() == Some(norm.as_str()) {
+            return Ok(false);
+        }
+        let seq = self.next_last_used_seq();
+        self.last_bt_mac = Some(norm.clone());
+        let slot = self.ensure_peer_slot(&norm);
+        slot.last_used_seq = Some(seq);
+        self.format = StoreFormat::Json;
+        self.save_and_finalize()?;
+        Ok(true)
+    }
+
+    /// Clears `last_bt_mac` atomically. Skips writing when already `None`.
+    pub fn clear_last_bt_mac(&mut self) -> Result<bool, HapError> {
+        if self.last_bt_mac.is_none() {
+            return Ok(false);
+        }
+        self.last_bt_mac = None;
+        self.save_and_finalize()?;
+        Ok(true)
+    }
+
+    /// Persists the learned outbound iAP2 RFCOMM server channel (`1..=30`) for `bt_mac`.
+    /// Skips touching disk completely (returning `Ok(false)`) when unchanged.
+    pub fn set_rfcomm_channel(&mut self, bt_mac: &str, channel: u8) -> Result<bool, HapError> {
+        let norm = normalize_bt_mac(bt_mac)
+            .ok_or_else(|| HapError::InvalidFormat("invalid Bluetooth MAC".into()))?;
+        if !(MIN_RFCOMM_CHANNEL..=MAX_RFCOMM_CHANNEL).contains(&channel) {
+            return Err(HapError::InvalidFormat(
+                "RFCOMM channel out of range (1..=30)".into(),
+            ));
+        }
+        if !self.set_rfcomm_channel_in_mem(&norm, channel) {
+            return Ok(false);
+        }
+        self.format = StoreFormat::Json;
+        self.save_and_finalize()?;
+        Ok(true)
+    }
+
+    /// Removes a stale cached RFCOMM channel for `bt_mac` (e.g., on `ECONNREFUSED`).
+    /// Skips touching disk completely (returning `Ok(false)`) when absent.
+    pub fn remove_rfcomm_channel(&mut self, bt_mac: &str) -> Result<bool, HapError> {
+        let norm = normalize_bt_mac(bt_mac)
+            .ok_or_else(|| HapError::InvalidFormat("invalid Bluetooth MAC".into()))?;
+        let mut changed = false;
+        if let Some(peer) = self.bt_peers.iter_mut().find(|p| p.bt_mac == norm)
+            && peer.rfcomm_channel.take().is_some()
+        {
+            changed = true;
+        }
+        if !changed {
+            return Ok(false);
+        }
+        self.prune_empty_peers();
+        self.save_and_finalize()?;
+        Ok(true)
+    }
+
+    /// Associates a paired Bluetooth MAC with its HAP controller ID (1:1 uniqueness).
+    /// Skips touching disk completely (returning `Ok(false)`) when already identical.
+    pub fn associate_controller_mac(
+        &mut self,
+        bt_mac: &str,
+        controller_id: &str,
+    ) -> Result<bool, HapError> {
+        if !self.associate_controller_mac_in_mem(bt_mac, controller_id) {
+            return Ok(false);
+        }
+        self.format = StoreFormat::Json;
+        self.save_and_finalize()?;
+        Ok(true)
+    }
+
+    /// Atomically removes a single forgotten peer's HAP controller key, Bluetooth MAC mapping,
+    /// cached RFCOMM channel, and `last_bt_mac` (if pointing to the forgotten peer) in ONE
+    /// single durable write, leaving all other paired phones untouched.
+    pub fn forget_peer(
+        &mut self,
+        bt_mac: Option<&str>,
+        controller_id: Option<&str>,
+    ) -> Result<ForgetPeerOutcome, HapError> {
+        let norm_mac = bt_mac.and_then(normalize_bt_mac);
+        let mut matched = ForgetMatchSource::None;
+        let target_cid: Option<String> = if let Some(cid) = controller_id {
+            matched = ForgetMatchSource::ExplicitId;
+            Some(cid.to_string())
+        } else if let Some(ref mac) = norm_mac {
+            if let Some(mapped) = self.controller_for_mac(mac).map(ToOwned::to_owned) {
+                matched = ForgetMatchSource::PeerMap;
+                Some(mapped)
+            } else if let Some(sole) = self.single_controller_id().map(ToOwned::to_owned) {
+                let sole_owner = self.mac_for_controller(&sole);
+                if sole_owner.is_none() || sole_owner == Some(mac.as_str()) {
+                    matched = ForgetMatchSource::SingleControllerFallback;
+                    Some(sole)
+                } else {
+                    matched = ForgetMatchSource::OtherPhoneMapped;
+                    None
+                }
+            } else {
+                if !self.controllers.is_empty() {
+                    matched = ForgetMatchSource::Unmapped;
+                }
+                None
+            }
+        } else {
+            None
+        };
+
+        let resolved_bt_mac = norm_mac.clone().or_else(|| {
+            target_cid
+                .as_deref()
+                .and_then(|cid| self.mac_for_controller(cid).map(ToOwned::to_owned))
+        });
+
+        let mut removed_controller = false;
+        let mut removed_controller_id = None;
+        if let Some(cid) = target_cid {
+            let before = self.controllers.len();
+            self.controllers
+                .retain(|(id, _)| !id.eq_ignore_ascii_case(&cid));
+            if self.controllers.len() != before {
+                removed_controller = true;
+                removed_controller_id = Some(cid);
+            }
+        }
+
+        let cid_match_target = removed_controller_id.as_deref().or(controller_id);
+        let before_peers = self.bt_peers.clone();
+        if let Some(ref mac) = resolved_bt_mac {
+            self.bt_peers.retain(|p| {
+                let is_mac = p.bt_mac == *mac;
+                let is_cid = cid_match_target.is_some_and(|cid| {
+                    p.controller_id
+                        .as_deref()
+                        .is_some_and(|c| c.eq_ignore_ascii_case(cid))
+                });
+                !(is_mac || is_cid)
+            });
+        } else {
+            // No MAC supplied or resolved: drop matching controller peers and clear all cached
+            // RFCOMM channels so no stale direct-dial entry survives an unqualified forget.
+            for peer in &mut self.bt_peers {
+                peer.rfcomm_channel = None;
+            }
+            if let Some(cid) = cid_match_target {
+                self.bt_peers.retain(|p| {
+                    !p.controller_id
+                        .as_deref()
+                        .is_some_and(|c| c.eq_ignore_ascii_case(cid))
+                });
+            }
+            self.prune_empty_peers();
+        }
+        let removed_peer_metadata = self.bt_peers != before_peers;
+
+        let mut cleared_last_bt_mac = false;
+        if self.last_bt_mac.is_some()
+            && (resolved_bt_mac.is_none() || self.last_bt_mac == resolved_bt_mac)
+        {
+            self.last_bt_mac = None;
+            cleared_last_bt_mac = true;
+        }
+
+        if removed_controller
+            || removed_peer_metadata
+            || cleared_last_bt_mac
+            || self.has_pending_flush()
+        {
+            if !self.bt_peers.is_empty() || self.last_bt_mac.is_some() {
+                self.format = StoreFormat::Json;
+            }
+            self.save_and_finalize()?;
+        }
+
+        Ok(ForgetPeerOutcome {
+            resolved_bt_mac,
+            removed_controller_id,
+            matched,
+            removed_controller,
+            removed_peer_metadata,
+            cleared_last_bt_mac,
+            remaining_controllers: self.controllers.len(),
+        })
+    }
+
+    /// Atomically clears all paired HAP controllers, Bluetooth peer mappings, RFCOMM channels,
+    /// and `last_bt_mac` in ONE single durable write.
+    pub fn clear_all_pairings(&mut self) -> Result<bool, HapError> {
+        let changed =
+            !self.controllers.is_empty() || !self.bt_peers.is_empty() || self.last_bt_mac.is_some();
+        self.controllers.clear();
+        self.bt_peers.clear();
+        self.last_bt_mac = None;
+        if changed || self.has_pending_flush() {
+            self.save_and_finalize()?;
+        }
+        Ok(changed)
+    }
+}

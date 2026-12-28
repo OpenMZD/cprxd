@@ -48,6 +48,11 @@ pub fn format_mac(bytes: &[u8; 6]) -> String {
     )
 }
 
+/// Validates and normalizes `"aa:bb:cc:dd:ee:ff"` into canonical uppercase `"AA:BB:CC:DD:EE:FF"`.
+pub fn normalize_mac(s: &str) -> Option<String> {
+    parse_mac(s).map(|b| format_mac(&b))
+}
+
 /// Returns `true` if `err` is `EROFS` (read-only filesystem during early boot).
 pub fn is_read_only_fs_err(err: &io::Error) -> bool {
     #[cfg(unix)]

@@ -23,14 +23,13 @@ pub use wire::{
 use crate::codecs::AudioFormatSpec;
 use crate::mixer::{AudioMixerHandle, MediaLaneProfile, MixerLane, classify_stream_lane};
 use cprx_hap::hkdf::derive_data_stream_keys;
-use downlink::{RxThreadParams, run_downlink_rx_loop};
+use downlink::RtpRxWorker;
 use std::io;
 use std::net::{IpAddr, SocketAddr, UdpSocket};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::thread;
 use std::time::{Duration, Instant};
-use uplink::{UplinkMicParams, run_uplink_mic_tx};
+use uplink::UplinkMicWorker;
 use wire::{RtpAudioStats, bind_dual_stack_udp, resolve_peer_udp_addr};
 
 pub const RTP_HEADER_LEN: usize = 12;
@@ -166,28 +165,39 @@ pub struct RtpAudioStatsSnapshot {
     pub max_peak_i16: u16,
 }
 
+struct RtpStreamShared {
+    lane: MixerLane,
+    stop: AtomicBool,
+    closed_notified: AtomicBool,
+    mixer: AudioMixerHandle,
+    stats: RtpAudioStats,
+}
+
+impl RtpStreamShared {
+    fn notify_closed_once(&self) {
+        if !self.closed_notified.swap(true, Ordering::AcqRel) {
+            self.mixer.on_stream_closed(self.lane);
+        }
+    }
+}
+
 /// Active handle for an open RTP audio stream (downlink RX + optional uplink mic TX).
 pub struct RtpAudioStreamHandle {
     pub stream_type: u8,
     pub lane: MixerLane,
     pub alt_underruns_start: u32,
-    stop: Arc<AtomicBool>,
-    closed_notified: Arc<AtomicBool>,
-    mixer: AudioMixerHandle,
-    stats: Arc<RtpAudioStats>,
+    shared: Arc<RtpStreamShared>,
 }
 
 impl RtpAudioStreamHandle {
     pub fn stop(&self) {
-        self.stop.store(true, Ordering::SeqCst);
-        if !self.closed_notified.swap(true, Ordering::AcqRel) {
-            self.mixer.on_stream_closed(self.lane);
-        }
+        self.shared.stop.store(true, Ordering::SeqCst);
+        self.shared.notify_closed_once();
     }
 
     /// Returns cumulative downlink RX packet, decoded-frame, peak amplitude, and error counters.
     pub fn stats_snapshot(&self) -> RtpAudioStatsSnapshot {
-        self.stats.snapshot()
+        self.shared.stats.snapshot()
     }
 }
 
@@ -197,11 +207,11 @@ impl Drop for RtpAudioStreamHandle {
     }
 }
 
-struct BoundCtrlSocket {
-    sock: Option<UdpSocket>,
-    port: Option<u16>,
-    is_v6: bool,
-    peer_addr: Option<SocketAddr>,
+pub(super) struct BoundCtrlSocket {
+    pub(super) sock: Option<UdpSocket>,
+    pub(super) port: Option<u16>,
+    pub(super) is_v6: bool,
+    pub(super) peer_addr: Option<SocketAddr>,
 }
 
 fn bind_optional_ctrl_socket(cfg: &RtpAudioStreamConfig) -> io::Result<BoundCtrlSocket> {
@@ -287,43 +297,32 @@ where
 
     let (lane, _is_voice) = classify_stream_lane(cfg.stream_type, cfg.input, &cfg.audio_type);
     let keys = derive_data_stream_keys(&cfg.shared_secret, cfg.stream_connection_id);
-    let stop = Arc::new(AtomicBool::new(false));
-    let closed_notified = Arc::new(AtomicBool::new(false));
-    let stats = Arc::new(RtpAudioStats::default());
     let alt_underruns_start = mixer.alt_underrun_count();
-
     let media_profile =
         (lane == MixerLane::Media).then_some(MediaLaneProfile::for_stream_type(cfg.stream_type));
     let use_reorder = media_profile == Some(MediaLaneProfile::MainHighBurst);
     mixer.on_stream_opened_with_profile(lane, media_profile);
 
-    let stype = cfg.stream_type;
-    let rx_params = RxThreadParams {
-        stype,
-        spec,
-        spf: cfg.spf,
+    let shared = Arc::new(RtpStreamShared {
         lane,
+        stop: AtomicBool::new(false),
+        closed_notified: AtomicBool::new(false),
+        mixer,
+        stats: RtpAudioStats::default(),
+    });
+
+    let stype = cfg.stream_type;
+    let ctrl_port = ctrl.port;
+    if let Err(e) = RtpRxWorker::spawn(
+        &cfg,
+        spec,
         use_reorder,
-        rx_key: keys.server_read_key,
-        peer_ip: cfg.peer_ip,
-        peer_scope_id: cfg.peer_scope_id,
-        sock,
-        ctrl_sock: ctrl.sock,
-        ctrl_sock_is_v6: ctrl.is_v6,
-        peer_ctrl_addr: ctrl.peer_addr,
-        stop: Arc::clone(&stop),
-        closed_notified: Arc::clone(&closed_notified),
-        stats: Arc::clone(&stats),
-        mixer: mixer.clone(),
-        on_event: Arc::clone(&event_cb),
-    };
-    if let Err(e) = thread::Builder::new()
-        .name(format!("cprx-aud-rx-{stype}"))
-        .spawn(move || run_downlink_rx_loop(rx_params))
-    {
-        if !closed_notified.swap(true, Ordering::AcqRel) {
-            mixer.on_stream_closed(lane);
-        }
+        keys.server_read_key,
+        (sock, ctrl),
+        Arc::clone(&shared),
+        Arc::clone(&event_cb),
+    ) {
+        shared.notify_closed_once();
         return Err(e);
     }
 
@@ -331,49 +330,33 @@ where
         && let Some(peer_port) = cfg.peer_data_port
         && peer_port > 0
     {
-        let event_tx = Arc::clone(&event_cb);
         let peer_addr = resolve_peer_udp_addr(
             cfg.peer_ip,
             cfg.peer_scope_id,
             peer_port,
             mic_tx_sock.is_some() && sock_is_v6,
         );
-        let aec_ref = should_enable_telephony_aec(cfg.telephony_aec, &cfg.audio_type)
-            .then(|| mixer.aec_ref_ring());
-        let tx_params = UplinkMicParams {
-            cloned_sock: mic_tx_sock,
+        UplinkMicWorker::spawn(
+            &cfg,
             spec,
-            spf: cfg.spf,
-            tx_key: keys.server_write_key,
+            keys.server_write_key,
+            mic_tx_sock,
             peer_addr,
-            alsa_dev: cfg.alsa_dev,
-            mic_tx_sndbuf: cfg.mic_tx_sndbuf,
-            aec_ref,
-            stop: Arc::clone(&stop),
-        };
-        if let Err(e) = thread::Builder::new()
-            .name("cprx-mic-tx".into())
-            .spawn(move || run_uplink_mic_tx(tx_params, &*event_tx))
-        {
-            event_cb(RtpAudioEvent::Error(format!(
-                "CARPLAY_MIC_TX_ERR: failed to spawn cprx-mic-tx thread: {e}"
-            )));
-        }
+            Arc::clone(&shared),
+            Arc::clone(&event_cb),
+        );
     }
 
     Ok((
         RtpAudioPorts {
             data_port: local_port,
-            control_port: ctrl.port,
+            control_port: ctrl_port,
         },
         RtpAudioStreamHandle {
             stream_type: stype,
             lane,
             alt_underruns_start,
-            stop,
-            closed_notified,
-            mixer,
-            stats,
+            shared,
         },
     ))
 }

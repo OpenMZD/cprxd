@@ -205,6 +205,9 @@ fn ios_wire_15_18_26_fixture_verifies_duck_db_opus_48k_radio_priority_and_pairin
     store_init
         .upsert_controller("22222222-2222-4222-8222-222222222222".into(), pk2)
         .unwrap();
+    let mig = store_init.migrate_legacy_bt_files(&cfg.bt_cache_path);
+    assert!(mig.migrated && mig.persisted);
+    assert_eq!(store_init.last_bt_mac(), Some("02:11:22:33:44:55"));
     assert_eq!(store_init.paired_count(), 2);
 
     let store = Arc::new(Mutex::new(store_init));
@@ -226,35 +229,33 @@ fn ios_wire_15_18_26_fixture_verifies_duck_db_opus_48k_radio_priority_and_pairin
         let expected = step["expected_wifi_priority"].as_bool();
         match action {
             "mdns_ctrl_found" => {
-                let (g, tr) = st
-                    .bt_coex
-                    .enter_off_if_needed("mdns_ctrl_found", &stop, || false);
-                last_wd_gen = g.unwrap();
-                if tr {
+                if let CoexEnterOutcome::Entered { watchdog_gen } = st
+                    .policy
+                    .enter_coex_off_if_needed("mdns_ctrl_found", &stop, || false)
+                {
+                    last_wd_gen = watchdog_gen.unwrap();
                     st.emit_radio_priority(true);
                 }
             }
             "connect_watchdog" => {
                 if st
-                    .bt_coex
-                    .restore_if_gen(last_wd_gen, "connect_watchdog", || false)
+                    .policy
+                    .restore_coex_if_gen(last_wd_gen, "connect_watchdog", || false)
                 {
                     log::inc_coex_watchdog();
                     st.emit_radio_priority(false);
                 }
             }
             "post_wifi_creds" => {
-                let g = st.bt_coex.allocate_handoff_gen();
-                let (run_wd, tr) =
-                    st.bt_coex
-                        .set_off_for_handoff(g, "post_wifi_creds", &stop, || false);
+                let g = st.policy.allocate_handoff_gen_for_test();
+                let (run_wd, tr) = st.policy.apply_post_creds_coex_off(g, &stop, || false);
                 assert!(run_wd);
                 if tr {
                     st.emit_radio_priority(true);
                 }
             }
             "session_live" => {
-                if st.bt_coex.enter_session_live(&stop) {
+                if st.policy.enter_coex_session_live_for_test(&stop) {
                     st.emit_radio_priority(true);
                 }
             }
@@ -277,13 +278,14 @@ fn ios_wire_15_18_26_fixture_verifies_duck_db_opus_48k_radio_priority_and_pairin
         assert_eq!(got, expected, "RadioPriority mismatch on action '{action}'");
     }
 
-    // 4. Verify ForgetDevice removes target controller & bt-last.txt, suppresses mDNS
+    // 4. Verify ForgetDevice removes target controller & cached last_bt_mac, suppresses mDNS
     st.handle_continuity_command(ContinuityCommand::ForgetDevice {
         bt_mac: Some("02:11:22:33:44:55".into()),
         controller_id: Some("11111111-1111-4111-8111-111111111111".into()),
     });
     assert!(st.is_mdns_autoconnect_suppressed());
     assert!(!cfg.bt_cache_path.exists());
+    assert_eq!(store.lock().unwrap().last_bt_mac(), None);
     assert_eq!(store.lock().unwrap().paired_count(), 1);
     assert!(
         store
@@ -370,7 +372,7 @@ fn set_pairing_mode_suppresses_rtsp_tcp_reconnect_expires_on_timeout_and_logs() 
     .unwrap();
 
     // 1) Simulate live Wi-Fi priority, then enter SetPairingMode(true) with short 120 ms timeout
-    assert!(st.bt_coex.enter_session_live(&stop));
+    assert!(st.policy.enter_coex_session_live_for_test(&stop));
     st.set_pairing_mode_for(true, Duration::from_millis(120));
 
     assert!(st.is_mdns_autoconnect_suppressed());
@@ -995,9 +997,7 @@ fn oem_icons_monotonic_gen_invalidates_info_cache_and_logs_empty_ready_err() {
 
 #[test]
 #[allow(clippy::cognitive_complexity)]
-fn forget_device_prunes_hap_controller_via_bt_map_and_single_controller_fallback() {
-    use super::bt_map::{BtControllerMap, map_path_for_homekit};
-
+fn forget_device_prunes_hap_controller_via_unified_store_and_single_controller_fallback() {
     let dir = std::env::temp_dir().join(format!(
         "cprxd-forget-hap-map-{}-{}",
         std::process::id(),
@@ -1009,7 +1009,6 @@ fn forget_device_prunes_hap_controller_via_bt_map_and_single_controller_fallback
     let mut cfg = EnvConfig::from_env();
     cfg.homekit_path = dir.join("homekit.bin");
     cfg.bt_cache_path = dir.join("bt-last.txt");
-    let map_path = map_path_for_homekit(&cfg.homekit_path);
 
     let cid_a = "11111111-1111-4111-8111-111111111111";
     let cid_b = "22222222-2222-4222-8222-222222222222";
@@ -1026,8 +1025,6 @@ fn forget_device_prunes_hap_controller_via_bt_map_and_single_controller_fallback
         .public_key_bytes();
     store_init.upsert_controller(cid_a.into(), pk_a).unwrap();
     store_init.upsert_controller(cid_b.into(), pk_b).unwrap();
-    // Binary homekit.bin stays exact 102 + 49 * 2 = 200 bytes
-    assert_eq!(std::fs::metadata(&cfg.homekit_path).unwrap().len(), 200);
 
     let store = Arc::new(Mutex::new(store_init));
     let st = SharedRuntimeState::new(
@@ -1044,28 +1041,28 @@ fn forget_device_prunes_hap_controller_via_bt_map_and_single_controller_fallback
         state: Arc::clone(&st),
     };
 
-    // 1) Pair-Verify associates each phone's BT MAC -> HAP controller_id in bt-controller-map.txt
-    //    without altering homekit.bin binary size.
+    // 1) Pair-Verify associates each phone's BT MAC -> HAP controller_id inside unified PairingStore
+    //    with zero separate bt-controller-map.txt sidecar file.
     st.record_bt_peer_mac(mac_a);
     rtsp_cb.on_pair_verify_ok(cid_a);
     st.record_bt_peer_mac(mac_b);
     rtsp_cb.on_pair_verify_ok(cid_b);
-    assert_eq!(std::fs::metadata(&cfg.homekit_path).unwrap().len(), 200);
-    let map = BtControllerMap::load(&map_path).unwrap();
-    assert_eq!(map.lookup_by_mac(mac_a).as_deref(), Some(cid_a));
-    assert_eq!(map.lookup_by_mac(mac_b).as_deref(), Some(cid_b));
+    assert!(!dir.join("bt-controller-map.txt").exists());
+    let reloaded_1 = PairingStore::load_existing(&cfg.homekit_path).unwrap();
+    assert_eq!(reloaded_1.controller_for_mac(mac_a), Some(cid_a));
+    assert_eq!(reloaded_1.controller_for_mac(mac_b), Some(cid_b));
 
-    // Direct Wi-Fi reconnect from Phone A (without fresh BT ACL, while bt-last.txt points to
+    // Direct Wi-Fi reconnect from Phone A (without fresh BT ACL, while last_bt_mac points to
     // Phone B) must NOT overwrite Phone B's mapping!
-    cprx_iap2::bt_cache::write_bt_last(&cfg.bt_cache_path, mac_b).unwrap();
+    store.lock().unwrap().set_last_bt_mac(mac_b).unwrap();
     *st.last_bt_peer_mac.lock().unwrap() = None;
     rtsp_cb.on_pair_verify_ok(cid_a);
-    let map_after_wifi = BtControllerMap::load(&map_path).unwrap();
-    assert_eq!(map_after_wifi.lookup_by_mac(mac_a).as_deref(), Some(cid_a));
-    assert_eq!(map_after_wifi.lookup_by_mac(mac_b).as_deref(), Some(cid_b));
+    let reloaded_2 = PairingStore::load_existing(&cfg.homekit_path).unwrap();
+    assert_eq!(reloaded_2.controller_for_mac(mac_a), Some(cid_a));
+    assert_eq!(reloaded_2.controller_for_mac(mac_b), Some(cid_b));
 
-    // 2) ForgetDevice { bt_mac: Some(mac_a), controller_id: None } prunes ONLY Phone A's HAP key,
-    //    shrinks homekit.bin 200 B -> 151 B, keeps Phone B intact, and suppresses auto-reconnect.
+    // 2) ForgetDevice { bt_mac: Some(mac_a), controller_id: None } prunes ONLY Phone A atomically,
+    //    keeps Phone B intact across reload, and suppresses auto-reconnect.
     st.handle_continuity_command(ContinuityCommand::ForgetDevice {
         bt_mac: Some(mac_a.to_ascii_lowercase()),
         controller_id: None,
@@ -1073,11 +1070,10 @@ fn forget_device_prunes_hap_controller_via_bt_map_and_single_controller_fallback
     assert_eq!(store.lock().unwrap().paired_count(), 1);
     assert!(store.lock().unwrap().find_controller(cid_a).is_none());
     assert!(store.lock().unwrap().find_controller(cid_b).is_some());
-    assert_eq!(std::fs::metadata(&cfg.homekit_path).unwrap().len(), 151);
     assert!(st.is_user_disconnected());
-    let map_after_a = BtControllerMap::load(&map_path).unwrap();
-    assert_eq!(map_after_a.lookup_by_mac(mac_a), None);
-    assert_eq!(map_after_a.lookup_by_mac(mac_b).as_deref(), Some(cid_b));
+    let reloaded_a = PairingStore::load_existing(&cfg.homekit_path).unwrap();
+    assert_eq!(reloaded_a.controller_for_mac(mac_a), None);
+    assert_eq!(reloaded_a.controller_for_mac(mac_b), Some(cid_b));
 
     // 3) Forgetting an unrelated BT-only phone when the sole HAP controller is explicitly mapped
     //    to Phone B must NOT wipe Phone B's HAP key!
@@ -1087,42 +1083,35 @@ fn forget_device_prunes_hap_controller_via_bt_map_and_single_controller_fallback
     });
     assert_eq!(store.lock().unwrap().paired_count(), 1);
     assert!(store.lock().unwrap().find_controller(cid_b).is_some());
-    assert_eq!(std::fs::metadata(&cfg.homekit_path).unwrap().len(), 151);
 
-    // 4) Forgetting Phone B removes the last HAP controller (151 B -> 102 B), unlinks
-    //    bt-controller-map.txt, and clears user_disconnected so no blank suppression trap remains!
+    // 4) Forgetting Phone B removes the last HAP controller and clears user_disconnected so no
+    //    blank suppression trap remains!
     st.handle_continuity_command(ContinuityCommand::ForgetDevice {
         bt_mac: Some(mac_b.into()),
         controller_id: None,
     });
     assert_eq!(store.lock().unwrap().paired_count(), 0);
-    assert_eq!(std::fs::metadata(&cfg.homekit_path).unwrap().len(), 102);
-    assert!(!map_path.exists());
     assert!(!st.is_user_disconnected());
     assert!(!st.is_mdns_autoconnect_suppressed());
 
-    // 5) Legacy pre-map single-controller fallback: 1 controller in homekit.bin (151 B), ZERO
-    //    bt-controller-map.txt on disk -> ForgetDevice { bt_mac: Some(...), controller_id: None }
-    //    prunes the sole HAP key cleanly down to 102 B and clears suppression!
+    // 5) Legacy pre-map single-controller fallback: 1 controller with zero MAC mapping ->
+    //    ForgetDevice { bt_mac: Some(...), controller_id: None } prunes the sole HAP key cleanly.
     store
         .lock()
         .unwrap()
         .upsert_controller(cid_a.into(), pk_a)
         .unwrap();
-    assert_eq!(std::fs::metadata(&cfg.homekit_path).unwrap().len(), 151);
-    assert!(!map_path.exists());
     st.handle_continuity_command(ContinuityCommand::ForgetDevice {
         bt_mac: Some(mac_a.into()),
         controller_id: None,
     });
     assert_eq!(store.lock().unwrap().paired_count(), 0);
-    assert_eq!(std::fs::metadata(&cfg.homekit_path).unwrap().len(), 102);
     assert!(!st.is_user_disconnected());
     assert!(!st.is_mdns_autoconnect_suppressed());
     let reloaded = PairingStore::load_existing(&cfg.homekit_path).unwrap();
     assert_eq!(reloaded.paired_count(), 0);
 
-    // 6) ClearPairings removes bt-controller-map.txt too.
+    // 6) ClearPairings wipes controllers, BT peer mappings, and last_bt_mac atomically.
     store
         .lock()
         .unwrap()
@@ -1130,21 +1119,19 @@ fn forget_device_prunes_hap_controller_via_bt_map_and_single_controller_fallback
         .unwrap();
     st.record_bt_peer_mac(mac_a);
     rtsp_cb.on_pair_verify_ok(cid_a);
-    assert!(map_path.exists());
     st.handle_continuity_command(ContinuityCommand::ClearPairings);
-    assert!(!map_path.exists());
     assert_eq!(st.lookup_controller_for_mac(mac_a), None);
     assert_eq!(st.lookup_mac_for_controller(cid_a), None);
     assert_eq!(store.lock().unwrap().paired_count(), 0);
-    assert_eq!(std::fs::metadata(&cfg.homekit_path).unwrap().len(), 102);
+    let after_clear = PairingStore::load_existing(&cfg.homekit_path).unwrap();
+    assert_eq!(after_clear.paired_count(), 0);
+    assert!(after_clear.bt_peers().is_empty());
 
     let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
-fn bt_controller_map_cache_serves_lookups_without_disk_io_and_syncs_mutations() {
-    use super::bt_map::{BtControllerMap, map_path_for_homekit};
-
+fn unified_store_migrates_legacy_files_serves_lookups_in_memory_and_syncs_mutations() {
     let dir = std::env::temp_dir().join(format!(
         "cprxd-bt-map-cache-{}-{}",
         std::process::id(),
@@ -1156,13 +1143,15 @@ fn bt_controller_map_cache_serves_lookups_without_disk_io_and_syncs_mutations() 
     let mut cfg = EnvConfig::from_env();
     cfg.homekit_path = dir.join("homekit.bin");
     cfg.bt_cache_path = dir.join("bt-last.txt");
-    let map_path = map_path_for_homekit(&cfg.homekit_path);
+    let map_path = dir.join("bt-controller-map.txt");
+    let channels_path = dir.join("bt-rfcomm-channels.txt");
 
     let cid_a = "11111111-1111-4111-8111-111111111111";
     let cid_b = "22222222-2222-4222-8222-222222222222";
     let mac_a = "AA:BB:CC:DD:EE:01";
     let mac_b = "AA:BB:CC:DD:EE:02";
 
+    // Seed legacy 4-file layout (binary homekit.bin + 3 sidecars) before startup migration.
     let mut store_init = PairingStore::load_or_init(&cfg.homekit_path).unwrap();
     let pk_a = PairingStore::generate_fresh(dir.join("ka.bin"))
         .unwrap()
@@ -1172,11 +1161,13 @@ fn bt_controller_map_cache_serves_lookups_without_disk_io_and_syncs_mutations() 
         .public_key_bytes();
     store_init.upsert_controller(cid_a.into(), pk_a).unwrap();
     store_init.upsert_controller(cid_b.into(), pk_b).unwrap();
+    std::fs::write(&map_path, format!("{mac_a} {cid_a}\n")).unwrap();
+    std::fs::write(&cfg.bt_cache_path, format!("{mac_a}\n")).unwrap();
+    std::fs::write(&channels_path, format!("{mac_a}=19\n")).unwrap();
 
-    // Pre-populate bt-controller-map.txt on disk BEFORE SharedRuntimeState::new()
-    let mut seed_map = BtControllerMap::default();
-    assert!(seed_map.upsert(mac_a, cid_a));
-    seed_map.save_atomic(&map_path).unwrap();
+    let report = store_init.migrate_legacy_bt_files(&cfg.bt_cache_path);
+    assert!(report.migrated && report.persisted);
+    assert!(!map_path.exists() && !cfg.bt_cache_path.exists() && !channels_path.exists());
 
     let store = Arc::new(Mutex::new(store_init));
     let st = SharedRuntimeState::new(
@@ -1190,66 +1181,42 @@ fn bt_controller_map_cache_serves_lookups_without_disk_io_and_syncs_mutations() 
         ActiveSessionControl::new(),
     );
 
-    // 1) Delete bt-controller-map.txt and replace it with an unreadable symlink (which
-    //    BtControllerMap::load strictly refuses). Lookups MUST still succeed purely from the
-    //    in-memory cache with ZERO disk access!
-    std::fs::remove_file(&map_path).unwrap();
-    let decoy = dir.join("decoy.txt");
-    std::fs::write(&decoy, "decoy\n").unwrap();
-    std::os::unix::fs::symlink(&decoy, &map_path).unwrap();
-    assert!(BtControllerMap::load(&map_path).is_err());
+    // 1) Lookups are pure in-memory (0 disk I/O even if homekit.bin is temporarily absent).
+    let backup = std::fs::read(&cfg.homekit_path).unwrap();
+    std::fs::remove_file(&cfg.homekit_path).unwrap();
     assert_eq!(st.lookup_controller_for_mac(mac_a).as_deref(), Some(cid_a));
     assert_eq!(st.lookup_mac_for_controller(cid_a).as_deref(), Some(mac_a));
     assert_eq!(st.lookup_controller_for_mac(mac_b), None);
+    std::fs::write(&cfg.homekit_path, &backup).unwrap();
 
-    // 2) Startup against a symlink/unreadable bt-controller-map.txt cleanly falls back to empty.
-    let st_fallback = SharedRuntimeState::new(
-        cfg.clone(),
-        Arc::new(AtomicBool::new(false)),
-        "02:11:22:33:44:56".into(),
-        [2, 0x11, 0x22, 0x33, 0x44, 0x56],
-        "02:11:22:33:44:55".into(),
-        [2, 0x11, 0x22, 0x33, 0x44, 0x55],
-        Arc::clone(&store),
-        ActiveSessionControl::new(),
-    );
-    assert_eq!(st_fallback.lookup_controller_for_mac(mac_a), None);
-
-    // Remove the symlink so subsequent mutations can persist normally to disk.
-    std::fs::remove_file(&map_path).unwrap();
-
-    // 3) associate_verified_controller updates BOTH in-memory cache and on-disk file, and
-    //    lookups remain pure in-memory even if the file is removed afterwards.
+    // 2) associate_verified_controller updates BOTH in-memory store and disk atomically.
     st.record_bt_peer_mac(mac_b);
     st.associate_verified_controller(cid_b);
     assert_eq!(st.lookup_controller_for_mac(mac_a).as_deref(), Some(cid_a));
     assert_eq!(st.lookup_controller_for_mac(mac_b).as_deref(), Some(cid_b));
-    assert_eq!(st.lookup_mac_for_controller(cid_b).as_deref(), Some(mac_b));
-    let persisted = BtControllerMap::load(&map_path).unwrap();
-    assert_eq!(persisted.lookup_by_mac(mac_a).as_deref(), Some(cid_a));
-    assert_eq!(persisted.lookup_by_mac(mac_b).as_deref(), Some(cid_b));
+    let persisted = PairingStore::load_existing(&cfg.homekit_path).unwrap();
+    assert_eq!(persisted.controller_for_mac(mac_a), Some(cid_a));
+    assert_eq!(persisted.controller_for_mac(mac_b), Some(cid_b));
+    assert_eq!(persisted.rfcomm_channel(mac_a), Some(19));
 
-    std::fs::remove_file(&map_path).unwrap();
-    assert_eq!(st.lookup_controller_for_mac(mac_b).as_deref(), Some(cid_b));
-    assert_eq!(st.lookup_mac_for_controller(cid_b).as_deref(), Some(mac_b));
-
-    // 4) ForgetDevice mutates BOTH the in-memory cache and disk atomically.
+    // 3) ForgetDevice mutates BOTH in-memory store and disk atomically.
     st.handle_continuity_command(ContinuityCommand::ForgetDevice {
         bt_mac: Some(mac_a.into()),
         controller_id: None,
     });
     assert_eq!(st.lookup_controller_for_mac(mac_a), None);
-    assert_eq!(st.lookup_mac_for_controller(cid_a), None);
     assert_eq!(st.lookup_controller_for_mac(mac_b).as_deref(), Some(cid_b));
-    let after_forget = BtControllerMap::load(&map_path).unwrap();
-    assert_eq!(after_forget.lookup_by_mac(mac_a), None);
-    assert_eq!(after_forget.lookup_by_mac(mac_b).as_deref(), Some(cid_b));
+    let after_forget = PairingStore::load_existing(&cfg.homekit_path).unwrap();
+    assert_eq!(after_forget.controller_for_mac(mac_a), None);
+    assert_eq!(after_forget.controller_for_mac(mac_b), Some(cid_b));
+    assert_eq!(after_forget.rfcomm_channel(mac_a), None);
 
-    // 5) ClearPairings clears BOTH the in-memory cache and on-disk file.
+    // 4) ClearPairings clears all peers and controllers atomically.
     st.handle_continuity_command(ContinuityCommand::ClearPairings);
     assert_eq!(st.lookup_controller_for_mac(mac_b), None);
-    assert_eq!(st.lookup_mac_for_controller(cid_b), None);
-    assert!(!map_path.exists());
+    let after_clear = PairingStore::load_existing(&cfg.homekit_path).unwrap();
+    assert_eq!(after_clear.paired_count(), 0);
+    assert!(after_clear.bt_peers().is_empty());
 
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -1503,16 +1470,16 @@ fn disconnect_phone_a_then_connect_phone_b_blocks_phone_a_mdns_and_pair_verify_h
     // 2) Even if Phone A opens TCP to :7000 from its alternate IPv4 (which wasn't yet in
     //    suppressed peer_ips), on_rtsp_accepted MUST defer BT_COEX: state=0 while ConnectSession(B)
     //    is waiting on BT handoff, and Pair-Verify M4 rejects Phone A + records ip_a_v4!
-    assert!(!st.bt_coex.is_wifi_priority());
+    assert!(!st.policy.is_wifi_priority());
     assert!(st.should_defer_preauth_rtsp_radio_switch());
     rtsp_cb.on_rtsp_accepted("192.168.100.114:50533");
     assert!(
-        !st.bt_coex.is_wifi_priority(),
+        !st.policy.is_wifi_priority(),
         "stray pre-auth RTSP accept from displaced Phone A's alternate IP must NOT flip bt_coex_state=0 mid-BT-page"
     );
     assert!(!rtsp_cb.should_allow_verified_controller(cid_a, ip_a_v4));
     assert!(rtsp_cb.should_suppress_incoming_peer(ip_a_v4));
-    assert!(!st.bt_coex.is_wifi_priority());
+    assert!(!st.policy.is_wifi_priority());
 
     // 2b) Defense-in-depth (P1-1): stray BT AclConnected / WifiCredentialsSent from displaced
     //     Phone A while ConnectSession(Phone B) is pinned MUST NOT release Phone A or hijack target!
@@ -1543,7 +1510,7 @@ fn disconnect_phone_a_then_connect_phone_b_blocks_phone_a_mdns_and_pair_verify_h
     assert!(rtsp_cb.should_allow_verified_controller(cid_b, ip_b_v6));
     rtsp_cb.on_pair_verify_ok(cid_b);
     st.on_bt_bootstrap_complete(true);
-    assert!(st.bt_coex.is_wifi_priority());
+    assert!(st.policy.is_wifi_priority());
 
     // 4) Explicitly switching back via ConnectSession(Phone A) releases Phone A cleanly!
     st.handle_continuity_command(ContinuityCommand::ConnectSession {
@@ -1728,8 +1695,8 @@ fn mdns_ctrl_found_defers_coex_and_duplicate_disconnect_during_post_creds_detach
     let deferred = st.prepare_mdns_ctrl_handoff(&peer);
     assert!(deferred.deferred_for_post_creds_detach);
     assert_eq!(deferred.bt_acl_disconnect_dispatched, None);
-    assert!(!st.bt_coex.is_wifi_priority());
-    assert_eq!(st.bt_coex.current_gen(), my_gen);
+    assert!(!st.policy.is_wifi_priority());
+    assert_eq!(st.policy.coex_gen(), my_gen);
     assert!(
         !st.continuity_out.drain_all().into_iter().any(|e| matches!(
             e,
@@ -1743,14 +1710,14 @@ fn mdns_ctrl_found_defers_coex_and_duplicate_disconnect_during_post_creds_detach
     // 2) Early rtsp_accept / pair_verify_ok while bootstrap is still in flight also defer coex.
     rtsp_cb.on_rtsp_accepted("192.168.100.120:51325");
     rtsp_cb.on_pair_verify_ok(cid_a);
-    assert!(!st.bt_coex.is_wifi_priority());
-    assert_eq!(st.bt_coex.current_gen(), my_gen);
+    assert!(!st.policy.is_wifi_priority());
+    assert_eq!(st.policy.coex_gen(), my_gen);
 
     // 3) Sequential bootstrap completion clears in-flight state, flips wifi_priority=true,
     //    emits RadioPriority(true), and lets subsequent mdns_ctrl_found dispatch cleanly.
     st.on_bt_bootstrap_complete(true);
     assert!(!st.is_bt_bootstrap_in_flight());
-    assert!(st.bt_coex.is_wifi_priority());
+    assert!(st.policy.is_wifi_priority());
     assert!(
         st.continuity_out.drain_all().into_iter().any(|e| matches!(
             e,
@@ -1837,26 +1804,26 @@ fn post_creds_handoff_completes_after_deferred_mdns_and_rtsp_and_session_live_ov
     );
     rtsp_cb.on_rtsp_accepted("[fe80::11:22:33:55]:51325");
     rtsp_cb.on_pair_verify_ok(cid_a);
-    assert!(!st.bt_coex.is_wifi_priority());
-    assert_eq!(st.bt_coex.current_gen(), my_gen);
+    assert!(!st.policy.is_wifi_priority());
+    assert_eq!(st.policy.coex_gen(), my_gen);
 
     st.on_bt_bootstrap_complete(true);
-    assert!(st.bt_coex.is_wifi_priority());
+    assert!(st.policy.is_wifi_priority());
     assert!(st.next_timer_deadline().is_some());
 
     // Part B: If CarPlay reaches RECORD (`on_session_live`) before bootstrap finishes, live
     // video/audio still takes Wi-Fi priority immediately.
     st.restore_bt_coex("test_reset");
-    assert!(!st.bt_coex.is_wifi_priority());
+    assert!(!st.policy.is_wifi_priority());
     assert!(
         st.begin_post_creds_handoff(Some("02:AA:BB:CC:DD:01".into()))
             .is_some()
     );
     rtsp_cb.on_session_live(Some("TestPhone".into()), ReverseEventSender::new());
-    assert!(st.bt_coex.is_wifi_priority());
+    assert!(st.policy.is_wifi_priority());
     // Stale bootstrap completion after session_live is a safe no-op.
     st.on_bt_bootstrap_complete(true);
-    assert!(st.bt_coex.is_wifi_priority());
+    assert!(st.policy.is_wifi_priority());
 
     stop.store(true, Ordering::SeqCst);
     let _ = std::fs::remove_dir_all(&dir);
@@ -2133,18 +2100,18 @@ fn pair_verify_during_post_creds_detach_immediately_applies_wifi_coex_on_bootstr
     st.mock_session_active.store(true, Ordering::Release);
     rtsp_cb.on_rtsp_accepted("[fe80::11:22:33:55]:50843");
     rtsp_cb.on_pair_verify_ok(cid_a);
-    assert!(!st.bt_coex.is_wifi_priority());
-    assert_eq!(st.bt_coex.current_gen(), my_gen);
+    assert!(!st.policy.is_wifi_priority());
+    assert_eq!(st.policy.coex_gen(), my_gen);
 
     // While bootstrap is still in flight, apply_post_creds_coex_off stays deferred.
     assert!(!st.apply_post_creds_coex_off(my_gen));
-    assert!(!st.bt_coex.is_wifi_priority());
+    assert!(!st.policy.is_wifi_priority());
 
     // 3) The instant BT bootstrap finishes, `on_bt_bootstrap_complete(true)` MUST immediately flip
     //    `wifi_priority=true` + emit `RadioPriority(true)` even though the session is already
     //    active (and leave coex watchdog unarmed since `on_session_ended` owns restoration).
     st.on_bt_bootstrap_complete(true);
-    assert!(st.bt_coex.is_wifi_priority());
+    assert!(st.policy.is_wifi_priority());
     assert!(st.next_timer_deadline().is_none());
     assert!(
         st.continuity_out.drain_all().into_iter().any(|e| matches!(
@@ -2242,7 +2209,7 @@ fn rtsp_accept_pauses_ctrl_inviter_during_post_creds_detach_and_deferred_radio_s
     );
     rtsp_cb.on_rtsp_accepted("127.0.0.1:50843");
     assert!(inviter.is_paused());
-    assert!(!st.bt_coex.is_wifi_priority());
+    assert!(!st.policy.is_wifi_priority());
     inviter.on_peer(CarPlayCtrlPeer {
         instance: "BenchPhone._carplay-ctrl._tcp.local".into(),
         bt_id: None,
@@ -2268,7 +2235,7 @@ fn rtsp_accept_pauses_ctrl_inviter_during_post_creds_detach_and_deferred_radio_s
     assert!(st.should_defer_preauth_rtsp_radio_switch());
     rtsp_cb.on_rtsp_accepted("127.0.0.1:50900");
     assert!(inviter.is_paused());
-    assert!(!st.bt_coex.is_wifi_priority());
+    assert!(!st.policy.is_wifi_priority());
     rtsp_cb.on_rtsp_closed(false);
     assert!(!inviter.is_paused());
 
@@ -2317,9 +2284,7 @@ fn airplay_features_in_info_plist_include_canonical_carplay_bits() {
 
 #[test]
 fn set_oem_icons_rewarms_arc_info_cache_for_plte_and_forget_cleans_rfcomm_channels_and_wake_file() {
-    use cprx_iap2::bt_cache::{
-        bt_rfcomm_channels_path, read_bt_rfcomm_channel, write_bt_rfcomm_channel,
-    };
+    use cprx_iap2::bluez::BtPeerCache;
 
     fn make_plte_png(width: u32, height: u32) -> Vec<u8> {
         fn push_chunk(out: &mut Vec<u8>, tag: &[u8; 4], payload: &[u8]) {
@@ -2404,10 +2369,14 @@ fn set_oem_icons_rewarms_arc_info_cache_for_plte_and_forget_cleans_rfcomm_channe
     assert_ne!(before.len(), after1.len());
     assert!(Arc::ptr_eq(&after1, &after2));
 
-    // Wake file touch + ForgetDevice cleanup of both wake file and bt-rfcomm-channels.txt.
-    let rc_path = bt_rfcomm_channels_path(&cfg.bt_cache_path);
-    write_bt_rfcomm_channel(&rc_path, "AA:BB:CC:DD:EE:01", 19).unwrap();
-    write_bt_rfcomm_channel(&rc_path, "AA:BB:CC:DD:EE:02", 1).unwrap();
+    // Wake file touch + ForgetDevice cleanup of both wake file and unified PairingStore RFCOMM channels.
+    let peer_cache = PairingStoreBtPeerCache::new(Arc::clone(&st.store));
+    peer_cache
+        .set_rfcomm_channel("AA:BB:CC:DD:EE:01", 19)
+        .unwrap();
+    peer_cache
+        .set_rfcomm_channel("AA:BB:CC:DD:EE:02", 1)
+        .unwrap();
     st.touch_carplay_incoming();
     assert!(dir.join("carplay-incoming").exists());
 
@@ -2419,18 +2388,15 @@ fn set_oem_icons_rewarms_arc_info_cache_for_plte_and_forget_cleans_rfcomm_channe
         },
     );
     assert!(!dir.join("carplay-incoming").exists());
-    assert_eq!(read_bt_rfcomm_channel(&rc_path, "AA:BB:CC:DD:EE:01"), None);
-    assert_eq!(
-        read_bt_rfcomm_channel(&rc_path, "AA:BB:CC:DD:EE:02"),
-        Some(1)
-    );
+    assert_eq!(peer_cache.rfcomm_channel("AA:BB:CC:DD:EE:01"), None);
+    assert_eq!(peer_cache.rfcomm_channel("AA:BB:CC:DD:EE:02"), Some(1));
 
     // ClearPairings removes remaining RFCOMM channels and wake file.
     st.touch_carplay_incoming();
     assert!(dir.join("carplay-incoming").exists());
     super::continuity::handle_continuity_command(&st, ContinuityCommand::ClearPairings);
     assert!(!dir.join("carplay-incoming").exists());
-    assert_eq!(read_bt_rfcomm_channel(&rc_path, "AA:BB:CC:DD:EE:02"), None);
+    assert_eq!(peer_cache.rfcomm_channel("AA:BB:CC:DD:EE:02"), None);
 
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -3105,20 +3071,20 @@ fn post_creds_coex_off_reboosts_mdns_when_idle_and_respects_active_or_suppressed
     );
 
     // 1) Idle & not suppressed: finish_post_creds_coex_off transitions coex AND re-boosts mDNS!
-    let gen1 = st.bt_coex.allocate_handoff_gen();
+    let gen1 = st.policy.allocate_handoff_gen_for_test();
     assert!(st.finish_post_creds_coex_off(gen1));
     assert_eq!(st.mdns_boost_count.load(Ordering::Relaxed), 1);
 
     // 2) Active session: finish_post_creds_coex_off returns false and MUST NOT boost mDNS!
     st.mock_session_active.store(true, Ordering::Release);
-    let gen2 = st.bt_coex.allocate_handoff_gen();
+    let gen2 = st.policy.allocate_handoff_gen_for_test();
     assert!(!st.finish_post_creds_coex_off(gen2));
     assert_eq!(st.mdns_boost_count.load(Ordering::Relaxed), 1);
     st.mock_session_active.store(false, Ordering::Release);
 
     // 3) Autoconnect suppressed (user_disconnected): coex transitions cleanly, mDNS stays quiet!
-    st.set_user_disconnected(true);
-    let gen3 = st.bt_coex.allocate_handoff_gen();
+    st.policy.set_user_disconnected(true);
+    let gen3 = st.policy.allocate_handoff_gen_for_test();
     assert!(st.finish_post_creds_coex_off(gen3));
     assert_eq!(st.mdns_boost_count.load(Ordering::Relaxed), 1);
     st.clear_mdns_autoconnect_suppression();

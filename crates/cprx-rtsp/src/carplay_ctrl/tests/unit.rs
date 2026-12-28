@@ -128,17 +128,14 @@ fn sticky_demotion_preferred_ip_and_cooldown_survive_mdns_refreshes() {
     assert_eq!(rec.candidates(2).len(), 1);
     assert!(rec.candidates(2)[0].is_ipv6());
 
-    let out1 = rec.record_attempt_outcome(AttemptOutcome {
-        attempted_port: 51422,
-        succeeded_ip: None,
-        connected_any: false,
-        got_200: false,
-        unreachable_ips: &[],
-        refused_ips: &[],
-        failed_ips: &[fe80],
-        aborted_by_state: false,
-        now: t0 + CTRL_CONNECT_TIMEOUT,
-    });
+    let out1 = rec.record_attempt_outcome(
+        51422,
+        &AttemptOutcome {
+            failed_ips: vec![fe80],
+            ..AttemptOutcome::default()
+        },
+        t0 + CTRL_CONNECT_TIMEOUT,
+    );
     assert!(!out1.remove_key && !out1.stale_port_evicted);
     assert_eq!(rec.ip_health.ips_with(PeerIpHealth::Demoted), vec![fe80]);
     assert_eq!(rec.consecutive_errors, 1);
@@ -173,17 +170,17 @@ fn sticky_demotion_preferred_ip_and_cooldown_survive_mdns_refreshes() {
     // 3) IPv4 succeeds (200 OK) while stale_lan was unreachable -> IPv4 pinned first,
     //    fe80:: remains demoted, and INVITE_OK_COOLDOWN suppresses immediate re-invites.
     let t2 = t1 + Duration::from_millis(15);
-    let out2 = rec.record_attempt_outcome(AttemptOutcome {
-        attempted_port: 51422,
-        succeeded_ip: Some(v4),
-        connected_any: true,
-        got_200: true,
-        unreachable_ips: &[stale_lan],
-        refused_ips: &[],
-        failed_ips: &[],
-        aborted_by_state: false,
-        now: t2,
-    });
+    let out2 = rec.record_attempt_outcome(
+        51422,
+        &AttemptOutcome {
+            succeeded_ip: Some(v4),
+            connected_any: true,
+            got_200: true,
+            unreachable_ips: vec![stale_lan],
+            ..AttemptOutcome::default()
+        },
+        t2,
+    );
     assert!(!out2.remove_key && !out2.stale_port_evicted);
     assert_eq!(rec.ip_health.preferred_ip(), Some(v4));
     assert_eq!(rec.next_try, t2 + INVITE_OK_COOLDOWN);

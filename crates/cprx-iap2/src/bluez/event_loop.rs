@@ -291,11 +291,7 @@ fn run_bluez_loop(shared: Arc<BluezShared>) {
         );
         let bluez_ready = shared.bluez_online.load(Ordering::Relaxed)
             && rereg_seq.load(Ordering::Acquire) == tick.completed_rereg_seq;
-        let pairing_now = shared
-            .hold
-            .lock()
-            .map(|h| h.is_explicit_pairing_active(now))
-            .unwrap_or(false);
+        let pairing_now = shared.cfg.policy.is_explicit_pairing_active(now);
         tick.sync_wifi_active(&shared);
         drain_disconnect_requests(&shared);
         maybe_launch_page_attempt(&shared, &pairing_tracker, bluez_ready, pairing_now);

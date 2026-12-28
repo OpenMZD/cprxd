@@ -5,9 +5,8 @@ use super::duck_split::{DuckController, NavSplitController};
 use super::lanes::{AltPromptState, MediaTrackState, build_ring_stats_snapshot};
 use super::ring::LaneRing;
 use super::{
-    ALT_AUTO_UNDUCK_GRACE_MS, ALT_PREFILL_FRAMES, ALT_SHORT_CHIME_FLUSH_MS, ALT_STALL_WATCHDOG_MS,
-    AudioRingStats, IDLE_CLOSE_MS, MAX_RING_FRAMES, MEDIA_MAX_RING_FRAMES, MediaLaneProfile,
-    MixerEdgeEvents, MixerLane, db_to_linear,
+    ALT_PREFILL_FRAMES, AudioRingStats, IDLE_CLOSE_MS, MAX_RING_FRAMES, MEDIA_MAX_RING_FRAMES,
+    MediaLaneProfile, MixerEdgeEvents, MixerLane, db_to_linear,
 };
 use std::time::Duration;
 
@@ -63,7 +62,7 @@ impl MixerCore {
 
     #[cfg(test)]
     pub(super) fn media_declick_fade(&self) -> MediaDeclickFade {
-        self.media_state.declick_fade
+        self.media_state.declick_fade()
     }
 
     pub fn set_nav_gain_db(&mut self, gain_db: f32) {
@@ -116,7 +115,7 @@ impl MixerCore {
     }
 
     pub fn media_profile(&self) -> MediaLaneProfile {
-        self.media_state.profile
+        self.media_state.profile()
     }
 
     pub fn on_stream_closed(&mut self, lane: MixerLane, now_ms: u64) -> MixerEdgeEvents {
@@ -146,7 +145,7 @@ impl MixerCore {
         }
         let target = db_to_linear(volume_db);
         self.duck.apply_target(target, duration_ms, now_ms);
-        self.alt_state.closed_at_ms = None;
+        self.alt_state.clear_closed_at();
         self.recompute_edges(now_ms)
     }
 
@@ -162,7 +161,7 @@ impl MixerCore {
             1.0
         };
         self.duck.apply_target(target, duration_ms, now_ms);
-        self.alt_state.closed_at_ms = None;
+        self.alt_state.clear_closed_at();
         self.recompute_edges(now_ms)
     }
 
@@ -178,7 +177,7 @@ impl MixerCore {
     pub fn flush(&mut self) {
         self.media_state.clear_lane(&mut self.media);
         self.alt.clear();
-        self.alt_state.forced_flush = false;
+        self.alt_state.clear_forced_flush();
         self.voice.clear();
     }
 
@@ -188,31 +187,24 @@ impl MixerCore {
     /// Returns `true` iff both `alt` and `voice` rings are empty so ALSA `DROP` won't pop them.
     pub fn flush_media(&mut self) -> bool {
         if !self.media.is_empty()
-            || self.media_state.resampler.has_next()
-            || self.alt_state.open_streams == 0
+            || self.media_state.has_buffered_resampler()
+            || !self.alt_state.is_open()
         {
             self.media_state.clear_lane(&mut self.media);
         } else {
             self.alt.clear();
-            self.alt_state.forced_flush = false;
+            self.alt_state.clear_forced_flush();
         }
         self.alt.is_empty() && self.voice.is_empty()
     }
 
     pub fn reset_session(&mut self, now_ms: u64) -> MixerEdgeEvents {
-        self.flush();
-        self.media_state.profile = MediaLaneProfile::MainLowLatency;
-        self.media
-            .set_prefill_frames(self.media_state.profile.prefill_frames());
-        self.media_state.open_streams = 0;
-        self.media_state.win_min_frames = None;
-        self.media_state.win_max_frames = 0;
-        self.alt_state.win_max_frames = 0;
-        self.alt_state.open_streams = 0;
+        self.media_state.reset_session(&mut self.media);
+        self.alt.clear();
+        self.alt_state.reset_session();
+        self.voice.clear();
         self.open_voice_streams = 0;
         self.modes_siri_or_call = false;
-        self.alt_state.last_pkt_ms = None;
-        self.alt_state.closed_at_ms = None;
         self.duck.reset_session();
         self.nav_split.reset_session();
         self.last_audio_ms = None;
@@ -256,15 +248,15 @@ impl MixerCore {
     }
 
     pub fn media_underrun_count(&self) -> u32 {
-        self.media_state.underruns
+        self.media_state.underruns()
     }
 
     pub fn alt_underrun_count(&self) -> u32 {
-        self.alt_state.underruns
+        self.alt_state.underruns()
     }
 
     pub fn media_drift_ppm(&self) -> i32 {
-        self.media_state.drift_ppm
+        self.media_state.drift_ppm()
     }
 
     pub fn media_ring_frames(&self) -> usize {
@@ -280,16 +272,15 @@ impl MixerCore {
     /// Snapshots `Media`/`AltPrompt` ring telemetry and resets the per-window depth bounds.
     pub fn take_ring_stats_window(&mut self) -> AudioRingStats {
         let snap = self.ring_stats_snapshot();
-        self.media_state.win_min_frames = None;
-        self.media_state.win_max_frames = 0;
-        self.alt_state.win_max_frames = 0;
+        self.media_state.reset_window_bounds();
+        self.alt_state.reset_window_bounds();
         snap
     }
 
     pub fn has_pending_audio(&self) -> bool {
         !self.media.is_empty()
-            || self.media_state.resampler.has_next()
-            || self.media_state.declick_fade.is_active()
+            || self.media_state.has_buffered_resampler()
+            || self.media_state.is_declick_active()
             || !self.alt.is_empty()
             || !self.voice.is_empty()
     }
@@ -322,22 +313,15 @@ impl MixerCore {
             });
         };
         if self.duck.is_active()
-            && self.alt_state.open_streams == 0
-            && self.alt.is_empty()
-            && let Some(t) = self.alt_state.closed_at_ms
+            && let Some(deadline) = self.alt_state.auto_unduck_deadline_ms(&self.alt)
         {
-            consider(t.saturating_add(ALT_AUTO_UNDUCK_GRACE_MS));
+            consider(deadline);
         }
-        if !self.alt.primed
-            && !self.alt.is_empty()
-            && let Some(t) = self.alt_state.last_pkt_ms
-        {
-            consider(t.saturating_add(ALT_SHORT_CHIME_FLUSH_MS));
+        if let Some(deadline) = self.alt_state.short_chime_deadline_ms(&self.alt) {
+            consider(deadline);
         }
-        if (self.alt_state.open_streams > 0 || !self.alt.is_empty())
-            && let Some(t) = self.alt_state.last_pkt_ms
-        {
-            consider(t.saturating_add(ALT_STALL_WATCHDOG_MS).saturating_add(1));
+        if let Some(deadline) = self.alt_state.stall_watchdog_deadline_ms(&self.alt) {
+            consider(deadline);
         }
         if let Some(deadline) = self.duck.watchdog_deadline_ms() {
             consider(deadline);
@@ -366,13 +350,13 @@ impl MixerCore {
         // omitted `unduckAudio`, smoothly restore media after 500 ms.
         if self.duck.is_active() && self.alt_state.auto_unduck_due(&self.alt, now_ms) {
             self.duck.clear_to_unity_ramp();
-            self.alt_state.closed_at_ms = None;
+            self.alt_state.clear_closed_at();
         }
 
         // 25.0 s duck watchdog
         if self.duck.watchdog_expired(now_ms) {
             self.duck.clear_to_unity_ramp();
-            self.alt_state.closed_at_ms = None;
+            self.alt_state.clear_closed_at();
         }
 
         let (siri_or_call, effective_alt_raw, want_split) = self.compute_split_state(now_ms);
@@ -400,12 +384,9 @@ impl MixerCore {
 
         self.alt_state
             .maybe_flush_short_chime(&mut self.alt, now_ms);
-        if self.alt_state.open_streams > 0 || !self.alt.is_empty() {
-            self.alt_state.win_max_frames =
-                self.alt_state.win_max_frames.max(self.alt.len_frames());
-        }
+        self.alt_state.observe_depth(&self.alt);
         let (siri_or_call, _effective_alt_raw, want_split) = self.compute_split_state(now_ms);
-        let media_was_primed = self.media.primed || self.media_state.resampler.has_next();
+        let media_was_primed = self.media.primed || self.media_state.has_buffered_resampler();
         let alt_was_primed = self.alt.primed;
         let media_ratio = self.media_state.compute_drift_ratio(&self.media);
 

@@ -22,7 +22,6 @@ mod sim;
 
 use config::EnvConfig;
 use cprx_hap::aead;
-use cprx_hap::store::PairingStore;
 use cprx_hid::hid_bridge::spawn_hid_bridge;
 use cprx_hid::touch::TouchConfig;
 use cprx_iap2::bt_cache::parse_mac;
@@ -42,8 +41,8 @@ use session::{
     spawn_continuity_loop,
 };
 use std::process::ExitCode;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
 
 /// Classic Wireless CarPlay HAP 64-bit features bitmask (`0x44540380,0x61`).
 ///
@@ -365,17 +364,9 @@ fn main() -> ExitCode {
         return ExitCode::FAILURE;
     }
 
-    let store = match PairingStore::load_with_bench_override(&cfg.homekit_path) {
-        Ok(s) => {
-            cprx_life!(
-                "PAIRING_STORE_READY",
-                "format={:?} device_id={} paired_controllers={}",
-                s.format(),
-                s.device_id(),
-                s.paired_count()
-            );
-            Arc::new(Mutex::new(s))
-        }
+    let store = match session::load_and_migrate_pairing_store(&cfg.homekit_path, &cfg.bt_cache_path)
+    {
+        Ok(s) => s,
         Err(e) => {
             cprx_err!("PairingStore failed: {e}");
             return ExitCode::FAILURE;
@@ -440,7 +431,6 @@ fn main() -> ExitCode {
         let bt_cfg = BluezConfig {
             hci: cfg.hci.clone(),
             alias: cfg.bt_alias.clone(),
-            bt_cache_path: cfg.bt_cache_path.clone(),
             bt_lib_dir: cfg.bt_lib_dir.clone(),
             explicit_bt_mac: cfg.bt_mac.clone(),
             wifi_bssid,
@@ -449,7 +439,9 @@ fn main() -> ExitCode {
             wifi_channel: cfg.channel,
             firmware_version: env!("CARGO_PKG_VERSION").to_string(),
             disconnect_acl_on_bootstrap: cfg.bt_disable_on_iap2,
-            audio_output_ready: Arc::clone(&state.audio_output_ready),
+            audio_output_ready: state.policy.audio_output_ready_handle(),
+            policy: Arc::clone(&state.policy) as Arc<dyn cprx_iap2::bluez::BtTransportPolicy>,
+            peer_cache: Arc::new(session::PairingStoreBtPeerCache::new(Arc::clone(&store))),
         };
         let state_bt = Arc::clone(&state);
         let ctl = spawn_bluez_manager(bt_cfg, Arc::clone(mfi_arc), Arc::clone(&stop), move |ev| {
@@ -466,6 +458,7 @@ fn main() -> ExitCode {
                 }
                 BtStatusEvent::ProfilesReady => {
                     state_bt.try_persist_mfi_cert_cache();
+                    state_bt.try_flush_pending_store();
                     log::emit_boot_stage("bluez_profiles_ready", None);
                 }
                 BtStatusEvent::AdapterPairingWindow { active } => {

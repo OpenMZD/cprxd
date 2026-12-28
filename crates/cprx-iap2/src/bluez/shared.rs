@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Shared BlueZ runtime state, configuration, status events, and RAII concurrency guards.
+//! Shared BlueZ transport state, configuration, status events, and RAII concurrency guards.
 
 use super::disconnect::{AclDisconnectTracker, BtAclDisconnectResult};
 use super::pager::{BtPagerState, RefusedRfcommCache};
-use super::policy::{AdapterPairingTracker, BtHoldState, PagingPause};
-use crate::bt_cache::{format_mac, parse_mac, read_bt_last};
+use super::policy::{AdapterPairingTracker, PagingPause};
+use super::transport::{BtPeerCache, BtTransportPolicy};
+use crate::bt_cache::{format_mac, normalize_mac, parse_mac};
 use crate::control::Iap2Event;
 use crate::rfcomm_runner::RfcommCloseReason;
 use cprx_mfi::MfiProvider;
@@ -64,7 +65,6 @@ pub enum BtStatusEvent {
 pub struct BluezConfig {
     pub hci: String,
     pub alias: String,
-    pub bt_cache_path: PathBuf,
     /// Directory holding standard BlueZ persistent adapter/peer `info` files
     /// (default `/var/lib/bluetooth`). Strictly read-only on the direct-MGMT hot path.
     pub bt_lib_dir: PathBuf,
@@ -81,6 +81,10 @@ pub struct BluezConfig {
     /// `false` = silent pre-wake where BT iAP2 probes `0x4154`/`0x4155` and defers `0x5703`
     /// during an active phone call).
     pub audio_output_ready: Arc<AtomicBool>,
+    /// Authoritative connection/pairing policy queried by the transport layer.
+    pub policy: Arc<dyn BtTransportPolicy>,
+    /// Unified persistent Bluetooth peer cache (`last_bt_mac` + learned RFCOMM channels).
+    pub peer_cache: Arc<dyn BtPeerCache>,
 }
 
 pub(super) type DisconnectReqSlot = Mutex<Option<(Option<String>, bool)>>;
@@ -103,7 +107,7 @@ impl Drop for PageInFlightGuard {
     }
 }
 
-/// Shared state owned jointly by [`super::control::BluezControl`], the D-Bus loop, and workers.
+/// Shared transport state owned jointly by [`super::control::BluezControl`], the D-Bus loop, and workers.
 pub(super) struct BluezShared {
     pub cfg: BluezConfig,
     pub mfi: Arc<dyn MfiProvider>,
@@ -112,7 +116,6 @@ pub(super) struct BluezShared {
     pub bluez_online: AtomicBool,
     pub pause_paging: Mutex<PagingPause>,
     pub last_connected_mac: Mutex<Option<String>>,
-    pub hold: Mutex<BtHoldState>,
     pub disconnect_req: DisconnectReqSlot,
     pub acl_disconnected: Mutex<AclDisconnectTracker>,
     pub adapter_mac_state: Mutex<(String, [u8; 6])>,
@@ -144,7 +147,6 @@ impl BluezShared {
             bluez_online: AtomicBool::new(false),
             pause_paging: Mutex::new(PagingPause::default()),
             last_connected_mac: Mutex::new(None),
-            hold: Mutex::new(BtHoldState::default()),
             disconnect_req: Mutex::new(None),
             acl_disconnected: Mutex::new(AclDisconnectTracker::default()),
             adapter_mac_state: Mutex::new(initial_adapter_mac),
@@ -176,9 +178,10 @@ impl BluezShared {
 
     pub fn resolve_target_mac(&self, explicit: Option<String>) -> Option<String> {
         explicit
-            .filter(|m| parse_mac(m).is_some())
+            .as_deref()
+            .and_then(normalize_mac)
             .or_else(|| self.last_connected_mac.lock().ok().and_then(|g| g.clone()))
-            .or_else(|| read_bt_last(&self.cfg.bt_cache_path))
+            .or_else(|| self.cfg.peer_cache.last_bt_mac())
     }
 
     pub fn is_external_pairing_active(&self, tracker: &Mutex<AdapterPairingTracker>) -> bool {
@@ -196,11 +199,8 @@ impl BluezShared {
                 .lock()
                 .map(|p| p.is_paused(now))
                 .unwrap_or(false)
-            || self
-                .hold
-                .lock()
-                .map(|h| h.is_direct_rfcomm_held(now))
-                .unwrap_or(false)
+            || self.cfg.policy.is_explicit_pairing_active(now)
+            || self.cfg.policy.is_paging_suppressed(now)
     }
 
     #[cfg(target_os = "linux")]
@@ -208,10 +208,6 @@ impl BluezShared {
         self.stop.load(Ordering::Relaxed)
             || self.wifi_carplay_active.load(Ordering::Relaxed)
             || self.active_rfcomm.load(Ordering::Relaxed)
-            || self
-                .hold
-                .lock()
-                .map(|h| h.policy.is_paging_suppressed(Instant::now()))
-                .unwrap_or(false)
+            || self.cfg.policy.is_paging_suppressed(Instant::now())
     }
 }

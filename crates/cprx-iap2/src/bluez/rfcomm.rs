@@ -5,7 +5,7 @@ use super::POST_WIFI_DISCONNECT_WAIT;
 use super::disconnect::disconnect_peer_sync_cached;
 use super::shared::{ActiveRfcommGuard, BluezShared, BtStatusEvent};
 use super::should_persist_bt_last;
-use crate::bt_cache::{is_read_only_fs_err, parse_mac, write_bt_last};
+use crate::bt_cache::parse_mac;
 use crate::control::{Iap2Event, Iap2SessionConfig, Iap2TransportMode};
 use crate::rfcomm_runner::run_rfcomm_session_with_readiness;
 use std::os::unix::io::RawFd;
@@ -19,14 +19,9 @@ use super::DIRECT_RFCOMM_BOOT_TIMEOUT;
 #[cfg(target_os = "linux")]
 use super::pager::PageAttemptOutcome;
 #[cfg(target_os = "linux")]
-use crate::bt_cache::{
-    bt_rfcomm_channels_path, format_mac, read_bt_last, read_bt_rfcomm_channel,
-    remove_bt_rfcomm_channel,
-};
+use crate::bt_cache::format_mac;
 #[cfg(target_os = "linux")]
 use crate::bt_mgmt::DirectRfcommOutcome;
-#[cfg(target_os = "linux")]
-use std::path::Path;
 
 fn build_iap2_session_config(shared: &BluezShared) -> Iap2SessionConfig {
     let cfg = &shared.cfg;
@@ -162,8 +157,7 @@ pub(super) fn spawn_rfcomm_worker(
     });
 
     if should_persist_bt_last(persist_bt_last, &peer_mac_post_spawn)
-        && let Err(e) = write_bt_last(&shared.cfg.bt_cache_path, &peer_mac_post_spawn)
-        && !is_read_only_fs_err(&e)
+        && let Err(e) = shared.cfg.peer_cache.set_last_bt_mac(&peer_mac_post_spawn)
     {
         shared.emit(BtStatusEvent::Error(format!(
             "write bt_last cache failed: {e}"
@@ -172,20 +166,13 @@ pub(super) fn spawn_rfcomm_worker(
 }
 
 #[cfg(target_os = "linux")]
-fn record_refused_direct_channel(
-    shared: &BluezShared,
-    channels_path: &Path,
-    peer_mac: &str,
-    channel: u8,
-) {
+fn record_refused_direct_channel(shared: &BluezShared, peer_mac: &str, channel: u8) {
     if let Ok(mut rc) = shared.refused_rfcomm.lock() {
         rc.record_refused(peer_mac, channel);
     }
-    if let Err(e) = remove_bt_rfcomm_channel(channels_path, peer_mac)
-        && !is_read_only_fs_err(&e)
-    {
+    if let Err(e) = shared.cfg.peer_cache.remove_rfcomm_channel(peer_mac) {
         shared.emit(BtStatusEvent::Error(format!(
-            "remove stale bt-rfcomm-channels entry failed: {e}"
+            "remove stale rfcomm channel entry failed: {e}"
         )));
     }
     shared.emit(BtStatusEvent::DirectRfcomm {
@@ -234,14 +221,13 @@ fn accept_direct_rfcomm_fd(
 /// and dialing `(bt_last, cached_rc_channel)` directly over `AF_BLUETOOTH` `BTPROTO_RFCOMM`.
 #[cfg(target_os = "linux")]
 pub(super) fn run_direct_rfcomm_boot_fast_path(shared: Arc<BluezShared>) {
-    let Some(peer_mac) = read_bt_last(&shared.cfg.bt_cache_path) else {
+    let Some(peer_mac) = shared.cfg.peer_cache.last_bt_mac() else {
         return;
     };
     let Some(peer_bytes) = parse_mac(&peer_mac) else {
         return;
     };
-    let channels_path = bt_rfcomm_channels_path(&shared.cfg.bt_cache_path);
-    let Some(channel) = read_bt_rfcomm_channel(&channels_path, &peer_mac) else {
+    let Some(channel) = shared.cfg.peer_cache.rfcomm_channel(&peer_mac) else {
         return;
     };
     if shared
@@ -315,7 +301,7 @@ pub(super) fn run_direct_rfcomm_boot_fast_path(shared: Arc<BluezShared>) {
             );
         }
         DirectRfcommOutcome::ChannelRefused => {
-            record_refused_direct_channel(&shared, &channels_path, &peer_mac, channel);
+            record_refused_direct_channel(&shared, &peer_mac, channel);
         }
         DirectRfcommOutcome::TimedOut => {
             shared.emit(BtStatusEvent::DirectRfcomm {
@@ -348,8 +334,7 @@ pub(super) fn try_direct_rfcomm_page(
     shared: &Arc<BluezShared>,
     peer_mac: &str,
 ) -> Option<PageAttemptOutcome> {
-    let channels_path = bt_rfcomm_channels_path(&shared.cfg.bt_cache_path);
-    let ch = read_bt_rfcomm_channel(&channels_path, peer_mac)?;
+    let ch = shared.cfg.peer_cache.rfcomm_channel(peer_mac)?;
     if shared
         .refused_rfcomm
         .lock()
@@ -384,7 +369,7 @@ pub(super) fn try_direct_rfcomm_page(
             Some(PageAttemptOutcome::Ok)
         }
         DirectRfcommOutcome::ChannelRefused => {
-            record_refused_direct_channel(shared, &channels_path, peer_mac, ch);
+            record_refused_direct_channel(shared, peer_mac, ch);
             None
         }
         DirectRfcommOutcome::TimedOut => Some(PageAttemptOutcome::OtherError),

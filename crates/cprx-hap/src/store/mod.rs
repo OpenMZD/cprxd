@@ -1,13 +1,25 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Atomic persistent HAP identity and paired-controllers store supporting BOTH:
-//! - Drop-in 151-byte binary `homekit.bin` (`docs/IPC_V1.md` §7.3)
-//! - UTF-8 JSON `homekit.json` / `/tmp/cprxd-bench-keys.json` (`docs/WIRE_SPEC.md` §7.5)
+//! Atomic persistent HAP identity, paired-controllers, and Bluetooth peer metadata store.
+//!
+//! Reads BOTH:
+//! - Unified UTF-8 JSON v1 (`homekit.bin` / `homekit.json` / `/tmp/cprxd-bench-keys.json`)
+//! - Legacy 102 + 49*N-byte binary `homekit.bin` (`docs/IPC_V1.md` §7.3)
+//!
+//! And transparently migrates legacy fragmented BT sidecar files (`bt-controller-map.txt`,
+//! `bt-last.txt`, `bt-rfcomm-channels.txt`) into ONE single atomic persisted file.
 
 mod format;
+mod migrate;
+mod peers;
 #[cfg(test)]
 mod tests;
 
-pub use format::{format_uuid_bytes, from_hex_32, generate_uuid_v4, parse_uuid_bytes, to_hex};
+pub use format::{
+    format_uuid_bytes, from_hex_32, generate_uuid_v4, is_valid_controller_id, normalize_bt_mac,
+    parse_uuid_bytes, to_hex,
+};
+pub use migrate::MigrationReport;
+pub use peers::{BtPeerRecord, ForgetMatchSource, ForgetPeerOutcome};
 
 use crate::HapError;
 use ed25519_dalek::{SigningKey, VerifyingKey};
@@ -15,10 +27,11 @@ use format::{
     PKCS8_V2_ED25519_LEN, ParsedStoreData, parse_homekit_bin, parse_json, serialize_homekit_bin,
     serialize_json,
 };
+use migrate::unlink_legacy_regular_file;
 use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::fs::{self, OpenOptions};
-use std::io::{Read, Write};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
@@ -29,6 +42,8 @@ pub const KEY_FILE_VERSION: u32 = 1;
 pub const DEFAULT_BENCH_KEYS_PATH: &str = "/tmp/cprxd-bench-keys.json";
 pub const MAX_KEY_FILE_BYTES: usize = 64 * 1024;
 pub const MAX_PAIRED_CONTROLLERS: usize = 32;
+pub const MIN_RFCOMM_CHANNEL: u8 = 1;
+pub const MAX_RFCOMM_CHANNEL: u8 = 30;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StoreFormat {
@@ -45,7 +60,8 @@ pub struct PairedController {
 #[derive(Clone, Zeroize, ZeroizeOnDrop)]
 pub(super) struct SecretSeed(pub(super) [u8; 32]);
 
-/// Persistent HAP identity and paired iOS controllers with automatic secret zeroization.
+/// Persistent HAP identity, paired iOS controllers, and Bluetooth peer metadata with
+/// automatic secret zeroization and single-file atomic persistence.
 pub struct PairingStore {
     path: PathBuf,
     format: StoreFormat,
@@ -53,6 +69,12 @@ pub struct PairingStore {
     pub(super) seed: SecretSeed,
     public_key: [u8; 32],
     controllers: Vec<(String, [u8; 32])>,
+    last_bt_mac: Option<String>,
+    bt_peers: Vec<BtPeerRecord>,
+    dirty: bool,
+    migration_pending: bool,
+    pending_legacy_cleanup: Vec<PathBuf>,
+    last_cleanup_removed: usize,
 }
 
 impl fmt::Debug for PairingStore {
@@ -64,6 +86,8 @@ impl fmt::Debug for PairingStore {
             .field("ed25519_seed", &"[REDACTED]")
             .field("ed25519_public_hex", &to_hex(&self.public_key))
             .field("paired_count", &self.controllers.len())
+            .field("bt_peer_count", &self.bt_peers.len())
+            .field("has_last_bt_mac", &self.last_bt_mac.is_some())
             .finish()
     }
 }
@@ -72,6 +96,31 @@ fn default_format_for_path(path: &Path) -> StoreFormat {
     match path.extension().and_then(|e| e.to_str()) {
         Some("bin") => StoreFormat::BinaryHomekitBin,
         _ => StoreFormat::Json,
+    }
+}
+
+fn refuse_non_regular_if_present(path: &Path) -> io::Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if !meta.file_type().is_file() => Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "refusing to write non-regular file or symlink",
+        )),
+        Ok(_) => Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
+/// Returns `true` iff `err` is an `EROFS` read-only filesystem error.
+pub fn is_read_only_fs_error(err: &HapError) -> bool {
+    #[cfg(unix)]
+    {
+        matches!(err, HapError::Io(e) if e.raw_os_error() == Some(libc::EROFS))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = err;
+        false
     }
 }
 
@@ -84,6 +133,12 @@ impl PairingStore {
             seed: parsed.seed,
             public_key: parsed.public_key,
             controllers: parsed.controllers,
+            last_bt_mac: parsed.last_bt_mac,
+            bt_peers: parsed.bt_peers,
+            dirty: false,
+            migration_pending: false,
+            pending_legacy_cleanup: Vec::new(),
+            last_cleanup_removed: 0,
         }
     }
 
@@ -101,7 +156,10 @@ impl PairingStore {
     }
 
     pub fn load_or_init(path: &Path) -> Result<Self, HapError> {
-        match fs::metadata(path) {
+        match fs::symlink_metadata(path) {
+            Ok(meta) if meta.file_type().is_symlink() => Err(HapError::InvalidFormat(
+                "refusing to follow symlink key file".into(),
+            )),
             Ok(_) => match Self::load_existing(path) {
                 Ok(store) => Ok(store),
                 Err(_) => {
@@ -113,7 +171,7 @@ impl PairingStore {
                     Ok(store)
                 }
             },
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
                 let store = Self::generate_fresh(path.to_path_buf())?;
                 store.save()?;
                 Ok(store)
@@ -173,6 +231,12 @@ impl PairingStore {
             seed: secret,
             public_key,
             controllers: Vec::new(),
+            last_bt_mac: None,
+            bt_peers: Vec::new(),
+            dirty: false,
+            migration_pending: false,
+            pending_legacy_cleanup: Vec::new(),
+            last_cleanup_removed: 0,
         })
     }
 
@@ -202,6 +266,10 @@ impl PairingStore {
 
     pub fn paired_count(&self) -> usize {
         self.controllers.len()
+    }
+
+    pub fn has_pending_flush(&self) -> bool {
+        self.dirty || self.migration_pending || !self.pending_legacy_cleanup.is_empty()
     }
 
     /// Returns all paired controller IDs currently in the store.
@@ -244,7 +312,7 @@ impl PairingStore {
             }
             self.controllers.push((id, ltpk));
         }
-        self.save()
+        self.save_and_finalize()
     }
 
     pub fn remove_controller(&mut self, id: &str) -> Result<bool, HapError> {
@@ -252,7 +320,17 @@ impl PairingStore {
         self.controllers
             .retain(|(cid, _)| !cid.eq_ignore_ascii_case(id));
         if self.controllers.len() != before {
-            self.save()?;
+            for peer in &mut self.bt_peers {
+                if peer
+                    .controller_id
+                    .as_deref()
+                    .is_some_and(|cid| cid.eq_ignore_ascii_case(id))
+                {
+                    peer.controller_id = None;
+                }
+            }
+            self.prune_empty_peers();
+            self.save_and_finalize()?;
             return Ok(true);
         }
         Ok(false)
@@ -260,28 +338,81 @@ impl PairingStore {
 
     pub fn clear_controllers(&mut self) -> Result<(), HapError> {
         self.controllers.clear();
-        self.save()
+        self.save_and_finalize()
     }
 
     /// Re-synchronizes in-memory pairing state with disk so an external `ClearAllPairings`
     /// (removing `homekit.bin` on disk) takes effect immediately without restarting `cprxd`
     /// and never resurrects deleted controllers on the next `upsert_controller`.
+    ///
+    /// Preserves unflushed in-memory BT metadata / migration state when early-boot read-only
+    /// storage still holds the unchanged pre-migration file.
     pub fn sync_from_disk(&mut self) {
         if !self.path.exists() {
             self.controllers.clear();
+            self.bt_peers.clear();
+            self.last_bt_mac = None;
+            self.dirty = false;
+            self.migration_pending = false;
+            self.pending_legacy_cleanup.clear();
             return;
         }
         if let Ok(disk) = Self::load_existing(&self.path) {
+            if (self.dirty || self.migration_pending)
+                && disk.device_id == self.device_id
+                && disk.public_key == self.public_key
+                && disk.controllers == self.controllers
+            {
+                return;
+            }
             self.format = disk.format;
             self.device_id = disk.device_id;
             self.seed = disk.seed;
             self.public_key = disk.public_key;
             self.controllers = disk.controllers;
+            self.last_bt_mac = disk.last_bt_mac;
+            self.bt_peers = disk.bt_peers;
+            self.dirty = false;
+            self.migration_pending = false;
+            self.pending_legacy_cleanup.clear();
         }
+    }
+
+    /// Flushes deferred read-only early-boot migration or BT cache mutations once storage becomes
+    /// writable, removing legacy sidecar files ONLY after the unified store write succeeds.
+    /// Returns `Ok(false)` with zero disk I/O when nothing is pending.
+    pub fn try_flush_pending(&mut self) -> Result<bool, HapError> {
+        if !self.has_pending_flush() {
+            return Ok(false);
+        }
+        self.save_and_finalize()?;
+        Ok(true)
+    }
+
+    pub(super) fn save_and_finalize(&mut self) -> Result<(), HapError> {
+        if let Err(e) = self.save() {
+            self.dirty = true;
+            return Err(e);
+        }
+        self.dirty = false;
+        self.migration_pending = false;
+        self.last_cleanup_removed = 0;
+        if !self.pending_legacy_cleanup.is_empty() {
+            let paths = std::mem::take(&mut self.pending_legacy_cleanup);
+            for path in paths {
+                match unlink_legacy_regular_file(&path) {
+                    Ok(true) => self.last_cleanup_removed += 1,
+                    Ok(false) => {}
+                    Err(_) => self.pending_legacy_cleanup.push(path),
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Atomic durable persistence preserving format: serialize -> `.tmp` (`0600`) -> `fsync` -> `rename` -> dir `fsync`.
     pub fn save(&self) -> Result<(), HapError> {
+        refuse_non_regular_if_present(&self.path)?;
         if let Some(parent) = self.path.parent()
             && !parent.as_os_str().is_empty()
         {
@@ -300,19 +431,22 @@ impl PairingStore {
                 &self.seed.0,
                 &self.public_key,
                 &self.controllers,
+                self.last_bt_mac.as_deref(),
+                &self.bt_peers,
             )?,
         };
 
         let mut tmp_os = self.path.as_os_str().to_os_string();
         tmp_os.push(".tmp");
         let tmp_path = PathBuf::from(tmp_os);
+        refuse_non_regular_if_present(&tmp_path)?;
         let _ = fs::remove_file(&tmp_path);
 
         let mut opts = OpenOptions::new();
         opts.write(true).create_new(true);
         #[cfg(unix)]
         opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
-        let write_res = (|| -> std::io::Result<()> {
+        let write_res = (|| -> io::Result<()> {
             let mut f = opts.open(&tmp_path)?;
             f.write_all(&payload)?;
             f.sync_all()?;

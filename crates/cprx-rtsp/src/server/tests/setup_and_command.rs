@@ -2,16 +2,15 @@
 //! Unit tests for RTSP `SETUP` stream metadata/diagnostics and `/command` TimeSync boost triggers.
 
 use super::super::callbacks::RtspCallbacks;
-use super::super::command::{CommandContext, handle_command};
+use super::super::command::{CommandContext, WifiIap2Channel, handle_command};
 use super::super::setup::{SetupContext, handle_setup};
 use super::super::{ActiveSessionControl, WireModesState};
 use super::MockRtspCallbacks;
 use crate::bplist::{self, Plist};
 use crate::rtsp_wire::{RtspRequest, SessionLiveness, SessionStopSignal};
 use crate::timesync::TimeSyncBoostHandle;
-use cprx_iap2::link::LinkStreamParser;
 use std::net::{IpAddr, Ipv4Addr};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Instant;
 
 #[test]
@@ -200,9 +199,7 @@ fn handle_command_and_speech_setup_drive_timesync_boost_and_speech_state() {
     let boost = TimeSyncBoostHandle::new();
     let mut modes = WireModesState::initial();
     let event_tx = None;
-    let wifi_link = Arc::new(Mutex::new(None));
-    let mut parser = LinkStreamParser::default();
-    let mut ctrl = None;
+    let mut wifi_iap2 = WifiIap2Channel::new(None);
 
     // 1) modesChanged speech_entity 0 -> 1 sets speech_active=true AND boosts TimeSync.
     let siri_on = Plist::dict(vec![
@@ -229,9 +226,7 @@ fn handle_command_and_speech_setup_drive_timesync_boost_and_speech_state() {
         modes: &mut modes,
         event_tx: &event_tx,
         timesync_boost: Some(&boost),
-        wifi_iap2_link: &wifi_link,
-        wifi_iap2_parser: &mut parser,
-        wifi_iap2_ctrl: &mut ctrl,
+        wifi_iap2: &mut wifi_iap2,
         mfi: None,
         cb: cb.as_ref(),
     };

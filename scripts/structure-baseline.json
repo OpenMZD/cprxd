@@ -24,19 +24,19 @@
       "max_test_loc": 1403
     },
     "crates/cprxd/src/main.rs": {
-      "max_prod_loc": 798
+      "max_prod_loc": 791
     },
     "crates/cprxd/src/session/continuity.rs": {
-      "max_prod_loc": 636
+      "max_prod_loc": 535
     },
     "crates/cprxd/src/session/mod.rs": {
-      "max_prod_loc": 2117
+      "max_prod_loc": 1713
     },
     "crates/cprxd/src/session/rtsp_callbacks.rs": {
-      "max_prod_loc": 926
+      "max_prod_loc": 920
     },
     "crates/cprxd/src/session/tests.rs": {
-      "max_test_loc": 3598
+      "max_test_loc": 3564
     },
     "crates/cprxd/src/sim.rs": {
       "max_prod_loc": 1658,

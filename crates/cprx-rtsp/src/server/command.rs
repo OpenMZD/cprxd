@@ -13,13 +13,78 @@ use cprx_iap2::link::{Iap2Link, LinkStreamParser};
 use cprx_mfi::MfiProvider;
 use std::sync::{Arc, Mutex};
 
+/// Encapsulated in-session Wi-Fi iAP2 link/parser/control channel state.
+pub(super) struct WifiIap2Channel {
+    link: Arc<Mutex<Option<Iap2Link>>>,
+    parser: LinkStreamParser,
+    ctrl: Option<Iap2ControlSession>,
+}
+
+impl WifiIap2Channel {
+    pub(super) fn new(ctrl: Option<Iap2ControlSession>) -> Self {
+        Self {
+            link: Arc::new(Mutex::new(None)),
+            parser: LinkStreamParser::default(),
+            ctrl,
+        }
+    }
+
+    pub(super) fn shared_link(&self) -> &Arc<Mutex<Option<Iap2Link>>> {
+        &self.link
+    }
+
+    fn handle_message(
+        &mut self,
+        data: &[u8],
+        tx: &ReverseEventSender,
+        mfi: &dyn MfiProvider,
+        cb: &dyn RtspCallbacks,
+    ) {
+        let Some(ctrl) = self.ctrl.as_mut() else {
+            return;
+        };
+        let mut link_guard = self.link.lock().unwrap_or_else(|p| p.into_inner());
+        let link = link_guard.get_or_insert_with(|| Iap2Link::new(0x01));
+
+        // Never echo IAP2_DETECT back in a loop; LinkStreamParser + link.on_item(Detect)
+        // transitions cleanly from Detecting -> SynSent (sending Link SYN once).
+        self.parser.push(data);
+        while let Some(item) = self.parser.next_item() {
+            let (link_tx, csm_opt) = link.on_item(item);
+            for raw in link_tx {
+                if !tx.send_iap2_message(&raw) {
+                    cb.on_log_warn("WIFI_IAP2_TX_DROP: reverse event channel closed (link)");
+                }
+            }
+            if let Some(csm_bytes) = csm_opt {
+                match ctrl.handle_message(&csm_bytes, mfi) {
+                    Ok((replies, events)) => {
+                        for r in replies {
+                            let framed = link.send_control_payload(&r);
+                            if !tx.send_iap2_message(&framed) {
+                                cb.on_log_warn(
+                                    "WIFI_IAP2_TX_DROP: reverse event channel closed (csm)",
+                                );
+                            }
+                        }
+                        for ev in events {
+                            cb.on_wifi_iap2_event(ev);
+                        }
+                    }
+                    Err(e) => {
+                        cb.on_log_warn(&format!("WIFI_IAP2_CSM_ERR: {e}"));
+                    }
+                }
+            }
+        }
+    }
+}
+
 pub(super) struct CommandContext<'a> {
     pub(super) modes: &'a mut WireModesState,
     pub(super) event_tx: &'a Option<ReverseEventSender>,
     pub(super) timesync_boost: Option<&'a TimeSyncBoostHandle>,
-    pub(super) wifi_iap2_link: &'a Arc<Mutex<Option<Iap2Link>>>,
-    pub(super) wifi_iap2_parser: &'a mut LinkStreamParser,
-    pub(super) wifi_iap2_ctrl: &'a mut Option<Iap2ControlSession>,
+    pub(super) wifi_iap2: &'a mut WifiIap2Channel,
     pub(super) mfi: Option<&'a dyn MfiProvider>,
     pub(super) cb: &'a dyn RtspCallbacks,
 }
@@ -84,49 +149,12 @@ fn handle_request_ui(ctx: &CommandContext<'_>) {
 }
 
 fn handle_wifi_iap2_message(params: Option<&Plist>, ctx: &mut CommandContext<'_>) {
-    let (Some(data), Some(tx), Some(ctrl), Some(mfi_prov)) = (
+    if let (Some(data), Some(tx), Some(mfi_prov)) = (
         params.and_then(|p| p.get("data")).and_then(Plist::as_data),
         ctx.event_tx.as_ref(),
-        ctx.wifi_iap2_ctrl.as_mut(),
         ctx.mfi,
-    ) else {
-        return;
-    };
-
-    let mut link_guard = ctx.wifi_iap2_link.lock().unwrap_or_else(|p| p.into_inner());
-    let link = link_guard.get_or_insert_with(|| Iap2Link::new(0x01));
-
-    // Never echo IAP2_DETECT back in a loop; LinkStreamParser + link.on_item(Detect)
-    // transitions cleanly from Detecting -> SynSent (sending Link SYN once).
-    ctx.wifi_iap2_parser.push(data);
-    while let Some(item) = ctx.wifi_iap2_parser.next_item() {
-        let (link_tx, csm_opt) = link.on_item(item);
-        for raw in link_tx {
-            if !tx.send_iap2_message(&raw) {
-                ctx.cb
-                    .on_log_warn("WIFI_IAP2_TX_DROP: reverse event channel closed (link)");
-            }
-        }
-        if let Some(csm_bytes) = csm_opt {
-            match ctrl.handle_message(&csm_bytes, mfi_prov) {
-                Ok((replies, events)) => {
-                    for r in replies {
-                        let framed = link.send_control_payload(&r);
-                        if !tx.send_iap2_message(&framed) {
-                            ctx.cb.on_log_warn(
-                                "WIFI_IAP2_TX_DROP: reverse event channel closed (csm)",
-                            );
-                        }
-                    }
-                    for ev in events {
-                        ctx.cb.on_wifi_iap2_event(ev);
-                    }
-                }
-                Err(e) => {
-                    ctx.cb.on_log_warn(&format!("WIFI_IAP2_CSM_ERR: {e}"));
-                }
-            }
-        }
+    ) {
+        ctx.wifi_iap2.handle_message(data, tx, mfi_prov, ctx.cb);
     }
 }
 

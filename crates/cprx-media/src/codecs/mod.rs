@@ -5,15 +5,15 @@
 mod downlink;
 mod pcm;
 mod resample;
+mod uplink;
 
 #[cfg(test)]
 mod tests;
 
-pub use downlink::{
-    DownlinkDecoder, OPUS_NATIVE_DECODE_RATE_HZ, UplinkEncoder, extract_rfc3640_aac_hbr_aus,
-};
+pub use downlink::{DownlinkDecoder, OPUS_NATIVE_DECODE_RATE_HZ, extract_rfc3640_aac_hbr_aus};
 pub use pcm::{decode_l16_be_to_i16, encode_i16_to_l16_be};
 pub use resample::{Stereo48kResampler, downsample_48k_to_mono};
+pub use uplink::UplinkEncoder;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AudioCodecKind {

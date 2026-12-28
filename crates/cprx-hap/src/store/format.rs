@@ -1,7 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Serialization, parsing, UUID, and hex helpers for `homekit.bin` and `homekit.json`.
+//! Serialization, parsing, UUID, Bluetooth MAC, and hex helpers for unified `PairingStore`
+//! JSON and legacy binary `homekit.bin`.
 
-use super::{KEY_FILE_VERSION, MAX_PAIRED_CONTROLLERS, PairedController, SecretSeed, StoreFormat};
+use super::{
+    BtPeerRecord, KEY_FILE_VERSION, MAX_PAIRED_CONTROLLERS, MAX_RFCOMM_CHANNEL, MIN_RFCOMM_CHANNEL,
+    PairedController, SecretSeed, StoreFormat,
+};
 use crate::HapError;
 use ed25519_dalek::SigningKey;
 use serde::{Deserialize, Serialize};
@@ -21,6 +25,10 @@ struct KeyFileDisk {
     ed25519_public_hex: String,
     #[serde(default)]
     paired_controllers: Vec<PairedController>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    last_bt_mac: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    bt_peers: Vec<BtPeerRecord>,
 }
 
 pub(super) struct ParsedStoreData {
@@ -29,12 +37,95 @@ pub(super) struct ParsedStoreData {
     pub seed: SecretSeed,
     pub public_key: [u8; 32],
     pub controllers: Vec<(String, [u8; 32])>,
+    pub last_bt_mac: Option<String>,
+    pub bt_peers: Vec<BtPeerRecord>,
 }
 
 fn copy_array<const N: usize>(slice: &[u8]) -> Result<[u8; N], HapError> {
     slice
         .try_into()
         .map_err(|_| HapError::InvalidFormat(format!("expected {N}-byte slice")))
+}
+
+pub fn is_valid_controller_id(cid: &str) -> bool {
+    !cid.is_empty() && cid.len() <= 128 && cid.bytes().all(|b| b.is_ascii_graphic())
+}
+
+/// Validates and normalizes `"aa:bb:cc:dd:ee:ff"` into canonical uppercase `"AA:BB:CC:DD:EE:FF"`.
+pub fn normalize_bt_mac(s: &str) -> Option<String> {
+    let trimmed = s.trim();
+    let mut bytes = [0u8; 6];
+    let mut count = 0usize;
+    for part in trimmed.split(':') {
+        if count >= 6 || part.len() != 2 {
+            return None;
+        }
+        bytes[count] = u8::from_str_radix(part, 16).ok()?;
+        count += 1;
+    }
+    if count != 6 {
+        return None;
+    }
+    Some(format!(
+        "{:02X}:{:02X}:{:02X}:{:02X}:{:02X}:{:02X}",
+        bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5]
+    ))
+}
+
+fn sanitize_bt_peers(raw_peers: Vec<BtPeerRecord>) -> Vec<BtPeerRecord> {
+    let mut peers: Vec<BtPeerRecord> = Vec::new();
+    for raw in raw_peers {
+        let Some(bt_mac) = normalize_bt_mac(&raw.bt_mac) else {
+            continue;
+        };
+        let controller_id = raw
+            .controller_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|cid| is_valid_controller_id(cid))
+            .map(ToOwned::to_owned);
+        let rfcomm_channel = raw
+            .rfcomm_channel
+            .filter(|ch| (MIN_RFCOMM_CHANNEL..=MAX_RFCOMM_CHANNEL).contains(ch));
+        let last_used_seq = raw.last_used_seq;
+        if controller_id.is_none() && rfcomm_channel.is_none() && last_used_seq.is_none() {
+            continue;
+        }
+        if let Some(ref cid) = controller_id {
+            for existing in &mut peers {
+                if existing
+                    .controller_id
+                    .as_deref()
+                    .is_some_and(|c| c.eq_ignore_ascii_case(cid))
+                {
+                    existing.controller_id = None;
+                }
+            }
+        }
+        if let Some(existing) = peers.iter_mut().find(|p| p.bt_mac == bt_mac) {
+            if controller_id.is_some() {
+                existing.controller_id = controller_id;
+            }
+            if rfcomm_channel.is_some() {
+                existing.rfcomm_channel = rfcomm_channel;
+            }
+            if let Some(seq) = last_used_seq {
+                existing.last_used_seq = Some(existing.last_used_seq.map_or(seq, |v| v.max(seq)));
+            }
+        } else if peers.len() < MAX_PAIRED_CONTROLLERS {
+            peers.push(BtPeerRecord {
+                bt_mac,
+                controller_id,
+                rfcomm_channel,
+                last_used_seq,
+            });
+        }
+    }
+    peers.retain(|p| {
+        p.controller_id.is_some() || p.rfcomm_channel.is_some() || p.last_used_seq.is_some()
+    });
+    peers.sort_by(|a, b| a.bt_mac.cmp(&b.bt_mac));
+    peers
 }
 
 pub(super) fn parse_json(raw: &[u8]) -> Result<ParsedStoreData, HapError> {
@@ -75,6 +166,9 @@ pub(super) fn parse_json(raw: &[u8]) -> Result<ParsedStoreData, HapError> {
         controllers.push((c.id, pk));
     }
 
+    let last_bt_mac = disk.last_bt_mac.as_deref().and_then(normalize_bt_mac);
+    let bt_peers = sanitize_bt_peers(disk.bt_peers);
+
     let secret = SecretSeed(seed_bytes);
     seed_bytes.zeroize();
 
@@ -84,10 +178,12 @@ pub(super) fn parse_json(raw: &[u8]) -> Result<ParsedStoreData, HapError> {
         seed: secret,
         public_key: derived_pub,
         controllers,
+        last_bt_mac,
+        bt_peers,
     })
 }
 
-/// Parses exact `102 + 49 * N`-byte binary `homekit.bin` (`docs/IPC_V1.md` §7.3).
+/// Parses exact `102 + 49 * N`-byte legacy binary `homekit.bin` (`docs/IPC_V1.md` §7.3).
 pub(super) fn parse_homekit_bin(raw: &[u8]) -> Result<ParsedStoreData, HapError> {
     if raw.len() < 102 {
         return Err(HapError::InvalidFormat(format!(
@@ -159,6 +255,8 @@ pub(super) fn parse_homekit_bin(raw: &[u8]) -> Result<ParsedStoreData, HapError>
         seed: secret,
         public_key: derived_pub,
         controllers,
+        last_bt_mac: None,
+        bt_peers: Vec::new(),
     })
 }
 
@@ -198,6 +296,8 @@ pub(super) fn serialize_json(
     seed: &[u8; 32],
     public_key: &[u8; 32],
     controllers: &[(String, [u8; 32])],
+    last_bt_mac: Option<&str>,
+    bt_peers: &[BtPeerRecord],
 ) -> Result<Vec<u8>, HapError> {
     let mut disk = KeyFileDisk {
         version: KEY_FILE_VERSION,
@@ -211,6 +311,8 @@ pub(super) fn serialize_json(
                 ltpk_hex: to_hex(pk),
             })
             .collect(),
+        last_bt_mac: last_bt_mac.map(ToOwned::to_owned),
+        bt_peers: bt_peers.to_vec(),
     };
     let encoded = serde_json::to_string_pretty(&disk)
         .map_err(|e| HapError::InvalidFormat(format!("serialize key JSON: {e}")));

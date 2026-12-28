@@ -1,14 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Typed adapter pairing-window (`AdapterPairingState`) and paging-pause (`PagingPause`) machines.
 
-use super::hold::BtHoldPolicy;
-use crate::bt_cache::parse_mac;
+use crate::bt_cache::normalize_mac;
 use std::time::{Duration, Instant};
-
-fn normalize_valid_mac(mac: Option<&str>) -> Option<String> {
-    mac.map(str::to_ascii_uppercase)
-        .filter(|m| parse_mac(m).is_some())
-}
 
 /// Typed state machine for external BlueZ `Adapter1.Discoverable` / `Pairable` pairing windows.
 ///
@@ -138,7 +132,7 @@ impl PagingPause {
     /// reconnects). Extends monotonically if the same peer re-enters handoff.
     pub fn pause_for_post_creds(&mut self, peer_mac: Option<&str>, now: Instant, dur: Duration) {
         let next_until = now + dur;
-        match normalize_valid_mac(peer_mac) {
+        match peer_mac.and_then(normalize_mac) {
             Some(mac) => match self {
                 Self::PostCredsHandoff {
                     until,
@@ -207,68 +201,5 @@ impl PagingPause {
         }
         *self = Self::Active;
         true
-    }
-}
-
-/// Single-lock Bluetooth hold and explicit pairing-window state.
-///
-/// Pairs `explicit_pairing_until` (cleared ONLY by explicit control transitions or expiry,
-/// never by incidental `Device1.Connected` / `Profile1.NewConnection` signals) with
-/// [`BtHoldPolicy`] under one mutex so there is no lock-ordering or TOCTOU split between them.
-#[derive(Debug, Default, Clone, PartialEq, Eq)]
-pub struct BtHoldState {
-    pub explicit_pairing_until: Option<Instant>,
-    pub policy: BtHoldPolicy,
-}
-
-impl BtHoldState {
-    pub fn is_explicit_pairing_active(&self, now: Instant) -> bool {
-        self.explicit_pairing_until.is_some_and(|until| now < until)
-    }
-
-    pub fn is_direct_rfcomm_held(&self, now: Instant) -> bool {
-        self.is_explicit_pairing_active(now) || self.policy.is_paging_suppressed(now)
-    }
-
-    pub fn enter_pairing_mode(&mut self, displaced_mac: Option<&str>, now: Instant, dur: Duration) {
-        self.explicit_pairing_until = Some(now + dur);
-        self.policy.arm_pairing(displaced_mac, now, dur);
-    }
-
-    /// Clears explicit pairing mode and the bounded pairing hold, returning whether an
-    /// underlying indefinite `UserDisconnected` hold remains active.
-    pub fn exit_pairing_mode(&mut self) -> bool {
-        self.explicit_pairing_until = None;
-        self.policy.clear_pairing();
-        self.policy.is_user_disconnected()
-    }
-
-    pub fn resume_connect(&mut self, target_mac: Option<&str>, now: Instant, target_dur: Duration) {
-        self.explicit_pairing_until = None;
-        if let Some(target) = target_mac {
-            self.policy.arm_connect_target(target, now, target_dur);
-        } else {
-            self.policy.clear();
-        }
-    }
-
-    pub fn clear_for_handoff(
-        &mut self,
-        peer_mac: Option<&str>,
-        now: Instant,
-        target_dur: Duration,
-    ) {
-        self.explicit_pairing_until = None;
-        self.policy.clear_for_handoff(peer_mac, now, target_dur);
-    }
-
-    pub fn clear(&mut self) {
-        self.explicit_pairing_until = None;
-        self.policy.clear();
-    }
-
-    pub fn clear_all_pairings(&mut self) {
-        self.explicit_pairing_until = None;
-        self.policy.clear_all_pairings();
     }
 }

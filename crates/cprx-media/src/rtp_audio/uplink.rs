@@ -5,6 +5,7 @@ use super::wire::{RtpPacketHeader, encrypt_rtp_packet, mono_ms};
 use super::{
     AEC_ACTIVATE_RETRY_POLL, AEC_ACTIVATE_RETRY_WINDOW, AUDIO_RX_ERR_LOG_INTERVAL,
     AudioRxErrLimiter, L16_MAX_UPLINK_FRAMES, MIC_MAX_FRAME_AGE_MS, RtpAudioEvent,
+    RtpAudioStreamConfig, RtpStreamShared, should_enable_telephony_aec,
 };
 use crate::aec::{AecRefConsumerGuard, AecRefRing, TelephonyAec};
 use crate::codecs::{AudioCodecKind, AudioFormatSpec, UplinkEncoder, downsample_48k_to_mono};
@@ -16,16 +17,16 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
-pub(super) struct UplinkMicParams {
-    pub(super) cloned_sock: Option<UdpSocket>,
-    pub(super) spec: AudioFormatSpec,
-    pub(super) spf: u32,
-    pub(super) tx_key: [u8; 32],
-    pub(super) peer_addr: SocketAddr,
-    pub(super) alsa_dev: String,
-    pub(super) mic_tx_sndbuf: u32,
-    pub(super) aec_ref: Option<Arc<AecRefRing>>,
-    pub(super) stop: Arc<AtomicBool>,
+pub(super) struct UplinkMicWorker {
+    cloned_sock: Option<UdpSocket>,
+    spec: AudioFormatSpec,
+    spf: u32,
+    tx_key: [u8; 32],
+    peer_addr: SocketAddr,
+    alsa_dev: String,
+    mic_tx_sndbuf: u32,
+    aec_ref: Option<Arc<AecRefRing>>,
+    shared: Arc<RtpStreamShared>,
 }
 
 pub(super) fn try_activate_aec_with_retry(
@@ -290,119 +291,149 @@ impl UplinkTxState {
     }
 }
 
-pub(super) fn run_uplink_mic_tx(params: UplinkMicParams, on_event: &dyn Fn(RtpAudioEvent)) {
-    let Some(sock) = prepare_uplink_socket(
-        params.cloned_sock,
-        params.peer_addr,
-        params.mic_tx_sndbuf,
-        on_event,
-    ) else {
-        return;
-    };
-
-    let Ok(encoder) = UplinkEncoder::new(params.spec, params.spf) else {
-        on_event(RtpAudioEvent::Error("mic tx encoder init failed".into()));
-        return;
-    };
-
-    // Activate pure-Rust telephony AEC ONLY when `audioType == "telephony"` and enabled.
-    // Declared BEFORE `cap_src` so on thread exit `cap_src` closes ALSA capture FIRST and
-    // `AecRefConsumerGuard` releases SECOND; `try_activate_aec_with_retry` handles back-to-back
-    // telephony stream handovers without blocking uncontended starts (0 ms when free).
-    let mut aec_ref = params.aec_ref;
-    let mut aec_state = aec_ref.as_ref().and_then(|ring| {
-        let guard = try_activate_aec_with_retry(ring, &params.stop, AEC_ACTIVATE_RETRY_WINDOW)?;
-        Some(ActiveTelephonyAec::new(
-            ring,
-            guard,
-            params.spec.sample_rate,
-        ))
-    });
-    if aec_state.is_some() {
-        aec_ref = None;
-    }
-    if params.stop.load(Ordering::Relaxed) {
-        return;
-    }
-
-    let mut cap_src = CaptureSource::open(&params.alsa_dev, on_event);
-    let target_pkt_frames: usize = match params.spec.codec {
-        AudioCodecKind::Opus => {
-            if params.spf > 0 {
-                (params.spf as usize).clamp(160, 960)
-            } else {
-                (params.spec.sample_rate / 50) as usize
-            }
-        }
-        _ => L16_MAX_UPLINK_FRAMES.min((params.spec.sample_rate / 50).max(160) as usize),
-    };
-
-    let mut raw_cap = vec![0i16; 480 * 2];
-    let mut mono_acc: Vec<i16> = Vec::with_capacity(target_pkt_frames * 2 + 512);
-    let mut acc_started_ms: Option<u64> = None;
-    let mut tx = UplinkTxState {
-        sock,
-        spec: params.spec,
-        tx_key: params.tx_key,
-        peer_addr: params.peer_addr,
-        target_pkt_frames,
-        encoder,
-        encoded: Vec::with_capacity(1024),
-        rtp_wire: Vec::with_capacity(1100),
-        seq: 0,
-        rtp_ts: 0,
-        nonce_ctr: 0,
-        first_pkt: true,
-        tx_err_lim: AudioRxErrLimiter::new(AUDIO_RX_ERR_LOG_INTERVAL),
-    };
-
-    while !params.stop.load(Ordering::Relaxed) {
-        let now_ms = mono_ms();
-        let cap_ch = cap_src.read_chunk(&mut raw_cap, on_event);
-        if acc_started_ms.is_none() {
-            acc_started_ms = Some(now_ms);
-        }
-        // Lazy capture-loop retry: even if a prior `cprx-mic-tx` took >60 ms to exit ALSA,
-        // claim `AecRefRing` as soon as it frees instead of staying stuck `aec=off` for the call.
-        if aec_state.is_none()
-            && let Some(ref ring) = aec_ref
-            && let Some(guard) = ring.try_activate()
+impl UplinkMicWorker {
+    pub(super) fn spawn<FEvent>(
+        cfg: &RtpAudioStreamConfig,
+        spec: AudioFormatSpec,
+        tx_key: [u8; 32],
+        cloned_sock: Option<UdpSocket>,
+        peer_addr: SocketAddr,
+        shared: Arc<RtpStreamShared>,
+        event_cb: Arc<FEvent>,
+    ) where
+        FEvent: Fn(RtpAudioEvent) + Send + Sync + 'static,
+    {
+        let aec_ref = should_enable_telephony_aec(cfg.telephony_aec, &cfg.audio_type)
+            .then(|| shared.mixer.aec_ref_ring());
+        let worker = Self {
+            cloned_sock,
+            spec,
+            spf: cfg.spf,
+            tx_key,
+            peer_addr,
+            alsa_dev: cfg.alsa_dev.clone(),
+            mic_tx_sndbuf: cfg.mic_tx_sndbuf,
+            aec_ref,
+            shared,
+        };
+        let thread_cb = Arc::clone(&event_cb);
+        if let Err(e) = thread::Builder::new()
+            .name("cprx-mic-tx".into())
+            .spawn(move || worker.run(&*thread_cb))
         {
-            aec_state = Some(ActiveTelephonyAec::new(
-                ring,
-                guard,
-                params.spec.sample_rate,
-            ));
-            aec_ref = None;
-            if !tx.first_pkt {
-                on_event(RtpAudioEvent::Life {
-                    tag: "CARPLAY_MIC_AEC_ACTIVE",
-                    detail: format!(
-                        "codec={:?} rate={} late=true",
-                        params.spec.codec, params.spec.sample_rate
-                    ),
-                });
-            }
+            event_cb(RtpAudioEvent::Error(format!(
+                "CARPLAY_MIC_TX_ERR: failed to spawn cprx-mic-tx thread: {e}"
+            )));
         }
-        if let Some(ref mut active) = aec_state {
-            let n_frames =
-                (raw_cap.len() / usize::from(cap_ch.clamp(1, 2))).min(active.ref_48k.len());
-            active.ring.pop_48k_frame(&mut active.ref_48k[..n_frames]);
-            active.aec.process_48k_interleaved(
-                &raw_cap,
-                cap_ch,
-                &active.ref_48k[..n_frames],
-                &mut mono_acc,
-            );
-        } else {
-            downsample_48k_to_mono(&raw_cap, cap_ch, params.spec.sample_rate, &mut mono_acc);
+    }
+
+    fn run(mut self, on_event: &dyn Fn(RtpAudioEvent)) {
+        let Some(sock) = prepare_uplink_socket(
+            self.cloned_sock.take(),
+            self.peer_addr,
+            self.mic_tx_sndbuf,
+            on_event,
+        ) else {
+            return;
+        };
+
+        let Ok(encoder) = UplinkEncoder::new(self.spec, self.spf) else {
+            on_event(RtpAudioEvent::Error("mic tx encoder init failed".into()));
+            return;
+        };
+
+        // Activate pure-Rust telephony AEC ONLY when `audioType == "telephony"` and enabled.
+        // Declared BEFORE `cap_src` so on thread exit `cap_src` closes ALSA capture FIRST and
+        // `AecRefConsumerGuard` releases SECOND; `try_activate_aec_with_retry` handles back-to-back
+        // telephony stream handovers without blocking uncontended starts (0 ms when free).
+        let mut aec_ref = self.aec_ref.take();
+        let mut aec_state = aec_ref.as_ref().and_then(|ring| {
+            let guard =
+                try_activate_aec_with_retry(ring, &self.shared.stop, AEC_ACTIVATE_RETRY_WINDOW)?;
+            Some(ActiveTelephonyAec::new(ring, guard, self.spec.sample_rate))
+        });
+        if aec_state.is_some() {
+            aec_ref = None;
+        }
+        if self.shared.stop.load(Ordering::Relaxed) {
+            return;
         }
 
-        tx.flush_ready_frames(
-            &mut mono_acc,
-            &mut acc_started_ms,
-            aec_state.is_some(),
-            on_event,
-        );
+        let mut cap_src = CaptureSource::open(&self.alsa_dev, on_event);
+        let target_pkt_frames: usize = match self.spec.codec {
+            AudioCodecKind::Opus => {
+                if self.spf > 0 {
+                    (self.spf as usize).clamp(160, 960)
+                } else {
+                    (self.spec.sample_rate / 50) as usize
+                }
+            }
+            _ => L16_MAX_UPLINK_FRAMES.min((self.spec.sample_rate / 50).max(160) as usize),
+        };
+
+        let mut raw_cap = vec![0i16; 480 * 2];
+        let mut mono_acc: Vec<i16> = Vec::with_capacity(target_pkt_frames * 2 + 512);
+        let mut acc_started_ms: Option<u64> = None;
+        let mut tx = UplinkTxState {
+            sock,
+            spec: self.spec,
+            tx_key: self.tx_key,
+            peer_addr: self.peer_addr,
+            target_pkt_frames,
+            encoder,
+            encoded: Vec::with_capacity(1024),
+            rtp_wire: Vec::with_capacity(1100),
+            seq: 0,
+            rtp_ts: 0,
+            nonce_ctr: 0,
+            first_pkt: true,
+            tx_err_lim: AudioRxErrLimiter::new(AUDIO_RX_ERR_LOG_INTERVAL),
+        };
+
+        while !self.shared.stop.load(Ordering::Relaxed) {
+            let now_ms = mono_ms();
+            let cap_ch = cap_src.read_chunk(&mut raw_cap, on_event);
+            if acc_started_ms.is_none() {
+                acc_started_ms = Some(now_ms);
+            }
+            // Lazy capture-loop retry: even if a prior `cprx-mic-tx` took >60 ms to exit ALSA,
+            // claim `AecRefRing` as soon as it frees instead of staying stuck `aec=off` for the call.
+            if aec_state.is_none()
+                && let Some(ref ring) = aec_ref
+                && let Some(guard) = ring.try_activate()
+            {
+                aec_state = Some(ActiveTelephonyAec::new(ring, guard, self.spec.sample_rate));
+                aec_ref = None;
+                if !tx.first_pkt {
+                    on_event(RtpAudioEvent::Life {
+                        tag: "CARPLAY_MIC_AEC_ACTIVE",
+                        detail: format!(
+                            "codec={:?} rate={} late=true",
+                            self.spec.codec, self.spec.sample_rate
+                        ),
+                    });
+                }
+            }
+            if let Some(ref mut active) = aec_state {
+                let n_frames =
+                    (raw_cap.len() / usize::from(cap_ch.clamp(1, 2))).min(active.ref_48k.len());
+                active.ring.pop_48k_frame(&mut active.ref_48k[..n_frames]);
+                active.aec.process_48k_interleaved(
+                    &raw_cap,
+                    cap_ch,
+                    &active.ref_48k[..n_frames],
+                    &mut mono_acc,
+                );
+            } else {
+                downsample_48k_to_mono(&raw_cap, cap_ch, self.spec.sample_rate, &mut mono_acc);
+            }
+
+            tx.flush_ready_frames(
+                &mut mono_acc,
+                &mut acc_started_ms,
+                aec_state.is_some(),
+                on_event,
+            );
+        }
     }
 }

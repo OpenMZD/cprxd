@@ -415,7 +415,6 @@ fn spawn_rfcomm_worker_sends_iap2_detect_before_acl_connected_callback_finishes(
     let cfg = dbus_impl::BluezConfig {
         hci: "hci0".into(),
         alias: "cprxd-test".into(),
-        bt_cache_path: bt_cache_path.clone(),
         bt_lib_dir: PathBuf::from("/nonexistent"),
         explicit_bt_mac: Some("02:11:22:33:44:56".into()),
         wifi_bssid: [0x02, 0x11, 0x22, 0x33, 0x44, 0x55],
@@ -425,6 +424,8 @@ fn spawn_rfcomm_worker_sends_iap2_detect_before_acl_connected_callback_finishes(
         firmware_version: "0.1.0".into(),
         disconnect_acl_on_bootstrap: true,
         audio_output_ready: Arc::new(AtomicBool::new(true)),
+        policy: Arc::new(AllowAllBtPolicy),
+        peer_cache: Arc::new(LegacyFileBtPeerCache::new(bt_cache_path.clone())),
     };
     let mfi: Arc<dyn cprx_mfi::MfiProvider> = Arc::new(cprx_mfi::MockMfiProvider::new(
         vec![0x30; 128],

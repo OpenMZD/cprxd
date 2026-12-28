@@ -2,6 +2,16 @@
 
 All notable changes to `cprxd` are documented in this file.
 
+## [0.4.4] - 2026-12-28
+
+### Changed
+- **Unified connection policy & single-file pairing store (`cprx-hap`, `cprx-iap2`, `cprxd`):** Consolidated reconnect suppression, pairing-window, call-hijack deferral, and radio-coexistence policy under a single-lock `ConnectionPolicy` / `BtTransportPolicy`, and unified pairing keys and Bluetooth peer state into an atomic `0600` `O_NOFOLLOW` `PairingStore` with SHA-256 disk-change fingerprinting and read-only deferral.
+- **Modular workspace architecture & zero-exemption structural CI gate:** Decomposed all 7 workspace crates into focused domain modules with typed state machines (`RtspSessionPhase`, `AdapterPairingState`, `PagingPause`, `SimActivePeer`), owning session sub-controllers, consolidated `SessionTimers` and synchronous `HidPulseQueue` resets, unified local/CI ARMv7 build & layer tooling (`scripts/build-armhf.sh`, `scripts/check-ci-local.sh`), and permanent zero-exemption structural complexity enforcement (`scripts/check-structure.sh`).
+- **Pinned sidecar service hook (`scripts/cprxd-hook.env`):** Updated the immutable service-hook pin and SHA-256 for reproducible ARMv7 layer builds.
+
+### Fixed
+- **Multi-phone policy & shutdown hardening (`cprx-iap2`, `cprx-hid`, `cprxd`):** Guaranteed final `RadioPriority(false)` flushing on shutdown, guarded `SessionTimers` and `HidPulseQueue` against stale-generation races, preserved active pairing windows across user disconnect and incidental peer signals, isolated multi-phone `DisconnectSession` / `ForgetDevice` state even on read-only storage, deferred screen worker allocations and cadence tracking until post-`accept()`, and eliminated an `active_rfcomm` release assertion race in `cprx-iap2` tests.
+
 ## [0.4.3] - 2026-12-27
 
 ### Fixed

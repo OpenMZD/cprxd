@@ -678,8 +678,14 @@ impl SharedRuntimeState {
         self.hid_first_knob.store(false, Ordering::Release);
     }
 
-    /// Flags `hid_session_reset` and immediately wakes the HID bridge thread via `eventfd`/pipe.
+    /// Synchronously cancels queued/in-flight synthetic HID pulses, flags `hid_session_reset` for
+    /// worker-local touch/knob state, and immediately wakes the HID bridge thread via `eventfd`/pipe.
     pub fn mark_hid_session_reset(&self) {
+        // Reset the pulse queue synchronously at the session boundary BEFORE setting
+        // `hid_session_reset` so (a) stale pulses from the prior session cannot fire before the
+        // worker wakes and (b) pulses enqueued for a newly connected session are never wiped by a
+        // delayed worker-side reset.
+        self.hid_pulses.reset();
         self.hid_session_reset.store(true, Ordering::Release);
         if let Some(ref w) = self.hid_wake {
             w.signal();

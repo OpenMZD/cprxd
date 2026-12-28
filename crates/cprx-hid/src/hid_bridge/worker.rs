@@ -74,9 +74,11 @@ impl<S: HidOutputSink> HidWorker<S> {
             w.drain();
         }
         if self.sink.take_session_reset() {
+            // Reset strictly worker-local touch and knob trackers. Callers reset `HidPulseQueue`
+            // synchronously at the session boundary before flagging `session_reset` so a delayed
+            // worker wake never wipes valid pulses already enqueued for the new session.
             self.touch.reset();
             self.knob.reset();
-            self.pulses.reset();
         }
     }
 

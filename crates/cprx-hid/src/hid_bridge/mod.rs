@@ -137,7 +137,8 @@ pub trait HidOutputSink: Send + 'static {
     ) -> bool {
         false
     }
-    /// Returns true if the session was reset since last check (resets touch, knob, and pulse state).
+    /// Returns true if the session was reset since last check (resets worker-local touch and knob
+    /// state; callers reset [`crate::pulse::HidPulseQueue`] synchronously at the reset boundary).
     fn take_session_reset(&self) -> bool;
     /// Called when an incoming HID datagram fails UTF-8 or grammar/bounds validation.
     fn on_parse_error(&self, _raw: &[u8]) {}

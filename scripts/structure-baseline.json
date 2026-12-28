@@ -30,7 +30,7 @@
       "max_prod_loc": 646
     },
     "crates/cprxd/src/session/mod.rs": {
-      "max_prod_loc": 2109
+      "max_prod_loc": 2115
     },
     "crates/cprxd/src/session/rtsp_callbacks.rs": {
       "max_prod_loc": 926

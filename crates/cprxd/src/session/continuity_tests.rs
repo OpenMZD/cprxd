@@ -375,3 +375,98 @@ fn stale_generation_timer_arms_cannot_clobber_newer_coex_watchdog_or_iap2_defer(
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn mark_hid_session_reset_cancels_prior_pulses_synchronously_and_keeps_post_reset_pulses() {
+    use cprx_hid::descriptors::HID_MEDIA_UUID;
+    use cprx_hid::pulse::HidPulseSpec;
+
+    let dir = std::env::temp_dir().join(format!(
+        "cprx-hrst-{}-{}",
+        std::process::id(),
+        log::mono_us()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let mut cfg = EnvConfig::from_env();
+    cfg.homekit_path = dir.join("homekit.bin");
+    cfg.bt_cache_path = dir.join("bt-last.txt");
+    let store = Arc::new(Mutex::new(
+        PairingStore::generate_fresh(cfg.homekit_path.clone()).unwrap(),
+    ));
+    let stop = Arc::new(AtomicBool::new(false));
+    let st = SharedRuntimeState::new(
+        cfg,
+        Arc::clone(&stop),
+        "02:11:22:33:44:63".into(),
+        [2, 0x11, 0x22, 0x33, 0x44, 0x63],
+        "02:11:22:33:44:63".into(),
+        [2, 0x11, 0x22, 0x33, 0x44, 0x63],
+        store,
+        ActiveSessionControl::new(),
+    );
+
+    // Session #1: one holding pulse + one pending pulse.
+    assert!(st.hid_pulses.enqueue(HidPulseSpec::hid_report(
+        "s1Hold",
+        HID_MEDIA_UUID,
+        vec![0x04],
+        vec![0x00],
+        Duration::from_millis(500),
+    )));
+    assert!(st.hid_pulses.enqueue(HidPulseSpec::hid_report(
+        "s1Queued",
+        HID_MEDIA_UUID,
+        vec![0x05],
+        vec![0x00],
+        Duration::from_millis(50),
+    )));
+    let t0 = Instant::now();
+    let mut fired = Vec::new();
+    st.hid_pulses.tick(t0, |_step, label, edge| {
+        fired.push((label, edge));
+        true
+    });
+    assert_eq!(fired, vec![("s1Hold", "down")]);
+    assert!(st.hid_pulses.next_deadline(t0).is_some());
+
+    // Synchronous session reset must cancel both holding and pending Session #1 pulses BEFORE
+    // any worker thread wakes to read `hid_session_reset`.
+    st.mark_hid_session_reset();
+    assert!(st.hid_session_reset.load(Ordering::Acquire));
+    assert!(st.hid_pulses.next_deadline(t0).is_none());
+
+    fired.clear();
+    st.hid_pulses
+        .tick(t0 + Duration::from_secs(1), |_step, label, edge| {
+            fired.push((label, edge));
+            true
+        });
+    assert!(
+        fired.is_empty(),
+        "stale Session #1 release/pending edges must never fire after mark_hid_session_reset()"
+    );
+
+    // Session #2 pulse enqueued before the worker consumes `hid_session_reset` must survive cleanly.
+    assert!(st.hid_pulses.enqueue(HidPulseSpec::hid_report(
+        "s2New",
+        HID_MEDIA_UUID,
+        vec![0x06],
+        vec![0x00],
+        Duration::from_millis(20),
+    )));
+    assert!(st.hid_pulses.next_deadline(t0).is_some());
+    let t1 = t0 + Duration::from_secs(1);
+    st.hid_pulses.tick(t1, |_step, label, edge| {
+        fired.push((label, edge));
+        true
+    });
+    st.hid_pulses
+        .tick(t1 + Duration::from_millis(25), |_step, label, edge| {
+            fired.push((label, edge));
+            true
+        });
+    assert_eq!(fired, vec![("s2New", "down"), ("s2New", "up")]);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -503,3 +503,119 @@ fn pulse_queue_serializes_double_tap_and_wakes_immediately_on_shutdown() {
     );
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn session_reset_preserves_post_reset_pulse_and_resets_local_knob_state() {
+    let dir =
+        std::env::temp_dir().join(format!("cprx-hid-rst-{}-{}", std::process::id(), mono_us()));
+    let sock_path = dir.join("hid.sock");
+    let stop = Arc::new(AtomicBool::new(false));
+    let wake = Arc::new(WakeNotifier::new().unwrap());
+    let pulses = Arc::new(HidPulseQueue::new(Some(Arc::clone(&wake))));
+    let (sink, st) = MockHidSink::new(true, Some(Arc::clone(&wake)));
+
+    let handle = spawn_hid_bridge(
+        &sock_path,
+        TouchConfig::default(),
+        Arc::clone(&pulses),
+        sink,
+        Arc::clone(&stop),
+    )
+    .unwrap();
+
+    // Latch worker-local knob state (select=true) so we can confirm take_session_reset() clears it.
+    let client = UnixDatagram::unbound().unwrap();
+    client.send_to(b"K 1 0 0 0 0 0", &sock_path).unwrap();
+    wait_for_len(&st.knob_attempts, 1);
+
+    // Session #1 pulse enters Holding (long 500 ms hold so worker parks in poll_wait).
+    assert!(pulses.enqueue(HidPulseSpec {
+        label: "s1Pulse",
+        down: HidPulseStep::Report {
+            uuid: HID_MEDIA_UUID,
+            payload: vec![0x04],
+        },
+        up: HidPulseStep::Report {
+            uuid: HID_MEDIA_UUID,
+            payload: vec![0x00],
+        },
+        hold_duration: Duration::from_millis(500),
+        gap_duration: Duration::from_millis(15),
+    }));
+    wait_for_len(&st.pulse_steps, 1);
+    for _ in 0..200 {
+        if pulses.next_deadline(Instant::now()).is_some() {
+            break;
+        }
+        thread::sleep(Duration::from_millis(1));
+    }
+    assert!(pulses.next_deadline(Instant::now()).is_some());
+    thread::sleep(Duration::from_millis(15));
+
+    // Exact session boundary + immediate Session #2 pulse race:
+    // 1. Caller resets `HidPulseQueue` synchronously (cancels s1Pulse immediately).
+    // 2. Caller flags `session_reset` for worker-local touch/knob state.
+    // 3. Before the worker wakes to consume `take_session_reset()`, Session #2 enqueues a pulse.
+    pulses.reset();
+    st.reset.store(true, Ordering::Release);
+    assert!(pulses.enqueue(HidPulseSpec {
+        label: "s2Pulse",
+        down: HidPulseStep::Report {
+            uuid: HID_MEDIA_UUID,
+            payload: vec![0x05],
+        },
+        up: HidPulseStep::Report {
+            uuid: HID_MEDIA_UUID,
+            payload: vec![0x00],
+        },
+        hold_duration: Duration::from_millis(20),
+        gap_duration: Duration::from_millis(15),
+    }));
+
+    // Worker wakes, consumes `take_session_reset()`, preserves s2Pulse, and fires down + up.
+    wait_for_len(&st.pulse_steps, 3);
+    assert!(
+        !st.reset.load(Ordering::Acquire),
+        "worker must consume session_reset flag"
+    );
+
+    // Duplicate select=true datagram must re-emit immediately because worker-local knob was reset.
+    client.send_to(b"K 1 0 0 0 0 0", &sock_path).unwrap();
+    wait_for_len(&st.knob_attempts, 2);
+
+    let steps = st.pulse_steps.lock().unwrap().clone();
+    assert_eq!(
+        steps,
+        vec![
+            (
+                HidPulseStep::Report {
+                    uuid: HID_MEDIA_UUID,
+                    payload: vec![0x04],
+                },
+                "s1Pulse",
+                "down"
+            ),
+            (
+                HidPulseStep::Report {
+                    uuid: HID_MEDIA_UUID,
+                    payload: vec![0x05],
+                },
+                "s2Pulse",
+                "down"
+            ),
+            (
+                HidPulseStep::Report {
+                    uuid: HID_MEDIA_UUID,
+                    payload: vec![0x00],
+                },
+                "s2Pulse",
+                "up"
+            ),
+        ]
+    );
+
+    stop.store(true, Ordering::SeqCst);
+    wake.signal();
+    handle.join().unwrap();
+    let _ = fs::remove_dir_all(&dir);
+}

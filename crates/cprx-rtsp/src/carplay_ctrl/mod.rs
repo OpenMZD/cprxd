@@ -20,9 +20,9 @@ pub use health::{PeerIpHealth, ordered_peer_addrs, prioritized_peer_addrs};
 pub use inviter::{CarPlayCtrlInviter, CtrlInviteEvent};
 
 /// Bounded per-batch TCP connect timeout for local 1-hop AP `_carplay-ctrl._tcp` invites.
-/// Because `connect_parallel_race()` already races IPv6 (`fe80::`) and IPv4 simultaneously at
-/// `t = 0 ms` (Happy Eyeballs), healthy AP links still complete SYN-ACK in `2–25 ms` with zero
-/// failover penalty, while clients waking from 802.11 Power Save (`400–900 ms`) complete cleanly
+/// Because `connect_parallel_race()` already races IPv4 and IPv6 (`fe80::`) simultaneously at
+/// `t = 0 ms` (Happy Eyeballs), healthy AP links still complete SYN-ACK in `2-25 ms` with zero
+/// failover penalty, while clients waking from 802.11 Power Save (`400-900 ms`) complete cleanly
 /// without premature `RST` churn or ARP/ND `DELAY -> PROBE` retries.
 pub const CTRL_CONNECT_TIMEOUT: Duration = Duration::from_millis(1200);
 
@@ -61,8 +61,8 @@ pub fn build_connect_invite_http(port: u16, receiver_mac: [u8; 6]) -> Vec<u8> {
 }
 
 /// Splits `candidates` into sequential parallel-race batches of up to 2 addresses, always pairing
-/// the top candidate with the highest-priority candidate of the opposite IP family (`fe80::` +
-/// IPv4) when available so Happy-Eyeballs races IPv6 and IPv4 simultaneously with `0 ms` stagger.
+/// the top candidate with the highest-priority candidate of the opposite IP family (IPv4 +
+/// `fe80::`) when available so Happy-Eyeballs races IPv4 and IPv6 simultaneously with `0 ms` stagger.
 pub fn plan_parallel_race_batches(candidates: &[SocketAddr]) -> Vec<Vec<SocketAddr>> {
     let mut remaining: Vec<SocketAddr> = candidates.to_vec();
     let mut batches: Vec<Vec<SocketAddr>> = Vec::new();

@@ -189,9 +189,10 @@ impl<C: ScreenCallbacks> ScreenWorker<C> {
         if !matches!(step, LoopStep::Continue) {
             return step;
         }
-        // Arm one-shot `TCP_QUICKACK` ONCE per completed video frame (not per partial `read()`
-        // segment) so Linux ACKs every 2*MSS normally without flooding half-duplex 2.4 GHz
-        // airtime, while immediately ACKing the trailing segment with zero 40 ms delayed-ACK stall.
+        // Perform a one-shot trailing-ACK flush (`TCP_QUICKACK = 1` then `0`) ONCE per completed
+        // video frame (not per partial `read()` segment): immediately flushes any pending
+        // odd-segment delayed ACK at end-of-frame while restoring 1:2 ACK decimation for bulk
+        // multi-segment video frames over half-duplex wireless links.
         quickack(stream.as_raw_fd());
 
         let ct_len = body_size - TAG_LEN;

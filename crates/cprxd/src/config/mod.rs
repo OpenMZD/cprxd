@@ -166,7 +166,7 @@ impl SessionOptions {
     fn from_env() -> Self {
         Self {
             oem_return_take_screen: parse_bool_env("CPRX_OEM_RETURN_TAKE_SCREEN", false),
-            ev_ac_vo: parse_bool_env("CPRX_EV_AC_VO", true),
+            ev_ac_vo: parse_bool_env("CPRX_EV_AC_VO", false),
             bt_disable_on_iap2: parse_bool_env("CPRX_BT_DISABLE_ON_IAP2", true),
         }
     }

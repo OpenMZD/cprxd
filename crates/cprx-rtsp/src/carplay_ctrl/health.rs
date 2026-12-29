@@ -114,22 +114,35 @@ impl PeerIpHealthMap {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum AddrFamilyRank {
+    Ipv4,
+    Ipv6LinkLocal,
+    Ipv6Loopback,
+}
+
 pub(super) fn classify_usable_addr(
     ip: IpAddr,
     port: u16,
     if_index: u32,
-) -> Option<(u8, SocketAddr)> {
+) -> Option<(AddrFamilyRank, SocketAddr)> {
     match ip {
+        IpAddr::V4(v4) => Some((AddrFamilyRank::Ipv4, SocketAddr::new(IpAddr::V4(v4), port))),
         IpAddr::V6(v6) => {
             if (v6.segments()[0] & 0xFFC0) == 0xFE80 {
-                Some((0, SocketAddr::V6(SocketAddrV6::new(v6, port, 0, if_index))))
+                Some((
+                    AddrFamilyRank::Ipv6LinkLocal,
+                    SocketAddr::V6(SocketAddrV6::new(v6, port, 0, if_index)),
+                ))
             } else if v6.is_loopback() {
-                Some((1, SocketAddr::V6(SocketAddrV6::new(v6, port, 0, 0))))
+                Some((
+                    AddrFamilyRank::Ipv6Loopback,
+                    SocketAddr::V6(SocketAddrV6::new(v6, port, 0, 0)),
+                ))
             } else {
                 None
             }
         }
-        IpAddr::V4(v4) => Some((2, SocketAddr::new(IpAddr::V4(v4), port))),
     }
 }
 
@@ -140,12 +153,12 @@ fn order_addrs_by_health(
 ) -> Vec<SocketAddr> {
     let mut seen: Vec<IpAddr> = Vec::with_capacity(peer.addrs.len());
     let mut preferred = Vec::new();
+    let mut fresh_v4 = Vec::new();
     let mut fresh_ll = Vec::new();
     let mut fresh_lo = Vec::new();
-    let mut fresh_v4 = Vec::new();
+    let mut demoted_v4 = Vec::new();
     let mut demoted_ll = Vec::new();
     let mut demoted_lo = Vec::new();
-    let mut demoted_v4 = Vec::new();
 
     for &ip in &peer.addrs {
         if seen.contains(&ip) {
@@ -161,24 +174,24 @@ fn order_addrs_by_health(
         };
         match (health, family_rank) {
             (Some(PeerIpHealth::Preferred), _) => preferred.push(sa),
-            (None, 0) => fresh_ll.push(sa),
-            (None, 1) => fresh_lo.push(sa),
-            (None, _) => fresh_v4.push(sa),
-            (Some(PeerIpHealth::Demoted), 0) => demoted_ll.push(sa),
-            (Some(PeerIpHealth::Demoted), 1) => demoted_lo.push(sa),
-            (Some(PeerIpHealth::Demoted), _) => demoted_v4.push(sa),
+            (None, AddrFamilyRank::Ipv4) => fresh_v4.push(sa),
+            (None, AddrFamilyRank::Ipv6LinkLocal) => fresh_ll.push(sa),
+            (None, AddrFamilyRank::Ipv6Loopback) => fresh_lo.push(sa),
+            (Some(PeerIpHealth::Demoted), AddrFamilyRank::Ipv4) => demoted_v4.push(sa),
+            (Some(PeerIpHealth::Demoted), AddrFamilyRank::Ipv6LinkLocal) => demoted_ll.push(sa),
+            (Some(PeerIpHealth::Demoted), AddrFamilyRank::Ipv6Loopback) => demoted_lo.push(sa),
             (Some(PeerIpHealth::Unreachable | PeerIpHealth::Refused), _) => {}
         }
     }
 
     let mut out = Vec::with_capacity(seen.len());
     out.extend(preferred);
+    out.extend(fresh_v4);
     out.extend(fresh_ll);
     out.extend(fresh_lo);
-    out.extend(fresh_v4);
+    out.extend(demoted_v4);
     out.extend(demoted_ll);
     out.extend(demoted_lo);
-    out.extend(demoted_v4);
     out
 }
 
@@ -186,8 +199,8 @@ fn order_addrs_by_health(
 /// sticky `demoted_ips` (previously timed-out/failed candidates pushed strictly behind fresh
 /// candidates), and omitting `unreachable_ips` (`ENETUNREACH`/`EHOSTUNREACH` on this port).
 ///
-/// Within each tier (fresh vs demoted), prefers IPv6 `fe80::` link-local, then IPv6 loopback
-/// (tests), then IPv4, and drops non-link-local global/ULA IPv6 addresses.
+/// Within each tier (fresh vs demoted), prefers IPv4 ahead of IPv6 `fe80::` link-local and IPv6
+/// loopback (tests), and drops non-link-local global/ULA IPv6 addresses.
 pub fn ordered_peer_addrs(
     peer: &CarPlayCtrlPeer,
     if_index: u32,
@@ -208,9 +221,10 @@ pub fn ordered_peer_addrs(
     })
 }
 
-/// Orders resolved peer IP addresses by connect speed: IPv6 `fe80::` link-local first,
-/// then IPv6 loopback (tests), then IPv4. Drops non-link-local global/ULA IPv6 addresses
-/// (which can leak from a phone's home-LAN cache and always fail with `ENETUNREACH`).
+/// Orders resolved peer IP addresses: IPv4 first (so peer TimeSync replies carry WMM `AC_VO`
+/// markings and IPv4-only APs avoid `ENETUNREACH` probes), then IPv6 `fe80::` link-local, then
+/// IPv6 loopback (tests). Drops non-link-local global/ULA IPv6 addresses (which can leak from a
+/// phone's home-LAN cache and always fail with `ENETUNREACH`).
 pub fn prioritized_peer_addrs(peer: &CarPlayCtrlPeer, if_index: u32) -> Vec<SocketAddr> {
     ordered_peer_addrs(peer, if_index, None, &[], &[])
 }

@@ -193,7 +193,7 @@ fn hid_send_report_fast_encoder_matches_generic_bplist_byte_for_byte() {
 
 #[test]
 fn mid_drag_cap_gates_lone_drag_while_edges_and_knobs_bypass_without_reordering() {
-    let tx = ReverseEventSender::with_touch_drag_max_inflight(1);
+    let tx = ReverseEventSender::new();
     let stop = SessionStopSignal::new();
 
     // Down (edge) + Move1 (mid-drag) both pop immediately.
@@ -230,11 +230,11 @@ fn mid_drag_cap_gates_lone_drag_while_edges_and_knobs_bypass_without_reordering(
 }
 
 #[test]
-fn default_mid_drag_cap_sustains_three_inflight_then_coalesces_with_edge_bypass() {
-    let tx = ReverseEventSender::new();
+fn explicit_mid_drag_cap_three_sustains_three_inflight_then_coalesces_with_edge_bypass() {
+    let tx = ReverseEventSender::with_touch_drag_max_inflight(3);
     let stop = SessionStopSignal::new();
 
-    // Down (edge) + 3 concurrent unacked mid-drags all pop immediately under default cap (3).
+    // Down (edge) + 3 concurrent unacked mid-drags all pop immediately under explicit cap (3).
     assert!(tx.send_touch_hid_report_classified("u", &[1, 10, 0, 20, 0], true, true));
     let down = tx.pop_ready(&stop).unwrap();
     assert!(!down.is_mid_drag);

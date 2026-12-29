@@ -37,15 +37,20 @@ fn parse_display_features_accepts_decimal_and_hex_and_rejects_zero_or_invalid() 
 }
 
 #[test]
-fn touch_drag_inflight_and_timesync_screen_defaults_and_clamping() {
+fn touch_drag_inflight_ev_ac_vo_and_timesync_screen_defaults_and_clamping() {
     let cfg = EnvConfig::from_env();
-    assert_eq!(cfg.display.touch_drag_inflight, 3);
+    assert_eq!(cfg.display.touch_drag_inflight, 1);
+    assert!(!cfg.options.ev_ac_vo);
     assert_eq!(cfg.timesync_cfg.active_screen_interval_ms, 120);
     assert_eq!(parse_touch_drag_inflight("0"), Some(1));
     assert_eq!(parse_touch_drag_inflight("1"), Some(1));
     assert_eq!(parse_touch_drag_inflight("3"), Some(3));
     assert_eq!(parse_touch_drag_inflight("99"), Some(6));
     assert_eq!(parse_touch_drag_inflight("bad"), None);
+    assert!(parse_bool_str("1", false));
+    assert!(parse_bool_str("true", false));
+    assert!(!parse_bool_str("0", false));
+    assert!(!parse_bool_str("bogus", false));
 }
 
 #[test]

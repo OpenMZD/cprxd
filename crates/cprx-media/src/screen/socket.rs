@@ -278,21 +278,32 @@ pub(super) fn tune_screen_socket(fd: RawFd, rcvbuf: u32) {
     quickack(fd);
 }
 
-/// Re-arms Linux one-shot `TCP_QUICKACK` (`val = 1`) once per completed video frame / control
-/// message so 128 B Screen headers and small P-frames never hit Linux's 40 ms pingpong delayed-ACK
-/// timer (`TCP_DELACK_MIN`) and inflate iOS AirPlay video RTT / congestion throttling.
+/// Performs a one-shot Linux trailing-ACK flush on the Screen TCP socket: `TCP_QUICKACK = 1`
+/// immediately flushes any pending odd-segment delayed ACK at end-of-frame (preventing 40 ms
+/// `TCP_DELACK_MIN` stalls against peer TLP), then `TCP_QUICKACK = 0` immediately restores
+/// kernel pingpong mode so multi-segment bulk video frames keep standard 1:2 ACK decimation
+/// instead of flooding half-duplex wireless links with 1:1 standalone ACKs.
 #[inline]
 pub(super) fn quickack(fd: RawFd) {
     #[cfg(target_os = "linux")]
     {
         let one: libc::c_int = 1;
-        // SAFETY: `fd` is a valid open TCP socket fd and `&one` points to a valid `c_int`.
+        let zero: libc::c_int = 0;
+        // SAFETY: `fd` is a valid open TCP socket fd and `&one`/`&zero` point to valid `c_int`
+        // values matching `size_of::<libc::c_int>()`.
         unsafe {
             libc::setsockopt(
                 fd,
                 libc::IPPROTO_TCP,
                 libc::TCP_QUICKACK,
                 (&raw const one).cast::<libc::c_void>(),
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            );
+            libc::setsockopt(
+                fd,
+                libc::IPPROTO_TCP,
+                libc::TCP_QUICKACK,
+                (&raw const zero).cast::<libc::c_void>(),
                 std::mem::size_of::<libc::c_int>() as libc::socklen_t,
             );
         }

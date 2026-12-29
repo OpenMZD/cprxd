@@ -3,7 +3,7 @@
 use super::avcc::ANNEX_B_SC;
 use super::socket::bind_screen_listener;
 #[cfg(target_os = "linux")]
-use super::socket::{query_screen_tcp_metrics, tune_screen_socket};
+use super::socket::{query_screen_tcp_metrics, quickack, tune_screen_socket};
 use super::*;
 use cprx_hap::aead::{self, TAG_LEN, hap_counter_nonce};
 use cprx_hap::hkdf::derive_data_stream_keys;
@@ -412,6 +412,49 @@ fn screen_socket_tuning_sets_ac_vi_priority_and_reads_live_tcp_info() {
     let metrics = query_screen_tcp_metrics(server.as_raw_fd())
         .expect("TCP_INFO must succeed on live Linux TCP socket");
     assert!(metrics.rcv_space > 0);
+    drop(client);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn screen_quickack_flushes_trailing_ack_and_restores_pingpong_decimation() {
+    use std::io::Read;
+
+    let listener = bind_screen_listener().expect("bind dual-stack screen listener");
+    let port = listener.local_addr().unwrap().port();
+    let mut client = TcpStream::connect(("127.0.0.1", port)).expect("connect loopback");
+    let (mut server, _) = listener.accept().expect("accept loopback");
+    let fd = server.as_raw_fd();
+
+    // Explicitly enable TCP_QUICKACK = 1 first so we prove quickack() restores pingpong (0).
+    let one: libc::c_int = 1;
+    // SAFETY: `fd` is a valid connected TCP socket fd and `&one` is a stack `c_int`.
+    let rc = unsafe {
+        libc::setsockopt(
+            fd,
+            libc::IPPROTO_TCP,
+            libc::TCP_QUICKACK,
+            (&raw const one).cast::<libc::c_void>(),
+            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+        )
+    };
+    assert_eq!(rc, 0, "setsockopt(TCP_QUICKACK, 1) must succeed on Linux");
+    assert_eq!(
+        getsockopt_c_int(fd, libc::IPPROTO_TCP, libc::TCP_QUICKACK),
+        1,
+        "expected TCP_QUICKACK=1 before trailing-ACK flush"
+    );
+
+    client.write_all(&[0x5Au8; 128]).expect("write payload");
+    let mut buf = [0u8; 128];
+    server.read_exact(&mut buf).expect("read payload");
+
+    quickack(fd);
+    assert_eq!(
+        getsockopt_c_int(fd, libc::IPPROTO_TCP, libc::TCP_QUICKACK),
+        0,
+        "screen quickack() must restore pingpong (TCP_QUICKACK=0) after flushing"
+    );
     drop(client);
 }
 

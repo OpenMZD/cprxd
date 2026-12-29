@@ -401,10 +401,9 @@ fn mid_drag_cap_coalesces_inflight_drags_while_edges_and_knob_bypass_fifo() {
     let on_event_log: EventTelemetryCallback = Arc::new(move |kind, detail| {
         logs_cb.lock().unwrap().push((kind, detail.to_string()));
     });
-    let (port, tx) = spawn_reverse_event_channel_with_drag_cap(
+    let (port, tx) = spawn_reverse_event_channel(
         secret,
         false,
-        1,
         Arc::clone(&stop),
         Arc::clone(&liveness),
         Some(on_event_log),
@@ -478,7 +477,7 @@ fn mid_drag_cap_coalesces_inflight_drags_while_edges_and_knob_bypass_fifo() {
     );
 }
 
-struct DefaultDragBarriers {
+struct ThreeDragBarriers {
     mv1_ready: FlagBarrier,
     mv2_ready: FlagBarrier,
     mv3_ready: FlagBarrier,
@@ -487,7 +486,7 @@ struct DefaultDragBarriers {
     up_sent: FlagBarrier,
 }
 
-impl DefaultDragBarriers {
+impl ThreeDragBarriers {
     fn new() -> Self {
         let mk = || Arc::new((Mutex::new(false), std::sync::Condvar::new()));
         Self {
@@ -501,7 +500,7 @@ impl DefaultDragBarriers {
     }
 }
 
-fn run_default_three_drag_peer(mut peer_conn: RtspConn, b: Arc<DefaultDragBarriers>) {
+fn run_explicit_three_drag_peer(mut peer_conn: RtspConn, b: Arc<ThreeDragBarriers>) {
     // 1) Down(10) + 3 concurrent unacked mid-drags (20, 30, 40) all arrive without any ACKs.
     let r_down = peer_conn.read_request().unwrap().unwrap();
     let r_mv1 = peer_conn.read_request().unwrap().unwrap();
@@ -585,7 +584,7 @@ fn run_default_three_drag_peer(mut peer_conn: RtspConn, b: Arc<DefaultDragBarrie
 }
 
 #[test]
-fn default_event_channel_sustains_three_inflight_drags_then_coalesces_and_bypasses_edges() {
+fn explicit_drag_cap_three_sustains_three_inflight_drags_then_coalesces_and_bypasses_edges() {
     let secret = [0xa4u8; 32];
     let stop = Arc::new(SessionStopSignal::new());
     let liveness = Arc::new(SessionLiveness::new(Instant::now()));
@@ -594,9 +593,10 @@ fn default_event_channel_sustains_three_inflight_drags_then_coalesces_and_bypass
     let on_event_log: EventTelemetryCallback = Arc::new(move |kind, detail| {
         logs_cb.lock().unwrap().push((kind, detail.to_string()));
     });
-    let (port, tx) = spawn_reverse_event_channel(
+    let (port, tx) = spawn_reverse_event_channel_with_drag_cap(
         secret,
         false,
+        3,
         Arc::clone(&stop),
         Arc::clone(&liveness),
         Some(on_event_log),
@@ -604,9 +604,9 @@ fn default_event_channel_sustains_three_inflight_drags_then_coalesces_and_bypass
     .unwrap();
 
     let peer_conn = connect_encrypted_peer(port, &tx, &secret);
-    let b = Arc::new(DefaultDragBarriers::new());
+    let b = Arc::new(ThreeDragBarriers::new());
     let bp = Arc::clone(&b);
-    let peer_handle = thread::spawn(move || run_default_three_drag_peer(peer_conn, bp));
+    let peer_handle = thread::spawn(move || run_explicit_three_drag_peer(peer_conn, bp));
 
     assert!(tx.send_touch_hid_report_classified("touch-uuid", &[1, 10, 0, 20, 0], true, true));
     assert!(tx.send_touch_hid_report_classified("touch-uuid", &[1, 20, 0, 20, 0], true, false));
@@ -656,6 +656,6 @@ fn default_event_channel_sustains_three_inflight_drags_then_coalesces_and_bypass
         .expect("expected teardown HidEventCadence");
     assert!(
         cadence.contains("touch=7 knob=1 other=0 ctrl=0 coalesced=2"),
-        "unexpected default 3-drag cadence summary: {cadence}"
+        "unexpected explicit 3-drag cadence summary: {cadence}"
     );
 }

@@ -403,9 +403,9 @@ Single-line ASCII datagrams (`<= 128` bytes, reject control characters other tha
 
 | Socket | WMM Access Category | `IP_TOS` / `IPV6_TCLASS` | Buffer & TCP Tuning |
 |---|---|---|---|
-| **Reverse Events TCP** (`hidSendReport` / commands) | **`AC_VO`** (`CPRX_EV_AC_VO=1`) | `0xC0` (DSCP CS6) | Pre-`listen()` `TCP_NODELAY=1` + `AC_VO` QoS (frame-0 `SYN-ACK`), per-chunk `TCP_QUICKACK`, `nice -10` on Linux, bounded pipelining (`max_inflight=6`, strict FIFO TCP order) |
+| **Reverse Events TCP** (`hidSendReport` / commands) | **`AC_BE`** (default; opt-in `AC_VO` via `CPRX_EV_AC_VO=1`) | `0x00` (`0xC0` if `CPRX_EV_AC_VO=1`) | Pre-`listen()` `TCP_NODELAY=1`, per-chunk `TCP_QUICKACK`, `nice -10` on Linux, bounded pipelining (`max_inflight=6`, strict FIFO TCP order) |
 | **RTCP TimeSync / KeepAlive UDP** (`timingPort` / `keepAlivePort`) | **`AC_VO`** | `0xC0` (DSCP CS6) | Dual-stack UDP, adaptive keep-awake cadence (`5×40 ms` lock burst, `80 ms` 4 s startup & 3 s transition boosts, `120 ms` duplex speech, `500 ms` steady, `2000 ms` stalled) |
-| **Screen Video TCP** (H.264 RX) | **`AC_VI`** | `0x80` (DSCP CS4) | Pre-`listen()` `TCP_NODELAY=1` + `AC_VI` QoS (`SO_PRIORITY=5`), `SO_RCVBUF` unlocked (Linux TCP DRS unless `CPRX_SCREEN_RCVBUF > 0`), once-per-frame `TCP_QUICKACK` |
+| **Screen Video TCP** (H.264 RX) | **`AC_VI`** | `0x80` (DSCP CS4) | Pre-`listen()` `TCP_NODELAY=1` + `AC_VI` QoS (`SO_PRIORITY=5`), `SO_RCVBUF` unlocked (Linux TCP DRS unless `CPRX_SCREEN_RCVBUF > 0`), per-frame one-shot trailing `TCP_QUICKACK` flush (`1` then `0`) |
 | **Uplink Mic Audio UDP** (Siri / Call TX) | **`AC_BE`** | `0x00` | Cloned `dataPort` UDP fd, `SO_SNDBUF = 32768`, drop frames `> 160 ms` old |
 | **RTSP Control TCP** | **`AC_VO`** (`0xC0` pre-`listen()`) | `0xC0` (DSCP CS6) | Pre-`listen()` `TCP_NODELAY=1` + `AC_VO` QoS (`SO_PRIORITY=6`), `SO_KEEPALIVE` (`10 s` idle + `5×3 s` probes), `TCP_USER_TIMEOUT = 20 s` |
 | **Video Sink Unix Stream** (`--vpu-sock`) | N/A | N/A | `SO_SNDBUF = 1,048,576` (`1 MiB`) |
@@ -453,7 +453,7 @@ Priority order (highest first): **CLI flags** → **`CPRX_*` env** → **head-un
 ### 7.2 Additional Tuning Variables (`CPRX_*`)
 
 - **Input & Modes:** `CPRX_PRIMARY_INPUT` (`knob`|`touch`|`touchpad`, default `knob`), `CPRX_DISPLAY_FEATURES` (decimal or `0x` hex `displays[0].features` bitmask, default `10` = `0x0A` `KNOBS | HIGHFI_TOUCH`), `CPRX_SOFT_HOME_XY`, `CPRX_HID_MT` (`1`), `CPRX_MAX_FPS` (`60`), `CPRX_RIGHT_HAND_DRIVE` (`0`), `CPRX_OEM_RETURN_TAKE_SCREEN` (`0`).
-- **HID & Socket QoS:** `CPRX_TOUCH_COALESCE` (`1`), `CPRX_TOUCH_DRAG_INFLIGHT` (`3`, clamped `1..=6`), `CPRX_EV_AC_VO` (`1`, sets `IP_TOS=0xC0` / `IPV6_TCLASS=0xC0` + best-effort Linux `SO_PRIORITY=6`), `CPRX_TIMESYNC_STARTUP_MS` (`80`, clamped `40..=1000`), `CPRX_TIMESYNC_BOOST_MS` (`80`, clamped `40..=1000`), `CPRX_TIMESYNC_SCREEN_MS` (`120`, clamped `40..=1000`), `CPRX_TIMESYNC_STEADY_MS` (`500`, clamped `100..=2000`), `CPRX_SCREEN_RCVBUF` (`0` = unlocked DRS), `CPRX_MIC_TX_SNDBUF` (`32768`).
+- **HID & Socket QoS:** `CPRX_TOUCH_COALESCE` (`1`), `CPRX_TOUCH_DRAG_INFLIGHT` (`1`, clamped `1..=6`), `CPRX_EV_AC_VO` (`0`; when `1`, sets `IP_TOS=0xC0` / `IPV6_TCLASS=0xC0` + best-effort Linux `SO_PRIORITY=6`), `CPRX_TIMESYNC_STARTUP_MS` (`80`, clamped `40..=1000`), `CPRX_TIMESYNC_BOOST_MS` (`80`, clamped `40..=1000`), `CPRX_TIMESYNC_SCREEN_MS` (`120`, clamped `40..=1000`), `CPRX_TIMESYNC_STEADY_MS` (`500`, clamped `100..=2000`), `CPRX_SCREEN_RCVBUF` (`0` = unlocked DRS), `CPRX_MIC_TX_SNDBUF` (`32768`).
 - **Wi-Fi / Bluetooth:** `CPRX_CHANNEL` (`6`), `CPRX_BSSID`, `CPRX_BT_MAC`, `CPRX_WIFI_IAP2` (`1`), `CPRX_IAP2_ROUTE_GUIDANCE` (`1`), `CPRX_IAP2_CALL_STATE` (`1`), `CPRX_BT_DISABLE_ON_IAP2` (`1`). (Deprecated `--bt-coex-path` is accepted as a compatibility no-op.)
 - **Fail-Closed Bench Opt-Ins:** `CPRX_BENCH_GPS` (exact `"1"` only) and `CPRX_BENCH_KEYS` (exact `"1"` only).
 

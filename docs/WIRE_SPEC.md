@@ -32,7 +32,7 @@
 |---|---|---|
 | **CPU** | Dual-core ARMv7-A Cortex-A9 (i.MX6D / i.MX6Q, `-C target-feature=+neon`, VFPv3-D16, **NO AES-NI / NO ARMv8 crypto extensions**) | Use **ARMv7 NEON-accelerated ChaCha20-Poly1305** (and NEON `vrev16q_u8` L16 byte-swap where applicable), in-place zero-allocation packet decryption on Screen and Audio hot loops, `opt-level = 3` on crypto/media hot paths, and strict 2-core thread discipline (minimal worker threads, event-driven I/O, **zero busy-spin loops**). |
 | **RAM & Bus** | 1 GiB DDR3 with shared AXI bus (contended concurrently by Vivante GC2000 3D GPU + CODA960 VPU + IPU2 camera capture) | Minimize DDR buffer copies: decrypt Screen/Audio frames **in-place** directly inside pre-allocated ring/socket write buffers. Target **`< 3.0 MiB` stripped release binary** (soft bloat guardrail) and **`< 6 MB` steady-state `VmRSS`**. |
-| **Wi-Fi / BT Radio** | TI WL1285Q / WL1837MOD 2.4 GHz-only 1×1 combo Wi-Fi + BT (`beacon_int=40`, `uapsd=0`, AP EDCA `BE CWmax=63`, `VO/VI AIFS=1`) | Set `IP_TOS` / `IPV6_TCLASS = 0xC0` (**WMM `AC_VO`**) on Reverse Event / HID TCP sockets, apply one-shot `TCP_QUICKACK` on Event & Screen sockets, **do NOT clamp Screen TCP `SO_RCVBUF`** (let Linux TCP DRS scale naturally), and bound uplink Siri/call mic UDP `SO_SNDBUF = 32 KiB` (`64 KiB` kernel effective, `AC_BE = 0x00`). Disconnect Bluetooth ACL after Wi-Fi CarPlay is online (`disableBluetooth`). |
+| **Wi-Fi / BT Radio** | TI WL1285Q / WL1837MOD 2.4 GHz-only 1×1 combo Wi-Fi + BT (`beacon_int=40`, `uapsd=0`, AP EDCA `BE CWmax=63`, `VO/VI AIFS=1`) | Keep Reverse Event / HID TCP in `AC_BE` (`0x00`) by default (opt-in `AC_VO = 0xC0` via `CPRX_EV_AC_VO=1`), use `TCP_QUICKACK = 1` on Event/Control sockets and a one-shot trailing `TCP_QUICKACK` flush (`1` then `0`) per completed Screen frame, **do NOT clamp Screen TCP `SO_RCVBUF`** (let Linux TCP DRS scale naturally), and bound uplink Siri/call mic UDP `SO_SNDBUF = 32 KiB` (`64 KiB` kernel effective, `AC_BE = 0x00`). Disconnect Bluetooth ACL after Wi-Fi CarPlay is online (`disableBluetooth`). |
 | **Video Hardware** | Hardware H.264 decoder via `--vpu-sock` (e.g. `/run/mzd/vpu-stream.sock`, `800×480 @ 60 fps`, Annex-B H.264) | **Zero software H.264 decoding inside `cprxd`!** Perform fast in-place AVCC→Annex-B start-code rewriting, prepend cached `SPS+PPS` on keyframes/reconnects, and write `[u32_le len][Annex-B]` straight to `--vpu-sock` (`SO_SNDBUF = 1 MiB`). |
 | **Display & Input** | `800×480 @ 60 Hz` (`156×93 mm`) panel + `50 Hz` capacitive touch + rotary knob | Forward multi-touch in **0 ms direct passthrough** with pre-Up release flush, pipeline discrete rotary knob wheel detents ahead of button/tilt edges, serialize synthetic HID pulses in `cprx-hid-dgram`, and keep Screen TCP hot in the background (`CPRX_OEM_RETURN_TAKE_SCREEN=0`) for `< 16 ms` Home↔CarPlay return transitions. |
 | **Audio Hardware** | TI TLV320AIC3106 I2S via ALSA (`hw:0,0`, `48 kHz` / `44.1 kHz` stereo) → Bose / non-Bose TAU amplifier | Shared real-time `48 kHz` `S16_LE` stereo ALSA mixer; **100% GPL-3.0 compatible codecs** (`L16 PCM` + BSD-3-Clause `Opus` + pure-Rust MPL-2.0 `AAC-LC` — **NEVER link GPL-incompatible `fdk-aac`**); apply 20 ms smooth Bose L/R channel split **ONLY** when a live spoken navigation (`is_alt`) stream is active. |
@@ -80,7 +80,7 @@ Phase 4: Capability Negotiation & Stream Setup (Encrypted RTSP)
   - Initial SETUP (binary plist): iPhone sends deviceID, sessionUUID, timingPort, features.
     Receiver binds Reverse Event TCP listener + Timing UDP socket and returns eventPort + timingPort.
   - iPhone connects to eventPort -> receiver upgrades Event TCP to encrypted HAP framing (Events-Salt)
-    with IP_TOS/IPV6_TCLASS=0xC0 (AC_VO) and one-shot TCP_QUICKACK.
+    with `AC_BE` (`0x00`) by default (opt-in `AC_VO` via `CPRX_EV_AC_VO=1`) and one-shot `TCP_QUICKACK`.
   - Timing UDP client syncs monotonic clock against iPhone timingPort (RTCP 0xD2/0xD3).
   - Subsequent SETUP calls open:
       * Screen stream (type=110) -> receiver binds Screen TCP listener, returns dataPort.
@@ -421,7 +421,7 @@ When an iPhone joins the head unit's Wi-Fi AP, iOS advertises `_carplay-ctrl._tc
 - `id` = Phone's Bluetooth MAC address (`AA:BB:CC:DD:EE:FF`)
 - `srcvers` = iOS AirPlay source version string
 
-The receiver MUST actively browse `_carplay-ctrl._tcp.local.` on `wlan0` (paired on Linux with a non-blocking `AF_NETLINK` `NETLINK_ROUTE` monitor on `RTMGRP_NEIGH | RTMGRP_IPV4_IFADDR | RTMGRP_IPV6_IFADDR` so active `RTM_NEWNEIGH` ARP/NDP arrivals trigger an immediate rate-limited mDNS announce+query burst without waiting for a periodic timer) and, upon resolving the phone's IPv6/IPv4 address and SRV port, race the top `fe80::` link-local address (`sin6_scope_id = if_nametoindex(CPRX_IFACE)`) and top IPv4 address in parallel (`0 ms` Happy-Eyeballs via non-blocking `poll(2)`, `TCP_NODELAY`, `TCP_QUICKACK`, `DSCP CS6 = 0xC0`), immediately closing the losing socket and sending the exact HTTP/1.1 CarPlay Control invite:
+The receiver MUST actively browse `_carplay-ctrl._tcp.local.` on `wlan0` (paired on Linux with a non-blocking `AF_NETLINK` `NETLINK_ROUTE` monitor on `RTMGRP_NEIGH | RTMGRP_IPV4_IFADDR | RTMGRP_IPV6_IFADDR` so active `RTM_NEWNEIGH` ARP/NDP arrivals trigger an immediate rate-limited mDNS announce+query burst without waiting for a periodic timer) and, upon resolving the phone's IPv4/IPv6 addresses and SRV port, prefer IPv4 ahead of `fe80::` link-local (`sin6_scope_id = if_nametoindex(CPRX_IFACE)`) while racing the top IPv4 and top `fe80::` link-local address in parallel (`0 ms` Happy-Eyeballs via non-blocking `poll(2)`, `TCP_NODELAY`, `TCP_QUICKACK`, `DSCP CS6 = 0xC0`), immediately closing the losing socket and sending the exact HTTP/1.1 CarPlay Control invite:
 
 ```http
 GET /ctrl-int/1/connect HTTP/1.1\r\n
@@ -711,7 +711,7 @@ Each entry is `{ "type": <u8>, "audioType"?: "<string>", "inputLatencyMicros"?: 
    - Request keys: `deviceID`, `macAddress`, `model`, `name`, `osBuildVersion`, `sessionUUID`, `sourceVersion`, `timingPort` (`u16`), `keepAliveLowPower` (`bool`), `features` (`[String]`).
    - Response keys: `eventPort` (`u16`, bound Reverse Event TCP listener), `timingPort` (`u16`, bound local Timing UDP socket), `enabledFeatures` (subset of requested features supported by receiver).
 2. **Screen Stream `SETUP` (`streams` array containing `{ "type": 110, "streamConnectionID": <i64>, "latencyMs": <u64>, "uuid": "<display-uuid>" }`):**
-   - Bind Screen TCP listener on `wlan0` (port `0` ephemeral), configure `IP_TOS`/`IPV6_TCLASS = 0x80` + Linux `SO_PRIORITY = 5` (**WMM `AC_VI`**), leave `SO_RCVBUF` **unlocked** (Linux TCP Dynamic Right-Sizing — do NOT hard-clamp `SO_RCVBUF` unless `CPRX_SCREEN_RCVBUF` is explicitly non-zero!), and re-arm one-shot `TCP_QUICKACK = 1` once per completed received frame/control message.
+   - Bind Screen TCP listener on `wlan0` (port `0` ephemeral), configure `IP_TOS`/`IPV6_TCLASS = 0x80` + Linux `SO_PRIORITY = 5` (**WMM `AC_VI`**), leave `SO_RCVBUF` **unlocked** (Linux TCP Dynamic Right-Sizing; do NOT hard-clamp `SO_RCVBUF` unless `CPRX_SCREEN_RCVBUF` is explicitly non-zero!), and perform a one-shot trailing-ACK flush (`TCP_QUICKACK = 1` immediately followed by `0`) once per completed received frame/control message.
    - Response: `{ "streams": [{ "type": 110, "dataPort": <u16>, "streamConnectionID": <i64> }] }`.
 3. **Audio Stream `SETUP` (`streams` array containing `{ "type": 100|101|102, "streamConnectionID": <i64>, "audioFormat": <u64>, "audioType": "<str>", "audioLatencyMs": <u64>, "input": <bool>, "spf": <u32>, "dataPort"?: <u16>, "controlPort"?: <u16> }`):**
    - `audioType` strings: `"default"`, `"alert"`, `"media"`, `"telephony"`, `"speechRecognition"`, `"compatibility"`.
@@ -769,11 +769,11 @@ The Reverse Event Channel (iPhone connects to `eventPort`, upgraded to HAP ChaCh
    - Because HAP TCP write (`server_write_key`, `write_counter`) and read (`server_read_key`, `read_counter`) directions are cryptographically independent, `cprxd` uses full-duplex **bounded pipelining** (`max_inflight = 6`, strict single-writer FIFO `CSeq` TCP byte order) so rapid rotary detents stream at hardware rate (`50–100 Hz`) without 35–135 ms per-detent RTT stalls.
    - Outbound requests always preserve 3-tier priority ordering (`HID > Control > iAP2`) and in-place same-tip touch drag coalescing when backpressured at `max_inflight`.
    - Enforce a per-request response timeout (`10 s` while `>= 1` request is in flight) so a stalled peer tears down cleanly rather than deadlocking the event loop, while idle periods (`0` in-flight) never trigger false read timeouts.
-2. **WMM Access Category `AC_VO` (`CPRX_EV_AC_VO=1`, default `true`):**
-   - Set `IP_TOS = 0xC0` (DSCP CS6), `IPV6_TCLASS = 0xC0`, and best-effort Linux `SO_PRIORITY = 6` on Reverse Event, RTSP Control, and TimeSync sockets (and `0x80` / `SO_PRIORITY = 5` `AC_VI` on Screen TCP; run `cprx-events`, `cprx-hid-dgram`, `cprx-screen`, and `cprx-timesync` at `nice -10`, `cprx-aud-rx-*` at `nice -12`, and `cprx-alsa-mix` at `SCHED_FIFO` prio `50` with `nice -15` fallback).
-   - Proven on real 2.4 GHz hardware to cut touch event RTT p95 by 15% and eliminate concurrent duplex-mic stalls while keeping Screen at `AC_VI` (`0x80`, `SO_PRIORITY = 5`) and Mic UDP at `AC_BE` (`0x00`).
-3. **One-Shot `TCP_QUICKACK = 1` Discipline:**
-   - Immediately after receiving an Event response (`200 OK`) — and once per completed Screen TCP video frame / config / keepalive — re-arm `setsockopt(fd, IPPROTO_TCP, TCP_QUICKACK, &1)` so Linux does not enter 40 ms pingpong delayed-ACK stalls (`TCP_DELACK_MIN`) during interactive touch bursts or 128 B Screen headers / small P-frames!
+2. **WMM Access Categories (`CPRX_EV_AC_VO=0` default `AC_BE`, opt-in `AC_VO` via `CPRX_EV_AC_VO=1`):**
+   - Keep Reverse Event TCP in `AC_BE` (`0x00`, matching peer Event response TOS) by default to avoid `AC_VO` contention against TimeSync/audio and avoid starving `AC_VI` video bursts on shared 802.11 EDCA queues (`CPRX_EV_AC_VO=1` opts into `IP_TOS = 0xC0` / `IPV6_TCLASS = 0xC0` / Linux `SO_PRIORITY = 6`). Keep RTSP Control and TimeSync at `AC_VO` (`0xC0`, `SO_PRIORITY = 6`), Screen TCP at `AC_VI` (`0x80`, `SO_PRIORITY = 5`), and Mic UDP at `AC_BE` (`0x00`); run `cprx-events`, `cprx-hid-dgram`, `cprx-screen`, and `cprx-timesync` at `nice -10`, `cprx-aud-rx-*` at `nice -12`, and `cprx-alsa-mix` at `SCHED_FIFO` prio `50` with `nice -15` fallback.
+3. **`TCP_QUICKACK` Discipline:**
+   - Immediately after receiving an Event or RTSP Control response (`200 OK`), re-arm `setsockopt(fd, IPPROTO_TCP, TCP_QUICKACK, &1)` so Linux never enters 40 ms pingpong delayed-ACK stalls (`TCP_DELACK_MIN`) on small control/HID exchanges.
+   - Once per completed Screen TCP video frame / config / keepalive, perform a one-shot trailing-ACK flush (`TCP_QUICKACK = 1` immediately followed by `TCP_QUICKACK = 0`) so pending odd-segment delayed ACKs flush immediately at end-of-frame while kernel `pingpong = 1` restores 1:2 ACK decimation for multi-segment bulk video frames.
 
 ---
 
@@ -944,7 +944,7 @@ After Pair-Verify, **only `opcode == 0` (`VideoFrame`) payloads are encrypted** 
 3. **Socket Tuning:**
    - Set `IP_TOS = 0x80` (`IPV6_TCLASS = 0x80`, **WMM `AC_VI`**).
    - Leave `SO_RCVBUF` **unlocked** by default so Linux TCP Dynamic Right-Sizing scales smoothly under 2.4 GHz burstiness (`CPRX_SCREEN_RCVBUF` overrides only when explicitly set `> 0`).
-   - Re-arm one-shot `TCP_QUICKACK = 1` once per completed video frame (plus config/keepalive messages) so 128 B headers and small P-frames never hit Linux's 40 ms delayed-ACK timer (`TCP_DELACK_MIN`) and inflate iOS AirPlay video RTT estimation.
+   - Perform a one-shot trailing-ACK flush (`TCP_QUICKACK = 1` immediately followed by `TCP_QUICKACK = 0`) once per completed video frame (plus config/keepalive messages): `val = 1` flushes any pending odd-segment delayed ACK at end-of-frame (preventing 40 ms `TCP_DELACK_MIN` stalls against peer TLP), while `val = 0` immediately restores kernel `pingpong = 1` so multi-segment bulk video frames keep 1:2 ACK decimation instead of flooding half-duplex wireless links with 1:1 standalone ACKs.
 
 ---
 

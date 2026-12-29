@@ -40,29 +40,40 @@ fn mac_to_u48_decimal_matches_exact_wire_vectors() {
 }
 
 #[test]
-fn prioritizes_fe80_link_local_before_ipv4() {
+fn prioritizes_ipv4_before_fe80_link_local_and_ipv6_loopback() {
     let peer = CarPlayCtrlPeer {
         instance: "iPhone._carplay-ctrl._tcp.local".into(),
         bt_id: None,
         port: 50867,
         addrs: vec![
-            IpAddr::V4(Ipv4Addr::new(192, 168, 100, 103)),
+            IpAddr::V6(Ipv6Addr::LOCALHOST),
             IpAddr::V6(Ipv6Addr::new(
                 0xfe80, 0, 0, 0, 0xcd7, 0x26a8, 0x647a, 0xec6f,
             )),
+            IpAddr::V4(Ipv4Addr::new(192, 168, 100, 103)),
         ],
     };
     let ordered = prioritized_peer_addrs(&peer, 3);
-    assert_eq!(ordered.len(), 2);
-    match ordered[0] {
-        SocketAddr::V6(v6) => assert_eq!(v6.scope_id(), 3),
-        _ => panic!("expected link-local IPv6 first"),
+    assert_eq!(ordered.len(), 3);
+    assert!(ordered[0].is_ipv4());
+    match ordered[1] {
+        SocketAddr::V6(v6) => {
+            assert_eq!(v6.scope_id(), 3);
+            assert_eq!(v6.ip().segments()[0], 0xfe80);
+        }
+        _ => panic!("expected link-local IPv6 second"),
     }
-    assert!(ordered[1].is_ipv4());
+    match ordered[2] {
+        SocketAddr::V6(v6) => {
+            assert!(v6.ip().is_loopback());
+            assert_eq!(v6.scope_id(), 0);
+        }
+        _ => panic!("expected IPv6 loopback third"),
+    }
 }
 
 #[test]
-fn prioritized_peer_addrs_drops_global_and_ula_ipv6_keeping_link_local_and_ipv4() {
+fn prioritized_peer_addrs_drops_global_and_ula_ipv6_keeping_ipv4_before_link_local() {
     let peer = CarPlayCtrlPeer {
         instance: "iPhone._carplay-ctrl._tcp.local".into(),
         bt_id: None,
@@ -72,26 +83,26 @@ fn prioritized_peer_addrs_drops_global_and_ula_ipv6_keeping_link_local_and_ipv4(
                 0xfd00, 0x1234, 0x200, 0, 0x0001, 0x0002, 0x0003, 0x0004,
             )),
             IpAddr::V6(Ipv6Addr::new(0x2001, 0x0db8, 0x0001, 0x0002, 0, 0, 0, 1)),
-            IpAddr::V4(Ipv4Addr::new(192, 168, 100, 103)),
             IpAddr::V6(Ipv6Addr::new(
                 0xfe80, 0, 0, 0, 0x00aa, 0x00bb, 0x00cc, 0x00dd,
             )),
+            IpAddr::V4(Ipv4Addr::new(192, 168, 100, 103)),
         ],
     };
     let ordered = prioritized_peer_addrs(&peer, 2);
     assert_eq!(ordered.len(), 2);
     assert_eq!(
         ordered[0],
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 168, 100, 103)), 51286)
+    );
+    assert_eq!(
+        ordered[1],
         SocketAddr::V6(SocketAddrV6::new(
             Ipv6Addr::new(0xfe80, 0, 0, 0, 0x00aa, 0x00bb, 0x00cc, 0x00dd),
             51286,
             0,
             2
         ))
-    );
-    assert_eq!(
-        ordered[1],
-        SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 168, 100, 103)), 51286)
     );
 }
 
@@ -203,21 +214,24 @@ fn sticky_demotion_preferred_ip_and_cooldown_survive_mdns_refreshes() {
     assert_eq!(cands_after[0], SocketAddr::new(v4, 51422));
     assert!(cands_after[1].is_ipv6());
 
-    // 5) Fresh SRV port resets demotion/cooldown/preferred history cleanly.
+    // 5) Fresh SRV port resets demotion/cooldown/preferred history cleanly, restoring IPv4-first.
     let t4 = t3 + Duration::from_millis(10);
     rec.on_refresh(
         CarPlayCtrlPeer {
             instance: "iPhone._carplay-ctrl._tcp.local".into(),
             bt_id: None,
             port: 51999,
-            addrs: vec![v4, fe80],
+            addrs: vec![fe80, v4],
         },
         t4,
     );
     assert_eq!(rec.next_try, t4);
     assert!(rec.ip_health.is_empty());
     assert!(rec.ip_health.preferred_ip().is_none());
-    assert!(rec.candidates(2)[0].is_ipv6());
+    let reset_cands = rec.candidates(2);
+    assert_eq!(reset_cands.len(), 2);
+    assert!(reset_cands[0].is_ipv4());
+    assert!(reset_cands[1].is_ipv6());
 }
 
 #[test]
@@ -277,32 +291,65 @@ fn peer_ip_health_enforces_mutual_exclusivity_exclusion_precedence_and_fifo_cap(
 }
 
 #[test]
-fn ordered_peer_addrs_respects_preferred_demoted_and_unreachable_precedence() {
-    let ip_pref = IpAddr::V4(Ipv4Addr::new(192, 168, 100, 10));
-    let ip_fresh = IpAddr::V4(Ipv4Addr::new(192, 168, 100, 11));
-    let ip_demoted = IpAddr::V6(Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 1));
+fn ordered_peer_addrs_respects_preferred_demoted_family_and_unreachable_precedence() {
+    let ip_pref_ll = IpAddr::V6(Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 9));
+    let ip_fresh_v4 = IpAddr::V4(Ipv4Addr::new(192, 168, 100, 11));
+    let ip_fresh_ll = IpAddr::V6(Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 2));
+    let ip_fresh_lo = IpAddr::V6(Ipv6Addr::LOCALHOST);
+    let ip_demoted_v4 = IpAddr::V4(Ipv4Addr::new(192, 168, 100, 10));
+    let ip_demoted_ll = IpAddr::V6(Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 1));
     let ip_unreach = IpAddr::V4(Ipv4Addr::new(192, 168, 100, 12));
     let peer = CarPlayCtrlPeer {
         instance: "Phone._carplay-ctrl._tcp.local".into(),
         bt_id: None,
         port: 50000,
-        addrs: vec![ip_demoted, ip_unreach, ip_fresh, ip_pref],
+        addrs: vec![
+            ip_demoted_ll,
+            ip_demoted_v4,
+            ip_unreach,
+            ip_fresh_lo,
+            ip_fresh_ll,
+            ip_fresh_v4,
+            ip_pref_ll,
+        ],
     };
-    let ordered = ordered_peer_addrs(&peer, 4, Some(ip_pref), &[ip_demoted], &[ip_unreach]);
-    assert_eq!(ordered.len(), 3);
-    assert_eq!(ordered[0].ip(), ip_pref);
-    assert_eq!(ordered[1].ip(), ip_fresh);
-    assert_eq!(ordered[2].ip(), ip_demoted);
+    let ordered = ordered_peer_addrs(
+        &peer,
+        4,
+        Some(ip_pref_ll),
+        &[ip_demoted_ll, ip_demoted_v4],
+        &[ip_unreach],
+    );
+    let ips: Vec<IpAddr> = ordered.iter().map(SocketAddr::ip).collect();
+    assert_eq!(
+        ips,
+        vec![
+            ip_pref_ll,
+            ip_fresh_v4,
+            ip_fresh_ll,
+            ip_fresh_lo,
+            ip_demoted_v4,
+            ip_demoted_ll,
+        ]
+    );
 }
 
 #[test]
-fn parallel_happy_eyeballs_pairs_v6_and_v4_and_connects_with_zero_penalty() {
+fn parallel_happy_eyeballs_pairs_v4_and_v6_and_connects_with_zero_penalty() {
+    let v4_1: SocketAddr = "192.168.100.103:50000".parse().unwrap();
+    let v4_2: SocketAddr = "192.168.100.104:50000".parse().unwrap();
     let ll1: SocketAddr = "[fe80::1]:50000".parse().unwrap();
     let ll2: SocketAddr = "[fe80::2]:50000".parse().unwrap();
-    let v4: SocketAddr = "192.168.100.103:50000".parse().unwrap();
-    // Top fe80:: MUST be paired immediately with top IPv4 at t=0 (not fe80::1 + fe80::2).
-    let batches = plan_parallel_race_batches(&[ll1, ll2, v4]);
-    assert_eq!(batches, vec![vec![ll1, v4], vec![ll2]]);
+    // Top IPv4 MUST be paired immediately with top fe80:: at t=0 (not v4_1 + v4_2).
+    assert_eq!(
+        plan_parallel_race_batches(&[v4_1, v4_2, ll1]),
+        vec![vec![v4_1, ll1], vec![v4_2]]
+    );
+    // And when sticky preferred is fe80::, top fe80:: pairs immediately with top IPv4.
+    assert_eq!(
+        plan_parallel_race_batches(&[ll1, ll2, v4_1]),
+        vec![vec![ll1, v4_1], vec![ll2]]
+    );
 
     // Live loopback race: bind one closed port (refused) + one live HTTP 200 OK listener on IPv4;
     // race them simultaneously in `connect_parallel_race` and verify < 150 ms win.

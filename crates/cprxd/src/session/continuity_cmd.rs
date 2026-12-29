@@ -2,7 +2,7 @@
 //! Inbound `ContinuityCommand` handlers for `control.sock`.
 
 use super::hid_sink::dispatch_continuity_hid;
-use super::policy::resolve_disconnect_targets;
+use super::policy::{ForgetSessionRelation, resolve_disconnect_targets};
 use super::telemetry::format_mode_change_request_summary;
 use super::{DEFAULT_PAIRING_MODE_TIMEOUT, SharedRuntimeState};
 use crate::ipc::{
@@ -222,22 +222,40 @@ fn handle_forget_device(
     bt_mac: Option<String>,
     controller_id: Option<String>,
 ) {
-    let active_peer = state.active_session_peer();
-    state.clear_ctrl_inviter_peers();
-    state.send_mdns_goodbye();
-
+    let raw_mac_supplied = bt_mac
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|m| !m.is_empty());
     let norm_mac = bt_mac.as_deref().and_then(normalize_mac);
-    let (removed, removed_cid, matched, remaining_controllers, eff_mac) =
+    let req_cid = controller_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|c| !c.is_empty())
+        .map(ToOwned::to_owned);
+    if raw_mac_supplied && norm_mac.is_none() && req_cid.is_none() {
+        cprx_err!("FORGET_DEVICE ignored invalid bt_mac={bt_mac:?}");
+        return;
+    }
+
+    let active_peer = state.active_session_peer();
+    let session_active = state.is_session_active();
+    let unqualified_forget = !raw_mac_supplied && req_cid.is_none();
+
+    let (active_mapped_mac, removed, removed_cid, matched, remaining_controllers, eff_mac) =
         if let Ok(mut s) = state.store.lock() {
             s.sync_from_disk();
+            let active_mapped_mac = active_peer
+                .as_ref()
+                .and_then(|(ac, _)| s.mac_for_controller(ac).map(ToOwned::to_owned));
             let (out, persist_err) =
-                s.forget_peer_with_persist_status(bt_mac.as_deref(), controller_id.as_deref());
+                s.forget_peer_with_persist_status(bt_mac.as_deref(), req_cid.as_deref());
             if let Some(e) = persist_err
                 && !is_read_only_fs_error(&e)
             {
                 cprx_err!("ForgetDevice PairingStore update failed: {e}");
             }
             (
+                active_mapped_mac,
                 out.removed_controller,
                 out.removed_controller_id,
                 out.matched.as_str(),
@@ -245,56 +263,89 @@ fn handle_forget_device(
                 out.resolved_bt_mac.or(norm_mac),
             )
         } else {
-            (false, None, "error", 0, norm_mac)
+            (None, false, None, "error", 0, norm_mac)
         };
-    if let Ok(mut g) = state.last_bt_peer_mac.lock()
-        && (eff_mac.is_none() || g.as_ref().map(|(m, _)| m.as_str()) == eff_mac.as_deref())
-    {
-        *g = None;
-    }
     if removed {
         state.info.invalidate_cache();
     }
 
     let active_matches_forget = active_peer.as_ref().is_some_and(|(ac, _)| {
-        removed_cid.as_deref() == Some(ac.as_str())
-            || controller_id.as_deref() == Some(ac.as_str())
+        unqualified_forget
             || remaining_controllers == 0
+            || removed_cid
+                .as_deref()
+                .is_some_and(|c| c.eq_ignore_ascii_case(ac))
+            || req_cid
+                .as_deref()
+                .is_some_and(|c| c.eq_ignore_ascii_case(ac))
+            || (eff_mac.is_some() && eff_mac == active_mapped_mac)
     });
+    let session_relation = if !session_active {
+        ForgetSessionRelation::Idle
+    } else if active_peer.is_none() || active_matches_forget {
+        ForgetSessionRelation::MatchesActive
+    } else {
+        ForgetSessionRelation::UnrelatedActive
+    };
     let forgotten_ip = active_matches_forget
         .then(|| active_peer.as_ref().map(|(_, ip)| *ip))
         .flatten();
-    state.policy.on_forget_device(
+    let policy_outcome = state.policy.on_forget_device(
         Instant::now(),
         eff_mac.clone(),
-        removed_cid.or_else(|| controller_id.clone()),
+        removed_cid.or(req_cid),
         forgotten_ip,
         remaining_controllers,
-        state.session_ctl.is_active(),
+        session_relation,
     );
+
+    if let Ok(mut g) = state.last_bt_peer_mac.lock() {
+        let should_clear = match eff_mac.as_deref() {
+            Some(mac) => g.as_ref().map(|(m, _)| m.as_str()) == Some(mac),
+            None => policy_outcome.teardown_transport,
+        };
+        if should_clear {
+            *g = None;
+        }
+    }
 
     cprx_life!(
         "FORGET_DEVICE",
-        "bt_mac={bt_mac:?} controller_id={controller_id:?} hap_removed={removed} matched={matched} remaining_controllers={remaining_controllers}"
+        "bt_mac={bt_mac:?} controller_id={controller_id:?} hap_removed={removed} matched={matched} remaining_controllers={remaining_controllers} teardown_session={} teardown_transport={}",
+        policy_outcome.teardown_session,
+        policy_outcome.teardown_transport
     );
 
     #[cfg(all(target_os = "linux", feature = "bluez-dbus"))]
     if let Some(ctl) = state.bt_ctl() {
-        if remaining_controllers == 0 {
-            ctl.reset_for_cleared_pairings(eff_mac);
-        } else {
-            ctl.defer_paging(Duration::from_secs(2));
-            ctl.request_disconnect(eff_mac, true);
+        if policy_outcome.teardown_transport {
+            if remaining_controllers == 0 {
+                ctl.reset_for_cleared_pairings(eff_mac);
+            } else {
+                ctl.defer_paging(Duration::from_secs(2));
+                ctl.request_disconnect(eff_mac, true);
+            }
+        } else if let Some(target_mac) = eff_mac {
+            ctl.request_disconnect(Some(target_mac), true);
         }
     }
     #[cfg(not(all(target_os = "linux", feature = "bluez-dbus")))]
     let _ = eff_mac;
-    if remaining_controllers == 0 {
-        state.pause_ctrl_inviter(Duration::from_secs(3));
+
+    if policy_outcome.teardown_transport {
+        state.clear_ctrl_inviter_peers();
+        state.send_mdns_goodbye();
+        if remaining_controllers == 0 {
+            state.pause_ctrl_inviter(Duration::from_secs(3));
+        }
+        state.clear_carplay_incoming();
+        state.restore_bt_coex("forget_device");
     }
-    state.session_ctl.disconnect_active();
-    state.clear_carplay_incoming();
-    state.restore_bt_coex("forget_device");
+    if policy_outcome.teardown_session
+        || (policy_outcome.teardown_transport && active_matches_forget)
+    {
+        state.disconnect_active_session();
+    }
 }
 
 fn handle_clear_pairings(state: &SharedRuntimeState) {

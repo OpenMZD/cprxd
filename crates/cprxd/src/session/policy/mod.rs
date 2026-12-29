@@ -4,10 +4,17 @@
 //! Bluetooth, mDNS, `_carplay-ctrl`, and RTSP.
 
 mod bt_transport;
+mod coex_transitions;
+#[cfg(test)]
+mod forget_tests;
 mod queries;
 #[cfg(test)]
 mod tests;
 mod transitions;
+
+#[cfg(test)]
+pub use transitions::ForgetPolicyOutcome;
+pub use transitions::ForgetSessionRelation;
 
 use super::coex::RadioCoexState;
 use cprx_iap2::bt_cache::normalize_mac;

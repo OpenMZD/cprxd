@@ -180,13 +180,20 @@ fn forget_device_mid_pairing_preserves_deadline_and_keeps_forgotten_peer_across_
 
     policy.enter_pairing_mode(t0, pair_dur, None, false, &stop);
     let t1 = t0 + Duration::from_secs(5);
-    policy.on_forget_device(
+    let out = policy.on_forget_device(
         t1,
         Some(phone_a.into()),
         Some(cid_a.into()),
         Some(ip_a),
         1,
-        false,
+        ForgetSessionRelation::Idle,
+    );
+    assert_eq!(
+        out,
+        ForgetPolicyOutcome {
+            teardown_session: false,
+            teardown_transport: true,
+        }
     );
     assert!(policy.is_explicit_pairing_active(t1));
     assert!(policy.is_user_disconnected());
@@ -398,13 +405,20 @@ fn record_suppressed_does_not_merge_distinct_phones_on_dhcp_ip_reuse() {
     let other_ip: IpAddr = "198.51.100.9".parse().unwrap();
 
     // 1) Phone A is forgotten while holding DHCP lease 198.51.100.5.
-    policy.on_forget_device(
+    let out = policy.on_forget_device(
         t0,
         Some(phone_a.into()),
         Some(cid_a.into()),
         Some(recycled_ip),
         1,
-        true,
+        ForgetSessionRelation::MatchesActive,
+    );
+    assert_eq!(
+        out,
+        ForgetPolicyOutcome {
+            teardown_session: true,
+            teardown_transport: true,
+        }
     );
 
     // 2) Phone B reuses DHCP lease 198.51.100.5 and disconnects -> MUST create a distinct entry
@@ -555,7 +569,21 @@ fn unrelated_forgotten_peer_never_defeats_unscoped_user_disconnected_hold() {
     let ip_a: IpAddr = "198.51.100.11".parse().unwrap();
 
     // 1) Earlier in the drive, Phone C is forgotten; Phone A later connects and goes live.
-    policy.on_forget_device(t0, Some(phone_c.into()), Some(cid_c.into()), None, 1, false);
+    let out = policy.on_forget_device(
+        t0,
+        Some(phone_c.into()),
+        Some(cid_c.into()),
+        None,
+        1,
+        ForgetSessionRelation::Idle,
+    );
+    assert_eq!(
+        out,
+        ForgetPolicyOutcome {
+            teardown_session: false,
+            teardown_transport: true,
+        }
+    );
     assert!(policy.on_session_live(&stop));
     assert!(!policy.is_user_disconnected());
 

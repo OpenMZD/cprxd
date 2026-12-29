@@ -8,18 +8,20 @@
 //! And transparently migrates legacy fragmented BT sidecar files (`bt-controller-map.txt`,
 //! `bt-last.txt`, `bt-rfcomm-channels.txt`) into ONE single atomic persisted file.
 
+mod forget;
 mod format;
 mod migrate;
 mod peers;
 #[cfg(test)]
 mod tests;
 
+pub use forget::{ForgetMatchSource, ForgetPeerOutcome};
 pub use format::{
     format_uuid_bytes, from_hex_32, generate_uuid_v4, is_valid_controller_id, normalize_bt_mac,
     parse_uuid_bytes, to_hex,
 };
 pub use migrate::MigrationReport;
-pub use peers::{BtPeerRecord, ForgetMatchSource, ForgetPeerOutcome};
+pub use peers::BtPeerRecord;
 
 use crate::HapError;
 use ed25519_dalek::{SigningKey, VerifyingKey};

@@ -624,3 +624,53 @@ fn sync_from_disk_preserves_ro_controller_mutations_until_flush_or_external_chan
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn forget_unmapped_controller_id_preserves_other_mapped_peer_rfcomm_and_last_bt_mac() {
+    let dir = fresh_test_dir("forget-unmapped-cid");
+    let path = dir.join("homekit.bin");
+    let cid_a = "11111111-1111-4111-8111-111111111111";
+    let cid_b = "22222222-2222-4222-8222-222222222222";
+    let mac_a = "AA:BB:CC:DD:EE:01";
+    let mac_unmapped = "AA:BB:CC:DD:EE:09";
+    let pk_a = SigningKey::from_bytes(&[0x61; 32])
+        .verifying_key()
+        .to_bytes();
+    let pk_b = SigningKey::from_bytes(&[0x62; 32])
+        .verifying_key()
+        .to_bytes();
+
+    let mut store = PairingStore::load_or_init(&path).unwrap();
+    store.upsert_controller(cid_a.into(), pk_a).unwrap();
+    store.upsert_controller(cid_b.into(), pk_b).unwrap();
+    store.associate_controller_mac(mac_a, cid_a).unwrap();
+    store.set_rfcomm_channel(mac_a, 7).unwrap();
+    store.set_rfcomm_channel(mac_unmapped, 11).unwrap();
+    store.set_last_bt_mac(mac_a).unwrap();
+
+    // Forgetting unmapped cid_b must drop cid_b and clear unmapped RFCOMM entries while
+    // preserving mapped Peer A's controller mapping, RFCOMM channel, and last_bt_mac.
+    let out = store.forget_peer(None, Some(cid_b)).unwrap();
+    assert!(out.removed_controller);
+    assert_eq!(out.removed_controller_id.as_deref(), Some(cid_b));
+    assert_eq!(out.resolved_bt_mac, None);
+    assert_eq!(out.remaining_controllers, 1);
+    assert!(!out.cleared_last_bt_mac);
+    assert!(store.find_controller(cid_a).is_some());
+    assert!(store.find_controller(cid_b).is_none());
+    assert_eq!(store.controller_for_mac(mac_a), Some(cid_a));
+    assert_eq!(store.rfcomm_channel(mac_a), Some(7));
+    assert_eq!(store.rfcomm_channel(mac_unmapped), None);
+    assert_eq!(store.last_bt_mac(), Some(mac_a));
+
+    // Malformed bt_mac without a controller_id must be a strict no-op.
+    let bad = store.forget_peer(Some("not-a-valid-mac"), None).unwrap();
+    assert!(!bad.removed_controller);
+    assert!(!bad.removed_peer_metadata);
+    assert!(!bad.cleared_last_bt_mac);
+    assert_eq!(bad.remaining_controllers, 1);
+    assert_eq!(store.rfcomm_channel(mac_a), Some(7));
+    assert_eq!(store.last_bt_mac(), Some(mac_a));
+
+    let _ = fs::remove_dir_all(&dir);
+}

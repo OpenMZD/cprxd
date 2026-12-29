@@ -338,6 +338,9 @@ impl SharedRuntimeState {
     }
 
     pub fn send_mdns_goodbye(&self) {
+        #[cfg(test)]
+        self.mdns_goodbye_count
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         #[cfg(target_os = "linux")]
         if let Ok(g) = self.mdns_ctl.lock()
             && let Some(ref ctl) = *g
@@ -363,6 +366,9 @@ impl SharedRuntimeState {
     }
 
     pub fn clear_ctrl_inviter_peers(&self) {
+        #[cfg(test)]
+        self.ctrl_inviter_clear_count
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         if let Ok(g) = self.ctrl_inviter.lock()
             && let Some(ref inv) = *g
         {
@@ -371,6 +377,9 @@ impl SharedRuntimeState {
     }
 
     pub fn pause_ctrl_inviter(&self, dur: Duration) {
+        #[cfg(test)]
+        self.ctrl_inviter_pause_count
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         if let Ok(g) = self.ctrl_inviter.lock()
             && let Some(ref inv) = *g
         {

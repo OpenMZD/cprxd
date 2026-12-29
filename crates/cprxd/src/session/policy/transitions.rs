@@ -1,61 +1,76 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Mutating lifecycle, IPC command, call-hijack, and radio-priority transitions on
+//! Mutating lifecycle, pairing, disconnect, forget, and targeted-connect transitions on
 //! [`ConnectionPolicy`].
 
 use super::super::{BT_HANDOFF_AUTH_WINDOW, CONNECT_TARGET_WINDOW};
-use super::{
-    BootstrapCompleteOutcome, CallHijackEdge, CallHijackTransition, CoexEnterOutcome,
-    ConnectionPolicy, DisplacedPeer, HoldMode, SuppressionKind,
-};
+use super::{ConnectionPolicy, ConnectionPolicyInner, DisplacedPeer, HoldMode, SuppressionKind};
 use cprx_iap2::bt_cache::normalize_mac;
 use std::net::IpAddr;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
 
+/// Relation between a `ForgetDevice` command and any currently active CarPlay session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ForgetSessionRelation {
+    Idle,
+    MatchesActive,
+    UnrelatedActive,
+}
+
+/// Transport and session teardown actions computed atomically by
+/// [`ConnectionPolicy::on_forget_device`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ForgetPolicyOutcome {
+    pub teardown_session: bool,
+    pub teardown_transport: bool,
+}
+
+fn target_matches_forget(
+    hold: &HoldMode,
+    norm_mac: Option<&str>,
+    controller_id: Option<&str>,
+    remaining_controllers: usize,
+) -> bool {
+    let HoldMode::TargetedConnect { target_mac, .. } = hold else {
+        return false;
+    };
+    remaining_controllers == 0
+        || (norm_mac.is_none() && controller_id.is_none())
+        || norm_mac == Some(target_mac.as_str())
+}
+
+fn apply_forget_hold(
+    st: &mut ConnectionPolicyInner,
+    now: Instant,
+    has_mac: bool,
+    remaining_controllers: usize,
+) {
+    if remaining_controllers == 0 {
+        st.explicit_pairing_until = None;
+        st.hold = HoldMode::Open;
+    } else if let HoldMode::PairingWindow {
+        until,
+        scoped_to_mac,
+        ..
+    } = st.hold
+        && now < until
+    {
+        st.hold = HoldMode::PairingWindow {
+            until,
+            scoped_to_mac: scoped_to_mac || has_mac,
+            restore_user_disconnect: Some(has_mac),
+        };
+    } else {
+        st.hold = HoldMode::UserDisconnected {
+            scoped_to_mac: has_mac,
+        };
+    }
+}
+
 impl ConnectionPolicy {
-    pub fn set_audio_output_ready(&self, ready: bool) -> CallHijackTransition {
-        let st = self.lock();
-        let bt_call_active = st.bt_call_active;
-        let prev_audio_ready = self.audio_output_ready.swap(ready, Ordering::AcqRel);
-        CallHijackTransition {
-            audio_ready_changed: prev_audio_ready != ready,
-            audio_ready: ready,
-            bt_call_active,
-            edge: CallHijackEdge::from_flags(
-                !prev_audio_ready && bt_call_active,
-                !ready && bt_call_active,
-            ),
-        }
-    }
-
-    pub fn set_bt_call_active(&self, active: bool) -> CallHijackTransition {
-        let mut st = self.lock();
-        let audio_ready = self.audio_output_ready.load(Ordering::Acquire);
-        let was_deferred = !audio_ready && st.bt_call_active;
-        st.bt_call_active = active;
-        CallHijackTransition {
-            audio_ready_changed: false,
-            audio_ready,
-            bt_call_active: active,
-            edge: CallHijackEdge::from_flags(was_deferred, !audio_ready && active),
-        }
-    }
-
-    pub fn clear_bt_call_active(&self) {
-        self.lock().bt_call_active = false;
-    }
-
     pub fn take_disconnect_cmd_active(&self) -> bool {
         let mut st = self.lock();
         std::mem::replace(&mut st.disconnect_cmd_active, false)
-    }
-
-    pub fn set_adapter_pairing(&self, active: bool, stop: &AtomicBool) -> Option<bool> {
-        let now = Instant::now();
-        let mut st = self.lock();
-        st.adapter_pairing = active;
-        let pairing_active = st.is_bt_pairing(now);
-        st.coex.on_pairing_changed(pairing_active, active, stop)
     }
 
     pub fn enter_pairing_mode(
@@ -194,36 +209,62 @@ impl ConnectionPolicy {
         controller_id: Option<String>,
         peer_ip: Option<IpAddr>,
         remaining_controllers: usize,
-        session_active: bool,
-    ) {
+        session_relation: ForgetSessionRelation,
+    ) -> ForgetPolicyOutcome {
         let mut st = self.lock();
         st.prune_expired(now);
-        st.bt_handoff_auth_until = None;
-        st.bt_call_active = false;
-        if session_active {
-            st.disconnect_cmd_active = true;
-        }
-        let has_mac = bt_mac.as_deref().and_then(normalize_mac).is_some();
-        st.record_suppressed(bt_mac, controller_id, peer_ip, SuppressionKind::Forgotten);
-        if remaining_controllers == 0 {
-            st.explicit_pairing_until = None;
-            st.hold = HoldMode::Open;
-        } else if let HoldMode::PairingWindow {
-            until,
-            scoped_to_mac,
-            ..
-        } = st.hold
-            && now < until
-        {
-            st.hold = HoldMode::PairingWindow {
-                until,
-                scoped_to_mac: scoped_to_mac || has_mac,
-                restore_user_disconnect: Some(has_mac),
-            };
-        } else {
-            st.hold = HoldMode::UserDisconnected {
-                scoped_to_mac: has_mac,
-            };
+        let norm_mac = bt_mac.as_deref().and_then(normalize_mac);
+        let has_mac = norm_mac.is_some();
+        let matches_target = target_matches_forget(
+            &st.hold,
+            norm_mac.as_deref(),
+            controller_id.as_deref(),
+            remaining_controllers,
+        );
+        let preserving_unrelated_target = remaining_controllers > 0
+            && matches!(st.hold, HoldMode::TargetedConnect { .. })
+            && !matches_target;
+
+        st.record_suppressed(norm_mac, controller_id, peer_ip, SuppressionKind::Forgotten);
+
+        match session_relation {
+            ForgetSessionRelation::UnrelatedActive => {
+                if matches_target {
+                    st.hold = HoldMode::Open;
+                }
+                if !preserving_unrelated_target {
+                    st.bt_handoff_auth_until = None;
+                }
+                ForgetPolicyOutcome {
+                    teardown_session: false,
+                    teardown_transport: false,
+                }
+            }
+            ForgetSessionRelation::MatchesActive => {
+                st.bt_handoff_auth_until = None;
+                st.bt_call_active = false;
+                st.disconnect_cmd_active = true;
+                apply_forget_hold(&mut st, now, has_mac, remaining_controllers);
+                ForgetPolicyOutcome {
+                    teardown_session: true,
+                    teardown_transport: true,
+                }
+            }
+            ForgetSessionRelation::Idle => {
+                if preserving_unrelated_target {
+                    return ForgetPolicyOutcome {
+                        teardown_session: false,
+                        teardown_transport: false,
+                    };
+                }
+                st.bt_handoff_auth_until = None;
+                st.bt_call_active = false;
+                apply_forget_hold(&mut st, now, has_mac, remaining_controllers);
+                ForgetPolicyOutcome {
+                    teardown_session: false,
+                    teardown_transport: true,
+                }
+            }
         }
     }
 
@@ -337,38 +378,6 @@ impl ConnectionPolicy {
         Ok(st.coex.begin_bootstrap_handoff())
     }
 
-    pub fn on_bt_bootstrap_complete(
-        &self,
-        wifi_creds_sent: bool,
-        stop: &AtomicBool,
-        is_active: impl FnOnce() -> bool,
-    ) -> BootstrapCompleteOutcome {
-        let now = Instant::now();
-        let mut st = self.lock();
-        let audio_ready = self.audio_output_ready.load(Ordering::Acquire);
-        let was_deferred = !audio_ready && st.bt_call_active;
-        st.bt_call_active = false;
-        let call_transition = CallHijackTransition {
-            audio_ready_changed: false,
-            audio_ready,
-            bt_call_active: false,
-            edge: CallHijackEdge::from_flags(was_deferred, false),
-        };
-        let pending_gen = st.coex.take_pending_bootstrap();
-        let pairing_active = st.is_bt_pairing(now);
-        let (run_wd, transitioned) = if wifi_creds_sent && let Some(my_gen) = pending_gen {
-            st.coex
-                .set_off_for_handoff(my_gen, "post_wifi_creds", pairing_active, stop, is_active)
-        } else {
-            (false, false)
-        };
-        BootstrapCompleteOutcome {
-            call_transition,
-            coex_transitioned_to_true: transitioned,
-            watchdog_gen: if run_wd { pending_gen } else { None },
-        }
-    }
-
     pub fn on_session_live(&self, stop: &AtomicBool) -> bool {
         let now = Instant::now();
         let mut st = self.lock();
@@ -381,44 +390,5 @@ impl ConnectionPolicy {
             .retain(|p| matches!(p.kind, SuppressionKind::Forgotten));
         let pairing_active = st.is_bt_pairing(now);
         st.coex.enter_session_live(pairing_active, stop)
-    }
-
-    pub fn enter_coex_off_if_needed(
-        &self,
-        reason: &str,
-        stop: &AtomicBool,
-        is_active: impl FnOnce() -> bool,
-    ) -> CoexEnterOutcome {
-        let now = Instant::now();
-        let mut st = self.lock();
-        if st.coex.is_bootstrap_in_flight() {
-            return CoexEnterOutcome::DeferredForBootstrap;
-        }
-        let pairing_active = st.is_bt_pairing(now);
-        let (wd_gen, transitioned) =
-            st.coex
-                .enter_off_if_needed(reason, pairing_active, stop, is_active);
-        if transitioned {
-            CoexEnterOutcome::Entered {
-                watchdog_gen: wd_gen,
-            }
-        } else {
-            CoexEnterOutcome::Unchanged
-        }
-    }
-
-    pub fn restore_coex_if_gen(
-        &self,
-        expected_gen: u32,
-        reason: &str,
-        is_active: impl FnOnce() -> bool,
-    ) -> bool {
-        self.lock()
-            .coex
-            .restore_if_gen(expected_gen, reason, is_active)
-    }
-
-    pub fn restore_coex_unconditional(&self, reason: &str) -> bool {
-        self.lock().coex.restore_unconditional(reason)
     }
 }

@@ -4,6 +4,7 @@
 mod audio_and_modes;
 mod bt_handoff;
 mod continuity_loop;
+mod forget_device;
 mod location_and_time;
 mod multi_phone_policy;
 mod oem_icons_and_hid;

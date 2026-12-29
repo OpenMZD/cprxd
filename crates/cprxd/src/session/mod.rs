@@ -134,6 +134,14 @@ pub struct SharedRuntimeState {
     pub(in crate::session) mock_session_active: AtomicBool,
     #[cfg(test)]
     pub(in crate::session) mdns_boost_count: AtomicU32,
+    #[cfg(test)]
+    pub(in crate::session) mdns_goodbye_count: AtomicU32,
+    #[cfg(test)]
+    pub(in crate::session) ctrl_inviter_clear_count: AtomicU32,
+    #[cfg(test)]
+    pub(in crate::session) ctrl_inviter_pause_count: AtomicU32,
+    #[cfg(test)]
+    pub(in crate::session) disconnect_active_count: AtomicU32,
 }
 
 impl SharedRuntimeState {
@@ -176,6 +184,14 @@ impl SharedRuntimeState {
             mock_session_active: AtomicBool::new(false),
             #[cfg(test)]
             mdns_boost_count: AtomicU32::new(0),
+            #[cfg(test)]
+            mdns_goodbye_count: AtomicU32::new(0),
+            #[cfg(test)]
+            ctrl_inviter_clear_count: AtomicU32::new(0),
+            #[cfg(test)]
+            ctrl_inviter_pause_count: AtomicU32::new(0),
+            #[cfg(test)]
+            disconnect_active_count: AtomicU32::new(0),
         })
     }
 
@@ -254,6 +270,15 @@ impl SharedRuntimeState {
             return true;
         }
         self.session_ctl.is_active()
+    }
+
+    pub(super) fn disconnect_active_session(&self) {
+        #[cfg(test)]
+        {
+            self.disconnect_active_count.fetch_add(1, Ordering::Relaxed);
+            self.mock_session_active.store(false, Ordering::Release);
+        }
+        self.session_ctl.disconnect_active();
     }
 
     pub fn initial_control_events(&self) -> Vec<ContinuityEvent> {

@@ -193,3 +193,48 @@ fn read_info_and_cold_power_plan() {
     assert!(!powered_plan.needs_power_on());
     assert!(!powered_plan.needs_setting(MGMT_SETTING_SSP));
 }
+
+#[test]
+fn classify_direct_rfcomm_errno_maps_eacces_eperm_and_ekeyrejected_to_auth_failed() {
+    #[cfg(target_os = "linux")]
+    const EKEYREJECTED_CODE: i32 = libc::EKEYREJECTED;
+    #[cfg(not(target_os = "linux"))]
+    const EKEYREJECTED_CODE: i32 = 129;
+
+    assert_eq!(
+        classify_direct_rfcomm_errno(libc::EACCES),
+        DirectRfcommErrnoClass::AuthFailed
+    );
+    assert_eq!(
+        classify_direct_rfcomm_errno(libc::EPERM),
+        DirectRfcommErrnoClass::AuthFailed
+    );
+    assert_eq!(
+        classify_direct_rfcomm_errno(EKEYREJECTED_CODE),
+        DirectRfcommErrnoClass::AuthFailed
+    );
+    assert_eq!(
+        classify_direct_rfcomm_errno(libc::ECONNREFUSED),
+        DirectRfcommErrnoClass::ChannelRefused
+    );
+    assert_eq!(
+        classify_direct_rfcomm_errno(libc::ETIMEDOUT),
+        DirectRfcommErrnoClass::TimedOut
+    );
+    assert_eq!(
+        classify_direct_rfcomm_errno(libc::EHOSTDOWN),
+        DirectRfcommErrnoClass::TimedOut
+    );
+    assert_eq!(
+        classify_direct_rfcomm_errno(libc::EHOSTUNREACH),
+        DirectRfcommErrnoClass::TimedOut
+    );
+    assert_eq!(
+        classify_direct_rfcomm_errno(libc::ENOMEM),
+        DirectRfcommErrnoClass::Unavailable
+    );
+    assert_eq!(
+        classify_direct_rfcomm_errno(libc::EAFNOSUPPORT),
+        DirectRfcommErrnoClass::Unavailable
+    );
+}

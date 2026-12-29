@@ -7,7 +7,7 @@ use super::disconnect::dispatch_async_disconnect;
 use super::handlers::{
     register_method_call_handler, register_owner_watcher, register_properties_watcher,
 };
-use super::pager::maybe_launch_page_attempt;
+use super::page_worker::maybe_launch_page_attempt;
 use super::policy::AdapterPairingTracker;
 use super::shared::{BluezConfig, BluezShared, BtStatusEvent, DisconnectRequest};
 use super::{

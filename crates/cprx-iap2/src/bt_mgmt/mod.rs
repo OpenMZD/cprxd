@@ -234,12 +234,44 @@ pub fn plan_cold_power_on(info: &MgmtControllerInfo) -> ColdPowerPlan {
     ColdPowerPlan::PowerOn { enable_settings }
 }
 
+/// Cross-platform classification of a `connect(2)` / `SO_ERROR` errno returned by a direct
+/// `AF_BLUETOOTH` `BTPROTO_RFCOMM` dial.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DirectRfcommErrnoClass {
+    ChannelRefused,
+    AuthFailed,
+    TimedOut,
+    Unavailable,
+}
+
+/// Classifies a `connect(2)` / `SO_ERROR` errno from a direct `BTPROTO_RFCOMM` dial.
+///
+/// Linux `net/bluetooth/lib.c` (`bt_to_errno`) maps `HCI_ERROR_AUTH_FAILURE` (`0x05`) to
+/// `EACCES`, `HCI_ERROR_PAIRING_NOT_ALLOWED` (`0x18`) to `EPERM`, and
+/// `HCI_ERROR_PIN_OR_KEY_MISSING` (`0x06`) to `EKEYREJECTED` (`129` on Linux).
+pub const fn classify_direct_rfcomm_errno(so_err: i32) -> DirectRfcommErrnoClass {
+    #[cfg(target_os = "linux")]
+    const EKEYREJECTED_CODE: i32 = libc::EKEYREJECTED;
+    #[cfg(not(target_os = "linux"))]
+    const EKEYREJECTED_CODE: i32 = 129;
+
+    match so_err {
+        libc::ECONNREFUSED => DirectRfcommErrnoClass::ChannelRefused,
+        libc::EACCES | libc::EPERM | EKEYREJECTED_CODE => DirectRfcommErrnoClass::AuthFailed,
+        libc::ETIMEDOUT | libc::EHOSTDOWN | libc::EHOSTUNREACH => DirectRfcommErrnoClass::TimedOut,
+        _ => DirectRfcommErrnoClass::Unavailable,
+    }
+}
+
 /// Outcome of a direct `AF_BLUETOOTH` `BTPROTO_RFCOMM` connection attempt.
 #[derive(Debug)]
 pub enum DirectRfcommOutcome {
     Connected(std::os::unix::io::RawFd),
-    /// Remote peer refused the cached RFCOMM server channel (`ECONNREFUSED` — e.g. iOS rotated it).
+    /// Remote peer refused the cached RFCOMM server channel (`ECONNREFUSED`, e.g. iOS rotated it).
     ChannelRefused,
+    /// Bluetooth link authentication or security rejected (`EACCES`, `EPERM`, `EKEYREJECTED`,
+    /// e.g. mismatched or missing LinkKey).
+    AuthFailed(String),
     /// Timed out waiting for peer ACL/RFCOMM (phone not yet in range or radio busy).
     TimedOut,
     /// Aborted because CarPlay went active, disconnect hold armed, or daemon stopped.

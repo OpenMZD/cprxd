@@ -145,6 +145,16 @@ fn handle_device_properties_changed(
 
     let now = Instant::now();
     let ext_pairing = shared.is_external_pairing_active(pairing_tracker);
+    let in_pairing = ext_pairing || shared.cfg.policy.is_explicit_pairing_active(now);
+    let self_induced = shared
+        .pager
+        .lock()
+        .map(|pg| pg.is_self_induced_connected_signal(now, peer_mac.as_deref(), in_pairing))
+        .unwrap_or(false);
+    if self_induced {
+        return;
+    }
+
     if !shared
         .cfg
         .policy
@@ -159,13 +169,23 @@ fn handle_device_properties_changed(
         .map(|mut p| p.should_wake_on_device_connected(peer_mac.as_deref(), now))
         .unwrap_or(true);
     if wake_pager {
-        if let Some(mac) = peer_mac
+        let woken = shared
+            .pager
+            .lock()
+            .map(|mut pg| {
+                pg.on_device_connected_signal_for_peer(
+                    now,
+                    peer_mac.as_deref(),
+                    saw_services_resolved,
+                    in_pairing,
+                )
+            })
+            .unwrap_or(false);
+        if woken
+            && let Some(mac) = peer_mac
             && let Ok(mut g) = shared.last_connected_mac.lock()
         {
             *g = Some(mac);
-        }
-        if let Ok(mut pg) = shared.pager.lock() {
-            pg.on_device_connected_signal(now, saw_services_resolved);
         }
     }
 }

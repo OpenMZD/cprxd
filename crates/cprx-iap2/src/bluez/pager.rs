@@ -3,30 +3,12 @@
 
 use super::{
     CONNECTED_SETTLE_DELAY, PAGE_IN_PROGRESS_MAX_BURST, PAGER_BACKOFF_SECS, PAGER_MAX_ATTEMPTS,
+    SELF_CONNECTED_ECHO_WINDOW,
 };
 use crate::bt_cache::parse_mac;
 use std::time::{Duration, Instant};
 
-#[cfg(feature = "bluez-dbus")]
-use super::dbus_ops::{IAP2_PHONE_UUID, mac_to_device_path};
-#[cfg(feature = "bluez-dbus")]
-use super::policy::AdapterPairingTracker;
-#[cfg(all(feature = "bluez-dbus", target_os = "linux"))]
-use super::rfcomm::try_direct_rfcomm_page;
-#[cfg(feature = "bluez-dbus")]
-use super::shared::{BluezShared, BtStatusEvent, PageInFlightGuard};
-#[cfg(feature = "bluez-dbus")]
-use crate::bt_cache::list_bonded_peers;
-#[cfg(feature = "bluez-dbus")]
-use dbus::blocking::Connection;
-#[cfg(feature = "bluez-dbus")]
-use std::sync::atomic::Ordering;
-#[cfg(feature = "bluez-dbus")]
-use std::sync::{Arc, Mutex};
-#[cfg(feature = "bluez-dbus")]
-use std::thread;
-
-/// Classification of one outbound `Device1.ConnectProfile(IAP2_PHONE_UUID)` attempt.
+/// Classification of one outbound `Device1.ConnectProfile(IAP2_PHONE_UUID)` or direct RFCOMM attempt.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PageAttemptOutcome {
     Ok,
@@ -41,13 +23,23 @@ pub enum PageAttemptOutcome {
 pub fn classify_page_error(msg: &str) -> PageAttemptOutcome {
     if msg.contains("InProgress") || msg.contains("busy") || msg.contains("Busy") {
         PageAttemptOutcome::InProgress
-    } else if msg.contains("Authentication") {
+    } else if msg.contains("Authentication")
+        || msg.contains("Permission denied")
+        || msg.contains("Operation not permitted")
+        || msg.contains("NotPermitted")
+        || msg.contains("NotAuthorized")
+        || msg.contains("Key rejected")
+        || msg.contains("br-connection-key-missing")
+    {
         PageAttemptOutcome::AuthFailed
     } else if msg.contains("DoesNotExist")
         || msg.contains("NotSupported")
         || msg.contains("Connection refused")
         || msg.contains("refused")
         || msg.contains("Protocol not available")
+        || msg.contains("br-connection-profile-unavailable")
+        || msg.contains("Cannot allocate memory")
+        || msg.contains("ENOMEM")
     {
         PageAttemptOutcome::ConnectionRefusedOrUnsupported
     } else if msg.contains("UnknownObject") {
@@ -57,13 +49,21 @@ pub fn classify_page_error(msg: &str) -> PageAttemptOutcome {
     }
 }
 
+#[derive(Debug, Clone)]
+struct OutboundPageTrack {
+    peer_mac: String,
+    gen_id: u32,
+    in_flight: bool,
+    finished_at: Option<Instant>,
+}
+
 /// Bounded exponential-backoff state machine for outbound Bluetooth iAP2 paging.
 ///
 /// Attempt 1 fires immediately on boot/wake (preserving fast ~6 s cold-boot bring-up); failures
-/// step through `1 s -> 2 s -> 4 s -> 8 s -> 15 s` (and `10–30 s` on `Authentication` /
-/// `Connection refused` / `DoesNotExist`), stopping after `PAGER_MAX_ATTEMPTS` (`6`) in calm
-/// passive listen so unbonded or out-of-range phones never trigger infinite `Paired`/`Connecting`
-/// flip-flops.
+/// step through `1 s -> 2 s -> 4 s -> 8 s -> 15 s` (and `10-30 s` on `Authentication` /
+/// `Connection refused` / `DoesNotExist` / `Cannot allocate memory`), stopping after
+/// `PAGER_MAX_ATTEMPTS` (`6`) in calm passive listen so unbonded, out-of-range, or
+/// mismatched-LinkKey phones never trigger infinite self-retriggering page storms.
 #[derive(Debug, Clone)]
 pub struct BtPagerState {
     attempts: u8,
@@ -72,6 +72,7 @@ pub struct BtPagerState {
     next_page_at: Instant,
     gen_id: u32,
     event_triggered: bool,
+    last_page: Option<OutboundPageTrack>,
 }
 
 impl BtPagerState {
@@ -83,6 +84,7 @@ impl BtPagerState {
             next_page_at: now,
             gen_id: 0,
             event_triggered: false,
+            last_page: None,
         }
     }
 
@@ -111,6 +113,10 @@ impl BtPagerState {
     }
 
     /// Resets attempt budget for background paging and arms the next outbound page after `delay`.
+    ///
+    /// Clears any completed outbound-page echo tracker while preserving an actively in-flight
+    /// outbound page tracker until its worker completes so a concurrent ACL echo from an older
+    /// page cannot clobber the fresh wake.
     pub fn reset_and_arm(&mut self, now: Instant, delay: Duration) {
         self.attempts = 0;
         self.in_progress_streak = 0;
@@ -118,6 +124,9 @@ impl BtPagerState {
         self.next_page_at = now + delay;
         self.gen_id = self.gen_id.wrapping_add(1);
         self.event_triggered = false;
+        if self.last_page.as_ref().is_some_and(|lp| !lp.in_flight) {
+            self.last_page = None;
+        }
     }
 
     /// Resets attempt budget for an explicit or event-driven wake (`ConnectSession` or a newly
@@ -125,6 +134,38 @@ impl BtPagerState {
     pub fn reset_and_arm_triggered(&mut self, now: Instant, delay: Duration) {
         self.reset_and_arm(now, delay);
         self.event_triggered = true;
+    }
+
+    /// Returns `true` if a `Device1.PropertiesChanged(Connected=true / ServicesResolved=true)`
+    /// signal for `peer_mac` is a self-induced ACL echo from our own active or recently completed
+    /// outbound page attempt to that same peer (and therefore must NOT reset `attempts = 0` or
+    /// invalidate the in-flight page's `gen_id`).
+    ///
+    /// Returns `false` for different peers, genuine inbound reconnects arriving after
+    /// [`SELF_CONNECTED_ECHO_WINDOW`] (`5 s`) of calm settlement, and fresh pairing signals while
+    /// an active pairing window (`in_pairing`) is open and no outbound page to `peer_mac` is in
+    /// flight.
+    pub fn is_self_induced_connected_signal(
+        &self,
+        now: Instant,
+        peer_mac: Option<&str>,
+        in_pairing: bool,
+    ) -> bool {
+        let Some(ref lp) = self.last_page else {
+            return false;
+        };
+        let same_peer = peer_mac.is_some_and(|m| m.eq_ignore_ascii_case(&lp.peer_mac));
+        if !same_peer {
+            return false;
+        }
+        if lp.in_flight {
+            return true;
+        }
+        if in_pairing {
+            return false;
+        }
+        lp.finished_at
+            .is_some_and(|t| now.saturating_duration_since(t) < SELF_CONNECTED_ECHO_WINDOW)
     }
 
     /// Arms an outbound page on `Device1.PropertiesChanged`:
@@ -139,11 +180,61 @@ impl BtPagerState {
         self.reset_and_arm_triggered(now, delay);
     }
 
-    /// Marks the start of an outbound page attempt, clearing any one-shot event trigger and
-    /// returning the generation ID to match against `record_outcome`.
+    /// Peer-aware variant of [`Self::on_device_connected_signal`] that ignores self-induced
+    /// `Connected=true` / `ServicesResolved=true` echoes from our own active or recently
+    /// completed outbound page attempt to `peer_mac`. Returns `true` iff the pager was woken.
+    pub fn on_device_connected_signal_for_peer(
+        &mut self,
+        now: Instant,
+        peer_mac: Option<&str>,
+        services_resolved: bool,
+        in_pairing: bool,
+    ) -> bool {
+        if self.is_self_induced_connected_signal(now, peer_mac, in_pairing) {
+            return false;
+        }
+        self.on_device_connected_signal(now, services_resolved);
+        true
+    }
+
+    /// Marks the start of an outbound page attempt without peer-echo tracking (unit tests and
+    /// callers without a target MAC), returning the generation ID to match against `record_outcome`.
     pub fn begin_attempt(&mut self) -> u32 {
         self.event_triggered = false;
         self.gen_id
+    }
+
+    /// Marks the start of an outbound page attempt targeting `peer_mac`, recording `peer_mac` as
+    /// in-flight so ACL `Connected=true` echoes from this attempt cannot reset the attempt budget
+    /// or invalidate `launched_gen`.
+    pub fn begin_attempt_for(&mut self, peer_mac: &str) -> u32 {
+        self.event_triggered = false;
+        self.last_page = Some(OutboundPageTrack {
+            peer_mac: peer_mac.to_ascii_uppercase(),
+            gen_id: self.gen_id,
+            in_flight: true,
+            finished_at: None,
+        });
+        self.gen_id
+    }
+
+    /// Marks an in-flight outbound attempt complete without consuming attempt budget or advancing
+    /// backoff (used when cold-boot direct RFCOMM hands off cleanly to BlueZ `ConnectProfile` on
+    /// channel rotation, timeout, or connection success).
+    pub fn finish_attempt_without_backoff(&mut self, launched_gen: u32, now: Instant) {
+        if let Some(ref mut lp) = self.last_page
+            && lp.gen_id == launched_gen
+        {
+            lp.in_flight = false;
+            lp.finished_at = Some(now);
+        }
+    }
+
+    /// Aborts a started attempt whose worker thread failed to spawn, releasing `in_flight` and
+    /// deferring the next page by at least `delay`.
+    pub fn abort_attempt(&mut self, launched_gen: u32, now: Instant, delay: Duration) {
+        self.finish_attempt_without_backoff(launched_gen, now);
+        self.defer_at_least(now, delay);
     }
 
     /// Delays the next outbound page to at least `now + delay` without resetting attempt budget.
@@ -170,13 +261,20 @@ impl BtPagerState {
 
     /// Applies the outcome of an outbound page launched at `launched_gen`.
     /// Stale completions (when `launched_gen != self.gen_id`, e.g. a fresh `ConnectSession` or
-    /// `ServicesResolved` arrived mid-flight) are ignored so fresh wakes are never clobbered.
+    /// different-peer wake arrived mid-flight) still release `in_flight` on their matching tracker
+    /// while ignoring the stale backoff so fresh wakes are never clobbered.
     pub fn record_outcome(
         &mut self,
         launched_gen: u32,
         now: Instant,
         outcome: PageAttemptOutcome,
     ) -> Option<Duration> {
+        if let Some(ref mut lp) = self.last_page
+            && lp.gen_id == launched_gen
+        {
+            lp.in_flight = false;
+            lp.finished_at = Some(now);
+        }
         if launched_gen != self.gen_id {
             return None;
         }
@@ -301,142 +399,5 @@ impl RefusedRfcommCache {
 
     pub fn clear_all(&mut self) {
         self.entries.clear();
-    }
-}
-
-/// Evaluates paging gates and spawns one bounded outbound page worker (`cprx-bt-page`) when due.
-#[cfg(feature = "bluez-dbus")]
-pub(super) fn maybe_launch_page_attempt(
-    shared: &Arc<BluezShared>,
-    pairing_tracker: &Mutex<AdapterPairingTracker>,
-    bluez_ready: bool,
-    pairing_now: bool,
-) {
-    let wifi_now = shared.wifi_carplay_active.load(Ordering::Relaxed);
-    let now = Instant::now();
-    let (ready_to_page, pager_event_triggered) = shared
-        .pager
-        .lock()
-        .map(|pg| (pg.is_due(now), pg.is_event_triggered()))
-        .unwrap_or((false, false));
-    let paging_paused = shared
-        .pause_paging
-        .lock()
-        .map(|p| p.is_paused(now))
-        .unwrap_or(false);
-    let hold_active = shared.cfg.policy.is_paging_suppressed(now);
-    let disc_suppress = pairing_now
-        || pairing_tracker
-            .lock()
-            .map(|t| t.is_discoverable())
-            .unwrap_or(false);
-    let allow_page = !paging_paused && !hold_active && (pager_event_triggered || !disc_suppress);
-
-    if !(bluez_ready
-        && !wifi_now
-        && allow_page
-        && !shared.active_rfcomm.load(Ordering::Relaxed)
-        && !shared.page_in_flight.load(Ordering::Relaxed)
-        && ready_to_page)
-    {
-        return;
-    }
-
-    let adapter_mac = shared
-        .adapter_mac_state
-        .lock()
-        .map(|g| g.0.clone())
-        .unwrap_or_default();
-    let last_conn_opt = shared
-        .last_connected_mac
-        .lock()
-        .ok()
-        .and_then(|g| g.clone());
-    let bt_last_opt = shared.cfg.peer_cache.last_bt_mac();
-    let bonded = list_bonded_peers(&shared.cfg.bt_lib_dir, &adapter_mac);
-    let raw_candidates = collect_paging_candidates(
-        &adapter_mac,
-        last_conn_opt.as_deref(),
-        bt_last_opt.as_deref(),
-        shared.cfg.explicit_bt_mac.as_deref(),
-        &bonded,
-    );
-    let candidates = shared
-        .cfg
-        .policy
-        .filter_paging_candidates(raw_candidates, now);
-
-    let target_and_gen = shared.pager.lock().ok().and_then(|mut pg| {
-        if let Some(mac) = pg.pick_candidate(&candidates).map(str::to_string) {
-            Some((mac, pg.begin_attempt()))
-        } else {
-            // Zero bonded candidates -> re-check calmly without consuming budget.
-            pg.defer_at_least(now, Duration::from_millis(500));
-            None
-        }
-    });
-    let Some((peer_mac, launched_gen)) = target_and_gen else {
-        return;
-    };
-    let Some(page_guard) = shared.try_claim_page_in_flight() else {
-        return;
-    };
-    shared.emit(BtStatusEvent::PageSent {
-        peer_mac: peer_mac.clone(),
-    });
-
-    let shared_w = Arc::clone(shared);
-    if let Err(e) = thread::Builder::new()
-        .name("cprx-bt-page".into())
-        .spawn(move || run_bt_page_worker(shared_w, peer_mac, launched_gen, page_guard))
-    {
-        if let Ok(mut pg) = shared.pager.lock() {
-            pg.defer_at_least(Instant::now(), Duration::from_secs(2));
-        }
-        shared.emit(BtStatusEvent::Error(format!(
-            "spawn cprx-bt-page thread failed: {e}"
-        )));
-    }
-}
-
-#[cfg(feature = "bluez-dbus")]
-fn run_bt_page_worker(
-    shared: Arc<BluezShared>,
-    peer_mac: String,
-    launched_gen: u32,
-    _page_guard: PageInFlightGuard,
-) {
-    // Prefer direct `AF_BLUETOOTH` `BTPROTO_RFCOMM` when a cached channel exists, falling
-    // straight through to BlueZ `Device1.ConnectProfile` on channel rotation.
-    #[cfg(target_os = "linux")]
-    let direct_outcome = try_direct_rfcomm_page(&shared, &peer_mac);
-    #[cfg(not(target_os = "linux"))]
-    let direct_outcome: Option<PageAttemptOutcome> = None;
-
-    let final_outcome = direct_outcome.unwrap_or_else(|| {
-        let dev_path = mac_to_device_path(&shared.cfg.hci, &peer_mac);
-        match Connection::new_system() {
-            Ok(c) => {
-                let dev_proxy = c.with_proxy("org.bluez", &dev_path, Duration::from_millis(2500));
-                let res: Result<(), dbus::Error> = dev_proxy.method_call(
-                    "org.bluez.Device1",
-                    "ConnectProfile",
-                    (IAP2_PHONE_UUID,),
-                );
-                match res {
-                    Ok(()) => PageAttemptOutcome::Ok,
-                    Err(err) => classify_page_error(&err.to_string()),
-                }
-            }
-            Err(err) => {
-                shared.emit(BtStatusEvent::Error(format!(
-                    "cprx-bt-page dbus connect failed: {err}"
-                )));
-                PageAttemptOutcome::OtherError
-            }
-        }
-    });
-    if let Ok(mut pg) = shared.pager.lock() {
-        pg.record_outcome(launched_gen, Instant::now(), final_outcome);
     }
 }

@@ -10,6 +10,8 @@ mod disconnect;
 mod event_loop;
 #[cfg(feature = "bluez-dbus")]
 mod handlers;
+#[cfg(feature = "bluez-dbus")]
+mod page_worker;
 mod pager;
 mod policy;
 #[cfg(feature = "bluez-dbus")]
@@ -60,6 +62,11 @@ pub const BT_DISCONNECT_POLL_INTERVAL: Duration = Duration::from_millis(20);
 /// Settle window after `Device1.Connected=true` before firing an outbound `ConnectProfile` page,
 /// letting SSP/SDP and iPhone's inbound RFCOMM ch 19 connection win without RFCOMM glare.
 pub const CONNECTED_SETTLE_DELAY: Duration = Duration::from_millis(300);
+/// Post-attempt echo window during which `Device1.Connected=true` / `ServicesResolved=true`
+/// signals for the same peer we just paged are treated as self-induced ACL flaps from our own
+/// outbound attempt rather than fresh inbound wakes (covers residual kernel 5.12 s `Page_Timeout`
+/// and delayed BlueZ D-Bus signal delivery).
+pub const SELF_CONNECTED_ECHO_WINDOW: Duration = Duration::from_secs(5);
 /// Bounded exponential backoff steps (`1 s -> 2 s -> 4 s -> 8 s -> 15 s`) for outbound BT paging.
 pub const PAGER_BACKOFF_SECS: [u64; 5] = [1, 2, 4, 8, 15];
 /// Maximum consecutive outbound BT page attempts before entering calm passive listen until

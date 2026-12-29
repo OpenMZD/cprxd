@@ -215,6 +215,78 @@ fn accept_direct_rfcomm_fd(
     spawn_rfcomm_worker(fd, peer_mac, persist_bt_last, shared, active_guard);
 }
 
+#[cfg(target_os = "linux")]
+fn handle_boot_direct_rfcomm_outcome(
+    shared: &Arc<BluezShared>,
+    peer_mac: String,
+    channel: u8,
+    launched_gen: u32,
+    outcome: DirectRfcommOutcome,
+) {
+    match outcome {
+        DirectRfcommOutcome::Connected(fd) => {
+            if let Ok(mut pg) = shared.pager.lock() {
+                pg.finish_attempt_without_backoff(launched_gen, Instant::now());
+            }
+            // `peer_mac` was just read verbatim from `bt-last.txt` above: skip redundant disk I/O.
+            accept_direct_rfcomm_fd(
+                fd,
+                peer_mac,
+                channel,
+                false,
+                shared.is_direct_rfcomm_suppressed(),
+                shared,
+            );
+        }
+        DirectRfcommOutcome::ChannelRefused => {
+            if let Ok(mut pg) = shared.pager.lock() {
+                pg.finish_attempt_without_backoff(launched_gen, Instant::now());
+            }
+            record_refused_direct_channel(shared, &peer_mac, channel);
+        }
+        DirectRfcommOutcome::AuthFailed(msg) => {
+            if let Ok(mut pg) = shared.pager.lock() {
+                pg.record_outcome(launched_gen, Instant::now(), PageAttemptOutcome::AuthFailed);
+            }
+            shared.emit(BtStatusEvent::DirectRfcomm {
+                peer_mac,
+                channel,
+                outcome: format!("auth_failed({msg})"),
+            });
+        }
+        DirectRfcommOutcome::TimedOut => {
+            if let Ok(mut pg) = shared.pager.lock() {
+                pg.finish_attempt_without_backoff(launched_gen, Instant::now());
+            }
+            shared.emit(BtStatusEvent::DirectRfcomm {
+                peer_mac,
+                channel,
+                outcome: "timeout_fallback".into(),
+            });
+        }
+        DirectRfcommOutcome::Aborted => {
+            if let Ok(mut pg) = shared.pager.lock() {
+                pg.finish_attempt_without_backoff(launched_gen, Instant::now());
+            }
+            shared.emit(BtStatusEvent::DirectRfcomm {
+                peer_mac,
+                channel,
+                outcome: "aborted".into(),
+            });
+        }
+        DirectRfcommOutcome::Unavailable(msg) => {
+            if let Ok(mut pg) = shared.pager.lock() {
+                pg.finish_attempt_without_backoff(launched_gen, Instant::now());
+            }
+            shared.emit(BtStatusEvent::DirectRfcomm {
+                peer_mac,
+                channel,
+                outcome: format!("unavailable_fallback({msg})"),
+            });
+        }
+    }
+}
+
 /// Zero-D-Bus cold-boot fast connector: runs immediately at `DAEMON_START + ~5 ms` before
 /// `dbus-daemon` / `bluetoothd` even start, bringing up `hci0` via Linux MGMT (`SET_BREDR`,
 /// `SET_SSP`, `SET_CONNECTABLE`, `SET_FAST_CONNECTABLE`, `LOAD_LINK_KEYS`, `SET_POWERED`) if cold
@@ -278,53 +350,23 @@ pub(super) fn run_direct_rfcomm_boot_fast_path(shared: Arc<BluezShared>) {
         return;
     }
 
+    let launched_gen = shared
+        .pager
+        .lock()
+        .map(|mut pg| pg.begin_attempt_for(&peer_mac))
+        .unwrap_or(0);
     shared.emit(BtStatusEvent::PageSent {
         peer_mac: peer_mac.clone(),
     });
 
-    match crate::bt_mgmt::linux::connect_direct_rfcomm(
+    let outcome = crate::bt_mgmt::linux::connect_direct_rfcomm(
         local_adapter_mac,
         peer_bytes,
         channel,
         DIRECT_RFCOMM_BOOT_TIMEOUT,
         || shared.is_direct_rfcomm_suppressed(),
-    ) {
-        DirectRfcommOutcome::Connected(fd) => {
-            // `peer_mac` was just read verbatim from `bt-last.txt` above: skip redundant disk I/O.
-            accept_direct_rfcomm_fd(
-                fd,
-                peer_mac,
-                channel,
-                false,
-                shared.is_direct_rfcomm_suppressed(),
-                &shared,
-            );
-        }
-        DirectRfcommOutcome::ChannelRefused => {
-            record_refused_direct_channel(&shared, &peer_mac, channel);
-        }
-        DirectRfcommOutcome::TimedOut => {
-            shared.emit(BtStatusEvent::DirectRfcomm {
-                peer_mac,
-                channel,
-                outcome: "timeout_fallback".into(),
-            });
-        }
-        DirectRfcommOutcome::Aborted => {
-            shared.emit(BtStatusEvent::DirectRfcomm {
-                peer_mac,
-                channel,
-                outcome: "aborted".into(),
-            });
-        }
-        DirectRfcommOutcome::Unavailable(msg) => {
-            shared.emit(BtStatusEvent::DirectRfcomm {
-                peer_mac,
-                channel,
-                outcome: format!("unavailable_fallback({msg})"),
-            });
-        }
-    }
+    );
+    handle_boot_direct_rfcomm_outcome(&shared, peer_mac, channel, launched_gen, outcome);
 }
 
 /// Attempts direct `AF_BLUETOOTH` `BTPROTO_RFCOMM` paging on a cached channel before falling
@@ -371,6 +413,14 @@ pub(super) fn try_direct_rfcomm_page(
         DirectRfcommOutcome::ChannelRefused => {
             record_refused_direct_channel(shared, peer_mac, ch);
             None
+        }
+        DirectRfcommOutcome::AuthFailed(msg) => {
+            shared.emit(BtStatusEvent::DirectRfcomm {
+                peer_mac: peer_mac.to_string(),
+                channel: ch,
+                outcome: format!("auth_failed({msg})"),
+            });
+            Some(PageAttemptOutcome::AuthFailed)
         }
         DirectRfcommOutcome::TimedOut => Some(PageAttemptOutcome::OtherError),
         DirectRfcommOutcome::Aborted => Some(PageAttemptOutcome::Ok),

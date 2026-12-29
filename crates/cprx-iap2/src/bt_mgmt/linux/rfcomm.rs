@@ -3,7 +3,9 @@
 
 use super::{AF_BLUETOOTH, OwnedFdGuard};
 use crate::bt_cache::{MAX_RFCOMM_CHANNEL, MIN_RFCOMM_CHANNEL};
-use crate::bt_mgmt::{DirectRfcommOutcome, mac_to_bdaddr_le};
+use crate::bt_mgmt::{
+    DirectRfcommErrnoClass, DirectRfcommOutcome, classify_direct_rfcomm_errno, mac_to_bdaddr_le,
+};
 use std::io;
 use std::os::unix::io::RawFd;
 use std::time::{Duration, Instant};
@@ -168,19 +170,18 @@ fn wait_rfcomm_connect<F: Fn() -> bool>(
         if so_err == 0 {
             return DirectRfcommOutcome::Connected(guard.into_raw_fd());
         }
-        if so_err == libc::ECONNREFUSED {
-            return DirectRfcommOutcome::ChannelRefused;
-        }
-        if matches!(
-            so_err,
-            libc::ETIMEDOUT | libc::EHOSTDOWN | libc::EHOSTUNREACH
-        ) {
-            return DirectRfcommOutcome::TimedOut;
-        }
-        return DirectRfcommOutcome::Unavailable(format!(
-            "RFCOMM connect SO_ERROR={so_err} ({})",
-            io::Error::from_raw_os_error(so_err)
-        ));
+        return match classify_direct_rfcomm_errno(so_err) {
+            DirectRfcommErrnoClass::ChannelRefused => DirectRfcommOutcome::ChannelRefused,
+            DirectRfcommErrnoClass::AuthFailed => DirectRfcommOutcome::AuthFailed(format!(
+                "RFCOMM connect SO_ERROR={so_err} ({})",
+                io::Error::from_raw_os_error(so_err)
+            )),
+            DirectRfcommErrnoClass::TimedOut => DirectRfcommOutcome::TimedOut,
+            DirectRfcommErrnoClass::Unavailable => DirectRfcommOutcome::Unavailable(format!(
+                "RFCOMM connect SO_ERROR={so_err} ({})",
+                io::Error::from_raw_os_error(so_err)
+            )),
+        };
     }
 }
 
@@ -225,7 +226,16 @@ where
         Some(libc::EINPROGRESS) | Some(libc::EAGAIN) => {
             wait_rfcomm_connect(guard, timeout, should_abort)
         }
-        Some(libc::ECONNREFUSED) => DirectRfcommOutcome::ChannelRefused,
-        _ => DirectRfcommOutcome::Unavailable(format!("RFCOMM connect failed: {err}")),
+        Some(code) => match classify_direct_rfcomm_errno(code) {
+            DirectRfcommErrnoClass::ChannelRefused => DirectRfcommOutcome::ChannelRefused,
+            DirectRfcommErrnoClass::AuthFailed => {
+                DirectRfcommOutcome::AuthFailed(format!("RFCOMM connect failed: {err}"))
+            }
+            DirectRfcommErrnoClass::TimedOut => DirectRfcommOutcome::TimedOut,
+            DirectRfcommErrnoClass::Unavailable => {
+                DirectRfcommOutcome::Unavailable(format!("RFCOMM connect failed: {err}"))
+            }
+        },
+        None => DirectRfcommOutcome::Unavailable(format!("RFCOMM connect failed: {err}")),
     }
 }

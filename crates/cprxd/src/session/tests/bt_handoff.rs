@@ -4,7 +4,7 @@
 use super::{make_test_state, make_test_state_with};
 use crate::ipc::{ContinuityCommand, ContinuityEvent};
 use crate::session::{
-    BT_HANDOFF_AUTH_WINDOW, CONNECT_TARGET_WINDOW, DaemonRtspCallbacks,
+    BT_HANDOFF_AUTH_WINDOW, CONNECT_TARGET_WINDOW, DaemonRtspCallbacks, PostCredsHandoffOutcome,
     post_creds_paging_pause_duration,
 };
 use cprx_hap::store::PairingStore;
@@ -29,6 +29,7 @@ fn mdns_ctrl_found_defers_coex_and_duplicate_disconnect_during_post_creds_detach
             .unwrap()
             .public_key_bytes();
         store.upsert_controller(cid_a.into(), pk_a).unwrap();
+        store.associate_controller_mac(mac_a, cid_a).unwrap();
     });
     let rtsp_cb = DaemonRtspCallbacks {
         state: Arc::clone(&st),
@@ -40,9 +41,11 @@ fn mdns_ctrl_found_defers_coex_and_duplicate_disconnect_during_post_creds_detach
         addrs: vec![IpAddr::V4(Ipv4Addr::new(198, 51, 100, 120))],
     };
 
-    let my_gen = st
-        .begin_post_creds_handoff(Some(mac_a.into()))
-        .expect("handoff gen");
+    let PostCredsHandoffOutcome::PairedCoexGen(my_gen) =
+        st.begin_post_creds_handoff(Some(mac_a.into()))
+    else {
+        panic!("paired phone must arm coex handoff gen");
+    };
     assert!(st.is_bt_bootstrap_in_flight());
     let _ = st.continuity_out.drain_all();
 
@@ -91,28 +94,32 @@ fn mdns_ctrl_found_defers_coex_and_duplicate_disconnect_during_post_creds_detach
 #[test]
 fn post_creds_handoff_completes_after_deferred_mdns_and_rtsp_and_session_live_overrides() {
     let cid_a = "11111111-1111-4111-8111-111111111111";
+    let mac_a = "02:AA:BB:CC:DD:01";
     let (dir, st, stop) = make_test_state_with("detach-handoff", |dir, cfg, store| {
         cfg.iap2.wifi_iap2 = false;
         let pk_a = PairingStore::generate_fresh(dir.join("ka.bin"))
             .unwrap()
             .public_key_bytes();
         store.upsert_controller(cid_a.into(), pk_a).unwrap();
+        store.associate_controller_mac(mac_a, cid_a).unwrap();
     });
     let rtsp_cb = DaemonRtspCallbacks {
         state: Arc::clone(&st),
     };
     let peer = CarPlayCtrlPeer {
         instance: "TestPhone._carplay-ctrl._tcp.local".into(),
-        bt_id: Some("02:AA:BB:CC:DD:01".into()),
+        bt_id: Some(mac_a.into()),
         port: 51325,
         addrs: vec![IpAddr::V6(Ipv6Addr::new(
             0xfe80, 0, 0, 0, 0x0011, 0x0022, 0x0033, 0x0055,
         ))],
     };
 
-    let my_gen = st
-        .begin_post_creds_handoff(Some("02:AA:BB:CC:DD:01".into()))
-        .expect("handoff gen");
+    let PostCredsHandoffOutcome::PairedCoexGen(my_gen) =
+        st.begin_post_creds_handoff(Some(mac_a.into()))
+    else {
+        panic!("paired phone must arm coex handoff gen");
+    };
     assert!(
         st.prepare_mdns_ctrl_handoff(&peer)
             .deferred_for_post_creds_detach
@@ -128,10 +135,10 @@ fn post_creds_handoff_completes_after_deferred_mdns_and_rtsp_and_session_live_ov
 
     st.restore_bt_coex("test_reset");
     assert!(!st.policy.is_wifi_priority());
-    assert!(
-        st.begin_post_creds_handoff(Some("02:AA:BB:CC:DD:01".into()))
-            .is_some()
-    );
+    assert!(matches!(
+        st.begin_post_creds_handoff(Some(mac_a.into())),
+        PostCredsHandoffOutcome::PairedCoexGen(_)
+    ));
     rtsp_cb.on_session_live(Some("TestPhone".into()), ReverseEventSender::new());
     assert!(st.policy.is_wifi_priority());
     st.on_bt_bootstrap_complete(true);
@@ -144,20 +151,24 @@ fn post_creds_handoff_completes_after_deferred_mdns_and_rtsp_and_session_live_ov
 #[test]
 fn pair_verify_during_post_creds_detach_immediately_applies_wifi_coex_on_bootstrap_complete() {
     let cid_a = "11111111-1111-4111-8111-111111111111";
+    let mac_a = "AA:BB:CC:DD:EE:01";
     let (dir, st, stop) = make_test_state_with("detach-pv", |dir, cfg, store| {
         cfg.iap2.wifi_iap2 = false;
         let pk_a = PairingStore::generate_fresh(dir.join("ka.bin"))
             .unwrap()
             .public_key_bytes();
         store.upsert_controller(cid_a.into(), pk_a).unwrap();
+        store.associate_controller_mac(mac_a, cid_a).unwrap();
     });
     let rtsp_cb = DaemonRtspCallbacks {
         state: Arc::clone(&st),
     };
 
-    let my_gen = st
-        .begin_post_creds_handoff(Some("AA:BB:CC:DD:EE:01".into()))
-        .expect("handoff gen");
+    let PostCredsHandoffOutcome::PairedCoexGen(my_gen) =
+        st.begin_post_creds_handoff(Some(mac_a.into()))
+    else {
+        panic!("paired phone must arm coex handoff gen");
+    };
     let _ = st.continuity_out.drain_all();
 
     st.mock_session_active.store(true, Ordering::Release);
@@ -186,11 +197,13 @@ fn pair_verify_during_post_creds_detach_immediately_applies_wifi_coex_on_bootstr
 #[test]
 fn rtsp_accept_pauses_ctrl_inviter_during_post_creds_detach_and_deferred_radio_switch() {
     let cid_a = "11111111-1111-4111-8111-111111111111";
+    let mac_a = "AA:BB:CC:DD:EE:01";
     let (dir, st, stop) = make_test_state_with("rtsp-pause-inv", |dir, _cfg, store| {
         let pk_a = PairingStore::generate_fresh(dir.join("ka.bin"))
             .unwrap()
             .public_key_bytes();
         store.upsert_controller(cid_a.into(), pk_a).unwrap();
+        store.associate_controller_mac(mac_a, cid_a).unwrap();
     });
     let rtsp_cb = DaemonRtspCallbacks {
         state: Arc::clone(&st),
@@ -227,10 +240,10 @@ fn rtsp_accept_pauses_ctrl_inviter_during_post_creds_detach_and_deferred_radio_s
     );
     st.set_ctrl_inviter(inviter.clone());
 
-    assert!(
-        st.begin_post_creds_handoff(Some("AA:BB:CC:DD:EE:01".into()))
-            .is_some()
-    );
+    assert!(matches!(
+        st.begin_post_creds_handoff(Some(mac_a.into())),
+        PostCredsHandoffOutcome::PairedCoexGen(_)
+    ));
     rtsp_cb.on_rtsp_accepted("127.0.0.1:50843");
     assert!(inviter.is_paused());
     assert!(!st.policy.is_wifi_priority());
@@ -266,7 +279,7 @@ fn post_creds_pause_durations_120s_target_affinity_and_session_state_peer_meta()
     assert_eq!(BT_HANDOFF_AUTH_WINDOW, Duration::from_secs(120));
     assert_eq!(
         post_creds_paging_pause_duration(false),
-        Duration::from_secs(45)
+        Duration::from_secs(30)
     );
     assert_eq!(
         post_creds_paging_pause_duration(true),
@@ -358,10 +371,20 @@ fn post_creds_coex_off_reboosts_mdns_when_idle_and_respects_active_or_suppressed
     assert_eq!(st.mdns_boost_count.load(Ordering::Relaxed), 1);
     st.clear_mdns_autoconnect_suppression();
 
-    assert!(
-        st.begin_post_creds_handoff(Some("58:E2:8F:45:90:A9".into()))
-            .is_some()
-    );
+    let mac_paired = "58:E2:8F:45:90:A9";
+    let cid_paired = "99999999-1111-4111-8111-111111111111";
+    let pk_paired = PairingStore::generate_fresh(dir.join("kp.bin"))
+        .unwrap()
+        .public_key_bytes();
+    {
+        let mut s = st.store.lock().unwrap();
+        s.upsert_controller(cid_paired.into(), pk_paired).unwrap();
+        s.associate_controller_mac(mac_paired, cid_paired).unwrap();
+    }
+    assert!(matches!(
+        st.begin_post_creds_handoff(Some(mac_paired.into())),
+        PostCredsHandoffOutcome::PairedCoexGen(_)
+    ));
     assert!(st.mdns_boost_count.load(Ordering::Relaxed) >= 2);
     st.on_bt_bootstrap_complete(true);
     assert_eq!(st.mdns_boost_count.load(Ordering::Relaxed), 3);
@@ -443,6 +466,120 @@ fn active_call_mid_wifi_handoff_defers_ctrl_invite_and_mdns_until_ready_or_call_
         st.mdns_boost_count.load(Ordering::Relaxed),
         boosts_before3 + 1
     );
+
+    stop.store(true, Ordering::SeqCst);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn unpaired_post_creds_handoff_keeps_balanced_coex_until_mdns_arrival_cancels_hold() {
+    let mac_b = "02:AA:BB:CC:DD:02";
+    let (dir, st, stop) = make_test_state_with("unpaired-mdns", |_, cfg, _| {
+        cfg.options.bt_disable_on_iap2 = true;
+    });
+    let peer = CarPlayCtrlPeer {
+        instance: "FreshPhone._carplay-ctrl._tcp.local".into(),
+        bt_id: Some("02:aa:bb:cc:dd:02".into()),
+        port: 51325,
+        addrs: vec![IpAddr::V4(Ipv4Addr::new(198, 51, 100, 130))],
+    };
+
+    assert_eq!(
+        st.begin_post_creds_handoff(Some(mac_b.into())),
+        PostCredsHandoffOutcome::UnpairedHold
+    );
+    assert!(!st.is_bt_bootstrap_in_flight());
+    assert!(st.is_pair_setup_allowed());
+    assert!(!st.policy.is_wifi_priority());
+    let _ = st.continuity_out.drain_all();
+
+    // Passive RFCOMM exit (e.g. PeerEof / timeout) without Wi-Fi arrival must NOT flip
+    // wifi_priority or arm a connect watchdog.
+    st.on_bt_bootstrap_complete(true);
+    assert!(!st.policy.is_wifi_priority());
+    assert!(st.next_timer_deadline().is_none());
+    assert!(st.continuity_out.drain_all().is_empty());
+
+    // Wi-Fi arrival via _carplay-ctrl._tcp immediately cancels the unpaired RFCOMM hold,
+    // flips wifi_priority=true, and dispatches MAC-scoped BT ACL disconnect.
+    let action = st.prepare_mdns_ctrl_handoff(&peer);
+    assert!(!action.deferred_for_post_creds_detach);
+    assert_eq!(
+        action.bt_acl_disconnect_dispatched,
+        Some(Some(mac_b.to_string()))
+    );
+    assert_eq!(st.bt_rfcomm_hold_cancel_count.load(Ordering::Relaxed), 1);
+    assert!(st.policy.is_wifi_priority());
+    assert_eq!(
+        *st.bt_acl_disconnect_calls.lock().unwrap(),
+        vec![Some(mac_b.to_string())]
+    );
+
+    stop.store(true, Ordering::SeqCst);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn direct_rtsp_unpaired_connect_cancels_hold_and_disconnects_acl_only_on_pair_verify_ok() {
+    let mac_a = "02:AA:BB:CC:DD:01";
+    let mac_b = "02:AA:BB:CC:DD:02";
+    let cid_b = "22222222-2222-4222-8222-222222222222";
+    let cid_unmapped = "33333333-3333-4333-8333-333333333333";
+    let (dir, st, stop) = make_test_state_with("unpaired-rtsp", |_, cfg, _| {
+        cfg.options.bt_disable_on_iap2 = true;
+    });
+    let rtsp_cb = DaemonRtspCallbacks {
+        state: Arc::clone(&st),
+    };
+
+    st.record_bt_peer_mac(mac_b);
+    assert_eq!(
+        st.begin_post_creds_handoff(Some(mac_b.into())),
+        PostCredsHandoffOutcome::UnpairedHold
+    );
+    assert!(!st.is_bt_bootstrap_in_flight());
+
+    // Unauthenticated RTSP accept must never cancel the unpaired RFCOMM hold or drop BT ACL.
+    rtsp_cb.on_rtsp_accepted("198.51.100.130:51400");
+    assert_eq!(st.bt_rfcomm_hold_cancel_count.load(Ordering::Relaxed), 0);
+    assert!(st.bt_acl_disconnect_calls.lock().unwrap().is_empty());
+
+    // After /pair-setup persists cid_b and Pair-Verify succeeds, on_pair_verify_ok binds
+    // mac_b -> cid_b, cancels the RFCOMM hold, flips wifi_priority, and disconnects mac_b ACL.
+    st.store
+        .lock()
+        .unwrap()
+        .upsert_controller(cid_b.into(), [0x22; 32])
+        .unwrap();
+    rtsp_cb.on_pair_verify_ok(cid_b);
+    assert_eq!(st.bt_rfcomm_hold_cancel_count.load(Ordering::Relaxed), 1);
+    assert!(st.policy.is_wifi_priority());
+    assert_eq!(st.lookup_mac_for_controller(cid_b).as_deref(), Some(mac_b));
+    assert_eq!(
+        *st.bt_acl_disconnect_calls.lock().unwrap(),
+        vec![Some(mac_b.to_string())]
+    );
+
+    // Multi-phone safety: unmapped controller with suppressed peers never triggers unscoped ACL
+    // disconnect, and in-flight paired bootstrap never dispatches duplicate ACL disconnect.
+    st.bt_acl_disconnect_calls.lock().unwrap().clear();
+    *st.last_bt_peer_mac.lock().unwrap() = None;
+    st.record_peer_disconnected(Some(mac_a.into()), None, None);
+    st.store
+        .lock()
+        .unwrap()
+        .upsert_controller(cid_unmapped.into(), [0x33; 32])
+        .unwrap();
+    rtsp_cb.on_pair_verify_ok(cid_unmapped);
+    assert!(st.bt_acl_disconnect_calls.lock().unwrap().is_empty());
+
+    assert!(matches!(
+        st.begin_post_creds_handoff(Some(mac_b.into())),
+        PostCredsHandoffOutcome::PairedCoexGen(_)
+    ));
+    assert!(st.is_bt_bootstrap_in_flight());
+    rtsp_cb.on_pair_verify_ok(cid_b);
+    assert!(st.bt_acl_disconnect_calls.lock().unwrap().is_empty());
 
     stop.store(true, Ordering::SeqCst);
     let _ = std::fs::remove_dir_all(&dir);

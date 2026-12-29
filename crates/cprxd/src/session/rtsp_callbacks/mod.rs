@@ -198,8 +198,15 @@ impl RtspCallbacks for DaemonRtspCallbacks {
     fn on_pair_verify_ok(&self, controller_id: &str) {
         log::emit_boot_stage("pair_verify_ok", Some(controller_id));
         self.state.associate_verified_controller(controller_id);
+        self.state.cancel_bt_post_creds_rfcomm_hold();
         self.state.pause_bt_paging(Duration::from_secs(10));
         self.state.enter_wifi_coex_off("pair_verify_ok");
+        if self.state.cfg.options.bt_disable_on_iap2 && !self.state.is_bt_bootstrap_in_flight() {
+            let bt_mac = self.state.lookup_mac_for_controller(controller_id);
+            if bt_mac.is_some() || !self.state.has_suppressed_peers() {
+                self.state.disconnect_bt_acl_keep_cache(bt_mac);
+            }
+        }
     }
 
     fn on_pair_verify_failed(&self, reason: &str) {

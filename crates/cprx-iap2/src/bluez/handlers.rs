@@ -223,8 +223,11 @@ fn handle_adapter_properties_changed(
         None
     };
     if let Some(active) = adapter_pairing_edge {
-        if active && let Ok(mut pg) = shared.pager.lock() {
-            pg.on_pairing_started();
+        if active {
+            shared.cancel_post_creds_rfcomm_hold();
+            if let Ok(mut pg) = shared.pager.lock() {
+                pg.on_pairing_started();
+            }
         }
         shared.emit(BtStatusEvent::AdapterPairingWindow { active });
     }

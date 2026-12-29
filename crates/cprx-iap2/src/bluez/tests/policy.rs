@@ -67,28 +67,28 @@ fn post_creds_paging_pause_survives_same_mac_device_connected_and_short_generic_
     let phone_b = "02:AA:BB:CC:DD:02";
     let phone_c = "02:AA:BB:CC:DD:03";
 
-    // 1) Unpaired first-time phone: 45 s post-creds pause protects iOS "Use CarPlay?" modal.
-    pause.pause_for_post_creds(Some(phone_b), t0, Duration::from_secs(45));
-    assert!(pause.is_paused(t0 + Duration::from_secs(44)));
-    assert!(!pause.is_paused(t0 + Duration::from_secs(46)));
+    // 1) Unpaired first-time phone: 30 s post-creds pause protects iOS "Use CarPlay?" modal.
+    pause.pause_for_post_creds(Some(phone_b), t0, Duration::from_secs(30));
+    assert!(pause.is_paused(t0 + Duration::from_secs(29)));
+    assert!(!pause.is_paused(t0 + Duration::from_secs(31)));
     assert_eq!(
         pause.handoff_mac(t0 + Duration::from_secs(10)),
         Some(phone_b)
     );
 
-    // 2) Shorter generic pause MUST NOT shorten the 45 s pause or strip handoff_mac.
+    // 2) Shorter generic pause MUST NOT shorten the 30 s pause or strip handoff_mac.
     pause.pause_generic(t0 + Duration::from_secs(5), Duration::from_secs(12));
-    assert!(pause.is_paused(t0 + Duration::from_secs(40)));
+    assert!(pause.is_paused(t0 + Duration::from_secs(28)));
     assert_eq!(
-        pause.handoff_mac(t0 + Duration::from_secs(40)),
+        pause.handoff_mac(t0 + Duration::from_secs(28)),
         Some(phone_b)
     );
 
     // 3) `clear_generic()` MUST preserve an active post-creds pause and return `false`.
     assert!(!pause.clear_generic(t0 + Duration::from_secs(8)));
-    assert!(pause.is_paused(t0 + Duration::from_secs(44)));
+    assert!(pause.is_paused(t0 + Duration::from_secs(29)));
     assert_eq!(
-        pause.handoff_mac(t0 + Duration::from_secs(44)),
+        pause.handoff_mac(t0 + Duration::from_secs(29)),
         Some(phone_b)
     );
 
@@ -100,7 +100,7 @@ fn post_creds_paging_pause_survives_same_mac_device_connected_and_short_generic_
         )
     );
     assert!(!pause.should_wake_on_device_connected(None, t0 + Duration::from_secs(12)));
-    assert!(pause.is_paused(t0 + Duration::from_secs(44)));
+    assert!(pause.is_paused(t0 + Duration::from_secs(29)));
 
     // 5) Distinct allowed phone wakes cleanly and clears the pause.
     assert!(pause.should_wake_on_device_connected(Some(phone_c), t0 + Duration::from_secs(15)));
@@ -177,12 +177,12 @@ fn paging_pause_variants_separate_generic_and_peer_bound_handoff() {
     pause.pause_for_post_creds(
         Some(phone_b),
         t0 + Duration::from_secs(6),
-        Duration::from_secs(45),
+        Duration::from_secs(30),
     );
     assert_eq!(
         pause,
         PagingPause::PostCredsHandoff {
-            until: t0 + Duration::from_secs(51),
+            until: t0 + Duration::from_secs(36),
             peer_mac: phone_b.to_string(),
         }
     );

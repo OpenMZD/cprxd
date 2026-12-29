@@ -5,7 +5,10 @@ mod session;
 #[cfg(test)]
 mod tests;
 
-pub use session::{run_rfcomm_session, run_rfcomm_session_with_readiness};
+pub use session::{
+    RfcommSessionOptions, run_rfcomm_session, run_rfcomm_session_with_options,
+    run_rfcomm_session_with_readiness,
+};
 
 use std::io;
 use std::os::unix::io::RawFd;
@@ -22,6 +25,13 @@ pub const POST_WIFI_CREDS_MAX_CLOSE_DELAY: Duration = Duration::from_millis(450)
 /// Safety cap for the post-`WifiCredentialsSent` handoff thread awaiting RFCOMM close before
 /// calling `MGMT_OP_DISCONNECT` / BlueZ `Device1.Disconnect()` (slightly above `POST_WIFI_CREDS_MAX_CLOSE_DELAY`).
 pub const POST_WIFI_CREDS_CLOSE_WAIT_CAP: Duration = Duration::from_millis(550);
+/// Maximum passive hold duration for an unpaired peer's Bluetooth RFCOMM iAP2 channel after
+/// `WifiCredentialsSent`, keeping the iAP2 session and BR/EDR ACL alive while the user completes
+/// first-time iOS CarPlay consent prompts.
+pub const UNPAIRED_RFCOMM_MAX_HOLD: Duration = Duration::from_secs(30);
+/// Poll interval during an unpaired post-`WifiCredentialsSent` RFCOMM hold so Wi-Fi arrival or
+/// user control preemption releases `active_rfcomm` within `<= 50 ms`.
+pub(super) const UNPAIRED_HOLD_POLL_MS: libc::c_int = 50;
 /// Initial cadence for re-sending the 6-byte `IAP2_DETECT` probe during the first 500 ms.
 /// Spaced to `180 ms` (only ~4 probes across a 750 ms peer wakeup window) so we never queue a
 /// 15-frame Detect backlog in the peer's RFCOMM RX buffer that delays `iAP2_LINK SYNC+ACK`.
@@ -46,6 +56,7 @@ pub fn detect_retry_interval(elapsed_since_detect_start: Duration) -> Duration {
 pub enum RfcommCloseReason {
     Acked,
     Timeout,
+    Cancelled,
     PeerEof,
     Stop,
     Error,
@@ -56,11 +67,24 @@ impl RfcommCloseReason {
         match self {
             Self::Acked => "acked",
             Self::Timeout => "timeout",
+            Self::Cancelled => "cancelled",
             Self::PeerEof => "peer_eof",
             Self::Stop => "stop",
             Self::Error => "error",
         }
     }
+}
+
+/// Controls how the Bluetooth RFCOMM iAP2 channel behaves once `0x5703 WiFiConfigurationInformation`
+/// (`Iap2Event::WifiCredentialsSent`) has been sent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PostWifiClosePolicy {
+    /// Already-HAP-paired fast reconnect path: close RFCOMM promptly once `0x5703` is ACKed
+    /// (`15 ms`, or `450 ms` hard cap) so synchronous `MGMT_OP_DISCONNECT` clears 2.4 GHz right away.
+    FastClose,
+    /// First-time unpaired setup: keep RFCOMM (and therefore the BR/EDR ACL) passively open until
+    /// `PeerEof`, Wi-Fi arrival / control preemption (`Cancelled`), or `max_hold` elapses.
+    HoldUntilPeerOrCancel { max_hold: Duration },
 }
 
 /// Summary reported when an RFCOMM iAP2 bootstrap session exits.
@@ -84,6 +108,28 @@ pub fn post_wifi_creds_close_reason(
         Some(RfcommCloseReason::Timeout)
     } else {
         None
+    }
+}
+
+/// Classifies whether the bootstrap RFCOMM channel should close cleanly after `WifiCredentialsSent`
+/// under `policy`.
+pub fn post_wifi_creds_close_reason_with_policy(
+    elapsed: Duration,
+    unacked_count: usize,
+    policy: PostWifiClosePolicy,
+    cancelled: bool,
+) -> Option<RfcommCloseReason> {
+    match policy {
+        PostWifiClosePolicy::FastClose => post_wifi_creds_close_reason(elapsed, unacked_count),
+        PostWifiClosePolicy::HoldUntilPeerOrCancel { max_hold } => {
+            if cancelled {
+                Some(RfcommCloseReason::Cancelled)
+            } else if elapsed >= max_hold {
+                Some(RfcommCloseReason::Timeout)
+            } else {
+                None
+            }
+        }
     }
 }
 

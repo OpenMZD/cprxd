@@ -26,9 +26,18 @@ impl BluezControl {
         self.shared
             .wifi_carplay_active
             .store(active, Ordering::SeqCst);
-        if active && let Ok(mut p) = self.shared.pause_paging.lock() {
-            p.clear();
+        if active {
+            self.shared.cancel_post_creds_rfcomm_hold();
+            if let Ok(mut p) = self.shared.pause_paging.lock() {
+                p.clear();
+            }
         }
+    }
+
+    /// Releases any active unpaired post-`WifiCredentialsSent` RFCOMM hold so `cprx-iap2-bt`
+    /// exits promptly (within `<= 50 ms`) once Wi-Fi CarPlay arrives or a control command preempts.
+    pub fn cancel_post_creds_rfcomm_hold(&self) {
+        self.shared.cancel_post_creds_rfcomm_hold();
     }
 
     /// Defers the next outbound BT page attempt by at least `dur` without altering policy.
@@ -42,6 +51,7 @@ impl BluezControl {
     /// explicit pairing window opens so pre-pairing in-flight/failed pages cannot suppress or
     /// clobber a fresh re-pair.
     pub fn on_pairing_started(&self) {
+        self.shared.cancel_post_creds_rfcomm_hold();
         if let Ok(mut pg) = self.shared.pager.lock() {
             pg.on_pairing_started();
         }
@@ -70,6 +80,7 @@ impl BluezControl {
     pub fn trigger_connect(&self, target_mac: Option<String>) {
         let now = Instant::now();
         let valid_target = target_mac.as_deref().and_then(normalize_mac);
+        self.shared.cancel_post_creds_rfcomm_hold();
         if let Ok(mut p) = self.shared.pause_paging.lock() {
             p.clear();
         }
@@ -96,7 +107,7 @@ impl BluezControl {
         }
     }
 
-    /// Pauses outbound BT paging after `WifiCredentialsSent` for `peer_mac` (`45 s` unpaired /
+    /// Pauses outbound BT paging after `WifiCredentialsSent` for `peer_mac` (`30 s` unpaired /
     /// `20 s` paired), deferring `BtPagerState` and guarding the pause against same-MAC
     /// `Device1.Connected` / `ServicesResolved` churn while `"Use CarPlay?"` is displayed.
     pub fn pause_paging_for_post_creds(&self, peer_mac: Option<&str>, dur: Duration) {
@@ -130,6 +141,19 @@ impl BluezControl {
                 Some(valid)
             }
         };
+        let targets_active_rfcomm = match norm_mac.as_deref() {
+            None => true,
+            Some(target) => self
+                .shared
+                .last_connected_mac
+                .lock()
+                .ok()
+                .and_then(|g| g.clone())
+                .is_none_or(|active| active == target),
+        };
+        if targets_active_rfcomm {
+            self.shared.cancel_post_creds_rfcomm_hold();
+        }
         let resolved_before_clear = self.shared.resolve_target_mac(norm_mac.clone());
         if clear_cache {
             self.shared
@@ -182,6 +206,7 @@ impl BluezControl {
         self.shared
             .wifi_carplay_active
             .store(true, Ordering::SeqCst);
+        self.shared.cancel_post_creds_rfcomm_hold();
         self.pause_paging_for(Duration::from_secs(10));
         self.defer_paging(Duration::from_secs(10));
         if disconnect_acl {
@@ -193,6 +218,7 @@ impl BluezControl {
     /// or forgetting the last paired controller.
     pub fn reset_for_cleared_pairings(&self, target_mac: Option<String>) {
         let now = Instant::now();
+        self.shared.cancel_post_creds_rfcomm_hold();
         let active_mac = self.shared.resolve_target_mac(target_mac);
         if let Ok(mut g) = self.shared.last_connected_mac.lock() {
             *g = None;

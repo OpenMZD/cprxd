@@ -24,6 +24,27 @@ pub struct MdnsCtrlHandoffAction {
     pub bt_acl_disconnect_dispatched: Option<Option<String>>,
 }
 
+/// Outcome of [`SharedRuntimeState::begin_post_creds_handoff`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code)]
+pub enum PostCredsHandoffOutcome {
+    /// Rejected because an explicit targeted connect is active for a different Bluetooth peer.
+    TargetMismatch,
+    /// First-time unpaired peer: RFCOMM stays passively open for iOS consent and `wifi_priority`
+    /// waits for actual Wi-Fi arrival (`mdns_ctrl_found`, `rtsp_accept`, or `pair_verify_ok`).
+    UnpairedHold,
+    /// Already-HAP-paired peer: sequential RFCOMM fast-close + BT ACL detach is in flight and
+    /// `BtBootstrapComplete` will flip `wifi_priority=true` under the returned generation.
+    PairedCoexGen(u32),
+}
+
+#[cfg(test)]
+impl PostCredsHandoffOutcome {
+    pub(crate) fn is_paired(self) -> bool {
+        matches!(self, Self::PairedCoexGen(_))
+    }
+}
+
 impl SharedRuntimeState {
     /// Returns `true` while a `post_wifi_creds` Bluetooth RFCOMM-close / ACL `LMP_DETACH`
     /// bootstrap teardown is actively finishing sequentially on `cprx-iap2-bt`.
@@ -299,6 +320,7 @@ impl SharedRuntimeState {
                 bt_acl_disconnect_dispatched: None,
             };
         }
+        self.cancel_bt_post_creds_rfcomm_hold();
         self.enter_wifi_coex_off("mdns_ctrl_found");
         let mut bt_acl_disconnect_dispatched = None;
         if self.cfg.options.bt_disable_on_iap2 {
@@ -369,21 +391,25 @@ impl SharedRuntimeState {
         true
     }
 
-    /// Starts the sequential post-`WifiCredentialsSent` handoff without spawning a coordination
-    /// thread: validates multi-phone target affinity, pauses outbound BT paging, clears pairing /
-    /// autoconnect suppression, boosts mDNS, and arms `pending_bootstrap_gen` under `policy`.
+    /// Starts the post-`WifiCredentialsSent` handoff without spawning a coordination thread:
+    /// validates multi-phone target affinity, pauses outbound BT paging, clears pairing /
+    /// autoconnect suppression, boosts mDNS, and arms `pending_bootstrap_gen` under `policy`
+    /// strictly for already-HAP-paired peers (unpaired peers hold RFCOMM + balanced coex until
+    /// Wi-Fi arrival).
     #[allow(dead_code)]
-    pub fn begin_post_creds_handoff(&self, peer_mac: Option<String>) -> Option<u32> {
+    pub fn begin_post_creds_handoff(&self, peer_mac: Option<String>) -> PostCredsHandoffOutcome {
         let norm_mac = peer_mac.as_deref().and_then(normalize_mac);
         let mapped_cid = norm_mac
             .as_deref()
-            .and_then(|m| self.lookup_controller_for_mac(m));
-        let my_gen = match self.policy.begin_post_creds_handoff(
+            .and_then(|m| self.lookup_paired_controller_for_mac(m));
+        let is_hap_paired = mapped_cid.is_some();
+        let coex_gen = match self.policy.begin_post_creds_handoff(
             Instant::now(),
             norm_mac.as_deref(),
             mapped_cid.as_deref(),
+            is_hap_paired,
         ) {
-            Ok(gen_id) => gen_id,
+            Ok(gen_opt) => gen_opt,
             Err(target_mac) => {
                 if let Some(ref m) = norm_mac {
                     cprx_life!(
@@ -391,13 +417,15 @@ impl SharedRuntimeState {
                         "peer_mac={m} target_mac={target_mac} source=wifi_creds_sent"
                     );
                 }
-                return None;
+                return PostCredsHandoffOutcome::TargetMismatch;
             }
         };
-        let is_hap_paired = mapped_cid.is_some();
         let pause_dur = post_creds_paging_pause_duration(is_hap_paired);
         self.pause_bt_paging_post_creds(norm_mac.as_deref(), pause_dur);
         self.boost_mdns_discovery();
-        Some(my_gen)
+        match coex_gen {
+            Some(my_gen) => PostCredsHandoffOutcome::PairedCoexGen(my_gen),
+            None => PostCredsHandoffOutcome::UnpairedHold,
+        }
     }
 }

@@ -113,6 +113,14 @@ pub trait BtPeerCache: Send + Sync + 'static {
     fn remove_rfcomm_channel(&self, peer_mac: &str) -> Result<(), String>;
 
     fn clear_rfcomm_channels(&self);
+
+    /// Returns `true` when `peer_mac` is already associated with a persisted HAP controller
+    /// pairing (fast reconnect path). Standalone/legacy caches default to `true`; `cprxd`'s
+    /// unified `PairingStore` overrides this per peer so first-time unpaired phones keep RFCOMM
+    /// and the BR/EDR ACL alive while the user completes iOS's `"Use CarPlay?"` prompts.
+    fn is_peer_hap_paired(&self, _peer_mac: &str) -> bool {
+        true
+    }
 }
 
 /// Standalone file-backed [`BtPeerCache`] (`bt-last.txt` + sibling `bt-rfcomm-channels.txt`)

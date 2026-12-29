@@ -340,7 +340,8 @@ impl ConnectionPolicy {
         now: Instant,
         norm_mac: Option<&str>,
         mapped_cid: Option<&str>,
-    ) -> Result<u32, String> {
+        arm_coex_handoff: bool,
+    ) -> Result<Option<u32>, String> {
         let mut st = self.lock();
         st.prune_expired(now);
         if !st.is_bt_pairing(now)
@@ -375,7 +376,12 @@ impl ConnectionPolicy {
         } else if !matches!(st.hold, HoldMode::TargetedConnect { .. }) {
             st.hold = HoldMode::Open;
         }
-        Ok(st.coex.begin_bootstrap_handoff())
+        if arm_coex_handoff {
+            Ok(Some(st.coex.begin_bootstrap_handoff()))
+        } else {
+            st.coex.clear_pending_bootstrap();
+            Ok(None)
+        }
     }
 
     pub fn on_session_live(&self, stop: &AtomicBool) -> bool {

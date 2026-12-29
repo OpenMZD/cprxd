@@ -4,3 +4,5 @@
 mod auth_storm;
 mod pager_and_dbus;
 mod policy;
+#[cfg(all(target_os = "linux", feature = "bluez-dbus"))]
+mod unpaired_hold;

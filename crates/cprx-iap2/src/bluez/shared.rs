@@ -10,7 +10,7 @@ use crate::control::Iap2Event;
 use crate::rfcomm_runner::RfcommCloseReason;
 use cprx_mfi::MfiProvider;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -130,6 +130,7 @@ pub(super) struct BluezShared {
     pub acl_disconnected: Mutex<AclDisconnectTracker>,
     pub adapter_mac_state: Mutex<(String, [u8; 6])>,
     pub active_rfcomm: AtomicBool,
+    pub rfcomm_cancel_epoch: AtomicU32,
     pub page_in_flight: AtomicBool,
     pub pager: Mutex<BtPagerState>,
     pub refused_rfcomm: Mutex<RefusedRfcommCache>,
@@ -161,6 +162,7 @@ impl BluezShared {
             acl_disconnected: Mutex::new(AclDisconnectTracker::default()),
             adapter_mac_state: Mutex::new(initial_adapter_mac),
             active_rfcomm: AtomicBool::new(false),
+            rfcomm_cancel_epoch: AtomicU32::new(0),
             page_in_flight: AtomicBool::new(false),
             pager: Mutex::new(BtPagerState::new(Instant::now())),
             refused_rfcomm: Mutex::new(RefusedRfcommCache::default()),
@@ -170,6 +172,10 @@ impl BluezShared {
 
     pub fn emit(&self, ev: BtStatusEvent) {
         (self.on_status)(ev);
+    }
+
+    pub fn cancel_post_creds_rfcomm_hold(&self) {
+        self.rfcomm_cancel_epoch.fetch_add(1, Ordering::AcqRel);
     }
 
     pub fn try_claim_active_rfcomm(self: &Arc<Self>) -> Option<ActiveRfcommGuard> {

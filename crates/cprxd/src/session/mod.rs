@@ -22,6 +22,8 @@ mod timers;
 mod tests;
 
 pub use continuity::spawn_continuity_loop;
+#[cfg(test)]
+pub(in crate::session) use handoff::PostCredsHandoffOutcome;
 #[cfg(feature = "sim")]
 pub(crate) use hid_sink::format_send_hid_detail;
 pub use hid_sink::{DaemonMixerCallbacks, HidBridgeSink};
@@ -69,8 +71,8 @@ pub const BT_HANDOFF_AUTH_WINDOW: Duration = Duration::from_secs(120);
 /// human dwell time on iOS's first-time `"Use CarPlay?"` consent sheet).
 pub const CONNECT_TARGET_WINDOW: Duration = Duration::from_secs(120);
 /// Post-`WifiCredentialsSent` outbound BT paging pause for a phone that is NOT yet HAP-paired
-/// (prevents `cprxd` from re-paging and tearing down BT ACL while iOS shows `"Use CarPlay?"`).
-pub const POST_CREDS_PAUSE_UNPAIRED: Duration = Duration::from_secs(45);
+/// (prevents `cprxd` from re-paging while RFCOMM holds open for iOS's `"Use CarPlay?"` consent).
+pub const POST_CREDS_PAUSE_UNPAIRED: Duration = Duration::from_secs(30);
 /// Post-`WifiCredentialsSent` outbound BT paging pause for an already-HAP-paired phone.
 pub const POST_CREDS_PAUSE_PAIRED: Duration = Duration::from_secs(20);
 /// Connect watchdog restoring balanced radio priority if Wi-Fi CarPlay never opens after mDNS/RTSP.
@@ -80,7 +82,7 @@ pub(super) const CONNECT_WATCHDOG_DUR: Duration = Duration::from_secs(8);
 pub(super) const POST_CREDS_CONNECT_WATCHDOG_DUR: Duration = Duration::from_secs(10);
 
 /// Selects the post-`WifiCredentialsSent` BT paging pause duration:
-/// `45 s` for first-time unpaired phones (protecting iOS's `"Use CarPlay?"` modal),
+/// `30 s` for first-time unpaired phones (matching the passive unpaired RFCOMM hold window),
 /// `20 s` for already-HAP-paired reconnects.
 pub const fn post_creds_paging_pause_duration(is_hap_paired: bool) -> Duration {
     if is_hap_paired {
@@ -142,6 +144,10 @@ pub struct SharedRuntimeState {
     pub(in crate::session) ctrl_inviter_pause_count: AtomicU32,
     #[cfg(test)]
     pub(in crate::session) disconnect_active_count: AtomicU32,
+    #[cfg(test)]
+    pub(in crate::session) bt_rfcomm_hold_cancel_count: AtomicU32,
+    #[cfg(test)]
+    pub(in crate::session) bt_acl_disconnect_calls: Mutex<Vec<Option<String>>>,
 }
 
 impl SharedRuntimeState {
@@ -192,6 +198,10 @@ impl SharedRuntimeState {
             ctrl_inviter_pause_count: AtomicU32::new(0),
             #[cfg(test)]
             disconnect_active_count: AtomicU32::new(0),
+            #[cfg(test)]
+            bt_rfcomm_hold_cancel_count: AtomicU32::new(0),
+            #[cfg(test)]
+            bt_acl_disconnect_calls: Mutex::new(Vec::new()),
         })
     }
 

@@ -32,7 +32,6 @@ impl RadioCoexState {
         self.pending_bootstrap_gen.is_some()
     }
 
-    #[cfg(test)]
     pub(super) fn clear_pending_bootstrap(&mut self) {
         self.pending_bootstrap_gen = None;
     }

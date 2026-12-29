@@ -127,7 +127,7 @@ impl PagingPause {
         }
     }
 
-    /// Arms a post-`WifiCredentialsSent` handoff pause bound to `peer_mac` (45 s for first-time
+    /// Arms a post-`WifiCredentialsSent` handoff pause bound to `peer_mac` (30 s for first-time
     /// unpaired phones so the user can read and tap `"Use CarPlay?"`, 20 s for already-paired
     /// reconnects). Extends monotonically if the same peer re-enters handoff.
     pub fn pause_for_post_creds(&mut self, peer_mac: Option<&str>, now: Instant, dur: Duration) {
@@ -170,7 +170,7 @@ impl PagingPause {
     }
 
     /// Clears a generic (non-post-creds) paging pause while preserving any active
-    /// post-`WifiCredentialsSent` `peer_mac` pause (`45 s` unpaired / `20 s` paired).
+    /// post-`WifiCredentialsSent` `peer_mac` pause (`30 s` unpaired / `20 s` paired).
     /// Returns `true` iff no active post-creds pause remains (caller may safely re-arm pager).
     pub fn clear_generic(&mut self, now: Instant) -> bool {
         if self.handoff_mac(now).is_some() {

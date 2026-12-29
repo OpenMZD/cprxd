@@ -181,8 +181,11 @@ impl LoopTickState {
                 .ok()
                 .and_then(|mut tr| tr.update(Some(new_disc), Some(new_pair)));
             if let Some(active) = adapter_pairing_edge {
-                if active && let Ok(mut pg) = shared.pager.lock() {
-                    pg.on_pairing_started();
+                if active {
+                    shared.cancel_post_creds_rfcomm_hold();
+                    if let Ok(mut pg) = shared.pager.lock() {
+                        pg.on_pairing_started();
+                    }
                 }
                 shared.emit(BtStatusEvent::AdapterPairingWindow { active });
             }
@@ -266,6 +269,7 @@ fn run_bluez_loop(shared: Arc<BluezShared>) {
 
     let pairing_tracker = Arc::new(Mutex::new(AdapterPairingTracker::new(init_disc, init_pair)));
     if init_disc {
+        shared.cancel_post_creds_rfcomm_hold();
         if let Ok(mut pg) = shared.pager.lock() {
             pg.on_pairing_started();
         }

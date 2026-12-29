@@ -240,11 +240,11 @@ fn walkup_multi_phone_handoff_never_pages_displaced_phone_and_releases_displaced
     let t_conn = t0 + Duration::from_secs(47);
     policy.begin_connect(t_conn, Some(phone_b), None, &stop);
     let t_creds = t_conn + Duration::from_secs(13);
-    assert!(
-        policy
-            .begin_post_creds_handoff(t_creds, Some(phone_b), None)
-            .is_ok()
+    assert_eq!(
+        policy.begin_post_creds_handoff(t_creds, Some(phone_b), None, false),
+        Ok(None)
     );
+    assert!(!policy.is_bt_bootstrap_in_flight());
 
     // 2) User dwells past 30 s and 120 s on "Use CarPlay?": Phone A MUST NEVER be paged.
     for dt_s in [45u64, 130u64] {

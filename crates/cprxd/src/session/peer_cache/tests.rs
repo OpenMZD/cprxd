@@ -310,3 +310,39 @@ fn forget_device_on_readonly_store_preserves_outcome_suppression_and_cache_inval
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn is_peer_hap_paired_requires_both_bt_mapping_and_live_controller_key() {
+    let (dir, st, _stop) = super::super::tests::make_test_state("peer-hap-paired");
+    let mac_a = "AA:BB:CC:DD:EE:01";
+    let mac_b = "AA:BB:CC:DD:EE:02";
+    let cid_a = "11111111-1111-4111-8111-111111111111";
+    let cache = PairingStoreBtPeerCache::new(Arc::clone(&st.store));
+
+    assert!(!cache.is_peer_hap_paired(mac_a));
+    assert!(!cache.is_peer_hap_paired("not-a-mac"));
+
+    {
+        let mut s = st.store.lock().unwrap();
+        s.upsert_controller(cid_a.into(), [0x11; 32]).unwrap();
+        // Controller exists, but BT MAC is not mapped yet -> fails closed to unpaired.
+        assert!(s.controller_for_mac(mac_a).is_none());
+    }
+    assert!(!cache.is_peer_hap_paired(mac_a));
+
+    {
+        let mut s = st.store.lock().unwrap();
+        s.associate_controller_mac(mac_a, cid_a).unwrap();
+    }
+    assert!(cache.is_peer_hap_paired(mac_a));
+    assert!(cache.is_peer_hap_paired("aa:bb:cc:dd:ee:01"));
+    assert!(!cache.is_peer_hap_paired(mac_b));
+
+    st.handle_continuity_command(ContinuityCommand::ForgetDevice {
+        bt_mac: Some(mac_a.into()),
+        controller_id: None,
+    });
+    assert!(!cache.is_peer_hap_paired(mac_a));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

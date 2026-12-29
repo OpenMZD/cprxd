@@ -129,6 +129,14 @@ impl SharedRuntimeState {
         s.controller_for_mac(bt_mac).map(ToOwned::to_owned)
     }
 
+    /// Resolves `bt_mac`'s mapped HAP `controller_id` only when that controller key still exists
+    /// in `PairingStore` (fails closed to unpaired if a mapping is absent or stale).
+    pub fn lookup_paired_controller_for_mac(&self, bt_mac: &str) -> Option<String> {
+        let s = self.store.lock().ok()?;
+        let cid = s.controller_for_mac(bt_mac)?;
+        s.find_controller(cid).map(|_| cid.to_owned())
+    }
+
     /// Returns `true` iff at least one paired controller in `PairingStore` is NOT currently
     /// suppressed (so displacing the sole paired phone via "Pair New Phone" leaves 0 eligible
     /// paired controllers until a fresh BT handoff arrives or the user explicitly reconnects it).
@@ -432,8 +440,26 @@ impl SharedRuntimeState {
         }
     }
 
+    /// Cancels any active first-time unpaired post-`WifiCredentialsSent` BT RFCOMM hold so
+    /// `cprx-iap2-bt` exits within `<= 50 ms` once Wi-Fi CarPlay arrives.
+    pub fn cancel_bt_post_creds_rfcomm_hold(&self) {
+        #[cfg(test)]
+        self.bt_rfcomm_hold_cancel_count
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        #[cfg(all(target_os = "linux", feature = "bluez-dbus"))]
+        if let Some(ctl) = self.bt_ctl() {
+            ctl.cancel_post_creds_rfcomm_hold();
+        }
+    }
+
     #[allow(dead_code)]
     pub fn disconnect_bt_acl_keep_cache(&self, peer_mac: Option<String>) {
+        #[cfg(test)]
+        if self.cfg.options.bt_disable_on_iap2
+            && let Ok(mut calls) = self.bt_acl_disconnect_calls.lock()
+        {
+            calls.push(peer_mac.clone());
+        }
         #[cfg(all(target_os = "linux", feature = "bluez-dbus"))]
         if self.cfg.options.bt_disable_on_iap2
             && let Some(ctl) = self.bt_ctl()

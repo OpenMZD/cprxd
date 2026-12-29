@@ -3,7 +3,7 @@
 
 use super::make_test_state_with;
 use crate::ipc::ContinuityCommand;
-use crate::session::DaemonRtspCallbacks;
+use crate::session::{DaemonRtspCallbacks, PostCredsHandoffOutcome};
 use cprx_hap::store::PairingStore;
 use cprx_rtsp::mdns::CarPlayCtrlPeer;
 use cprx_rtsp::server::RtspCallbacks;
@@ -95,7 +95,10 @@ fn forget_device_zero_controllers_blocks_mdns_invite_and_rtsp_pair_setup_until_b
 
     // Fresh BT iAP2 handoff for Phone B re-arms Pair-Setup + mDNS discovery for Phone B ONLY!
     st.record_bt_peer_mac(mac_b);
-    assert!(st.begin_post_creds_handoff(Some(mac_b.into())).is_some());
+    assert_eq!(
+        st.begin_post_creds_handoff(Some(mac_b.into())),
+        PostCredsHandoffOutcome::UnpairedHold
+    );
     assert!(st.is_pair_setup_allowed());
     assert!(st.can_advertise_mdns());
     assert!(!st.should_invite_mdns_peer(&peer_a));
@@ -113,6 +116,17 @@ fn forget_device_zero_controllers_blocks_mdns_invite_and_rtsp_pair_setup_until_b
 
     stop.store(true, Ordering::SeqCst);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn assert_phone_a_suppressed_for_mdns(
+    st: &crate::session::SharedRuntimeState,
+    peer_id: &CarPlayCtrlPeer,
+    peer_noid_v6: &CarPlayCtrlPeer,
+    peer_noid_v4: &CarPlayCtrlPeer,
+) {
+    assert!(!st.should_invite_mdns_peer(peer_id));
+    assert!(!st.should_invite_mdns_peer(peer_noid_v6));
+    assert!(!st.should_invite_mdns_peer(peer_noid_v4));
 }
 
 #[test]
@@ -161,9 +175,7 @@ fn disconnect_phone_a_then_connect_phone_b_blocks_phone_a_mdns_and_pair_verify_h
     );
     let peer_a_noid_v6 = mk_ctrl_peer("PhoneA._carplay-ctrl._tcp.local", None, 50507, ip_a_v6);
     let peer_a_noid_v4 = mk_ctrl_peer("PhoneA._carplay-ctrl._tcp.local", None, 50507, ip_a_v4);
-    assert!(!st.should_invite_mdns_peer(&peer_a_id));
-    assert!(!st.should_invite_mdns_peer(&peer_a_noid_v6));
-    assert!(!st.should_invite_mdns_peer(&peer_a_noid_v4));
+    assert_phone_a_suppressed_for_mdns(&st, &peer_a_id, &peer_a_noid_v6, &peer_a_noid_v4);
     assert!(rtsp_cb.should_suppress_incoming_peer(ip_a_v6));
 
     // Pre-auth RTSP from displaced Phone A's alternate IPv4 defers coex & fails Pair-Verify M4.
@@ -177,7 +189,10 @@ fn disconnect_phone_a_then_connect_phone_b_blocks_phone_a_mdns_and_pair_verify_h
 
     // Stray BT AclConnected / WifiCredentialsSent from Phone A cannot hijack Phone B's target.
     st.record_bt_peer_mac(mac_a);
-    assert_eq!(st.begin_post_creds_handoff(Some(mac_a.into())), None);
+    assert_eq!(
+        st.begin_post_creds_handoff(Some(mac_a.into())),
+        PostCredsHandoffOutcome::TargetMismatch
+    );
     assert!(!st.is_pair_setup_allowed());
     assert_eq!(st.active_connect_target_bt_mac().as_deref(), Some(mac_b));
     assert!(!st.should_invite_mdns_peer(&peer_a_id));
@@ -193,9 +208,7 @@ fn disconnect_phone_a_then_connect_phone_b_blocks_phone_a_mdns_and_pair_verify_h
     let peer_b_noid = mk_ctrl_peer("iPhone._carplay-ctrl._tcp.local", None, 51286, ip_b_v6);
     assert!(st.should_invite_mdns_peer(&peer_b_id));
     st.record_bt_peer_mac(mac_b);
-    let _gen_b = st
-        .begin_post_creds_handoff(Some(mac_b.into()))
-        .expect("Phone B handoff gen");
+    assert!(st.begin_post_creds_handoff(Some(mac_b.into())).is_paired());
     assert!(st.should_invite_mdns_peer(&peer_b_noid));
     assert!(!st.should_invite_mdns_peer(&peer_a_noid_v6));
     assert!(!st.should_invite_mdns_peer(&peer_a_noid_v4));
@@ -263,7 +276,10 @@ fn set_pairing_mode_displaces_live_phone_and_keeps_it_suppressed_after_early_exi
     assert!(!rtsp_cb.should_allow_verified_controller(cid_a, ip_a_v4));
 
     st.record_bt_peer_mac(mac_b);
-    assert!(st.begin_post_creds_handoff(Some(mac_b.into())).is_some());
+    assert_eq!(
+        st.begin_post_creds_handoff(Some(mac_b.into())),
+        PostCredsHandoffOutcome::UnpairedHold
+    );
     let peer_b = mk_ctrl_peer("iPhone._carplay-ctrl._tcp.local", None, 51286, ip_b_v6);
     assert!(st.is_pair_setup_allowed());
     assert!(st.should_invite_mdns_peer(&peer_b));

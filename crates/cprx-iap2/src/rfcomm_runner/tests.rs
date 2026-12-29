@@ -420,3 +420,218 @@ fn rfcomm_session_defers_wifi_creds_on_active_call_until_ready_or_hangup() {
     run_deferred_call_case(true);
     run_deferred_call_case(false);
 }
+
+#[derive(Clone, Copy)]
+enum UnpairedHoldExitMode {
+    Cancel,
+    PeerEof,
+    Timeout,
+}
+
+fn drive_unpaired_hold_case(mode: UnpairedHoldExitMode) -> (RfcommSessionOutcome, Duration) {
+    let (worker_sock, mut peer_sock) = UnixStream::pair().unwrap();
+    peer_sock
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+    peer_sock
+        .set_write_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+    let cancel = Arc::new(AtomicBool::new(false));
+    let cancel_peer = Arc::clone(&cancel);
+    let cancel_runner = Arc::clone(&cancel);
+    let (action_tx, action_rx) = std::sync::mpsc::channel::<Instant>();
+
+    let peer_handle = thread::spawn(move || {
+        let mut parser = LinkStreamParser::default();
+        let mut buf = [0u8; 1024];
+        let (mut peer_seq, last_acc_seq) = peer_handshake_open(&mut peer_sock, &mut parser);
+        peer_send_csm(
+            &mut peer_sock,
+            &mut peer_seq,
+            last_acc_seq,
+            CsmMessage::new(MSG_REQUEST_WIFI_CONFIG).encode(),
+        );
+        let mut wifi_pkt_seq = None;
+        for _ in 0..4 {
+            if let ParsedLinkItem::Packet(p) = read_next_link_item(&mut peer_sock, &mut parser)
+                && !p.payload.is_empty()
+            {
+                wifi_pkt_seq = Some(p.seq);
+                break;
+            }
+        }
+        let wifi_seq = wifi_pkt_seq.expect("expected 0x5703 packet");
+        let final_ack = LinkPacket {
+            control: CTRL_ACK,
+            seq: peer_seq,
+            ack: wifi_seq,
+            session_id: 0,
+            payload: Vec::new(),
+        };
+        peer_sock.write_all(&final_ack.encode()).unwrap();
+
+        // Verify RFCOMM stays open well past the 15 ms FastClose acked grace window.
+        peer_sock
+            .set_read_timeout(Some(Duration::from_millis(60)))
+            .unwrap();
+        match peer_sock.read(&mut buf) {
+            Ok(0) => panic!("unpaired RFCOMM hold closed prematurely before cancel/EOF/timeout"),
+            Ok(_) => {}
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                ) => {}
+            Err(e) => panic!("unexpected peer read err during hold: {e}"),
+        }
+
+        match mode {
+            UnpairedHoldExitMode::Cancel => {
+                let _ = action_tx.send(Instant::now());
+                cancel_peer.store(true, Ordering::Release);
+                peer_sock
+                    .set_read_timeout(Some(Duration::from_secs(2)))
+                    .unwrap();
+                let _ = peer_sock.read(&mut buf);
+            }
+            UnpairedHoldExitMode::PeerEof => {
+                let _ = action_tx.send(Instant::now());
+                drop(peer_sock);
+            }
+            UnpairedHoldExitMode::Timeout => {
+                // Re-sending 0x5702 mid-hold must not extend the monotonic `wifi_sent_at` cap.
+                peer_send_csm(
+                    &mut peer_sock,
+                    &mut peer_seq,
+                    wifi_seq,
+                    CsmMessage::new(MSG_REQUEST_WIFI_CONFIG).encode(),
+                );
+                let _ = action_tx.send(Instant::now());
+                peer_sock
+                    .set_read_timeout(Some(Duration::from_secs(2)))
+                    .unwrap();
+                // Drain link ACKs until the worker itself closes RFCOMM at `max_hold`.
+                while matches!(peer_sock.read(&mut buf), Ok(n) if n > 0) {}
+            }
+        }
+    });
+
+    let max_hold = match mode {
+        UnpairedHoldExitMode::Timeout => Duration::from_millis(120),
+        UnpairedHoldExitMode::Cancel | UnpairedHoldExitMode::PeerEof => UNPAIRED_RFCOMM_MAX_HOLD,
+    };
+    let mfi: Arc<dyn MfiProvider> = Arc::new(MockMfiProvider::new(vec![0x30; 64], vec![0xAA; 64]));
+    let mut saw_wifi = false;
+    let outcome = run_rfcomm_session_with_options(
+        worker_sock.into_raw_fd(),
+        make_test_cfg(false),
+        mfi,
+        Arc::new(AtomicBool::new(false)),
+        RfcommSessionOptions {
+            audio_output_ready: Arc::new(AtomicBool::new(true)),
+            post_wifi_close_policy: PostWifiClosePolicy::HoldUntilPeerOrCancel { max_hold },
+            should_cancel_hold: move || cancel_runner.load(Ordering::Acquire),
+        },
+        |ev| {
+            if ev == Iap2Event::WifiCredentialsSent {
+                saw_wifi = true;
+            }
+        },
+    )
+    .expect("clean unpaired hold exit");
+    let finished_at = Instant::now();
+    peer_handle.join().unwrap();
+    let action_at = action_rx.recv().unwrap();
+    assert!(saw_wifi);
+    (outcome, finished_at.saturating_duration_since(action_at))
+}
+
+#[test]
+fn post_wifi_creds_close_reason_with_policy_handles_fast_close_and_unpaired_hold() {
+    assert_eq!(UNPAIRED_RFCOMM_MAX_HOLD, Duration::from_secs(30));
+    assert_eq!(RfcommCloseReason::Cancelled.as_str(), "cancelled");
+
+    assert_eq!(
+        post_wifi_creds_close_reason_with_policy(
+            Duration::from_millis(10),
+            0,
+            PostWifiClosePolicy::FastClose,
+            true,
+        ),
+        None
+    );
+    assert_eq!(
+        post_wifi_creds_close_reason_with_policy(
+            Duration::from_millis(15),
+            0,
+            PostWifiClosePolicy::FastClose,
+            false,
+        ),
+        Some(RfcommCloseReason::Acked)
+    );
+    assert_eq!(
+        post_wifi_creds_close_reason_with_policy(
+            Duration::from_millis(450),
+            1,
+            PostWifiClosePolicy::FastClose,
+            true,
+        ),
+        Some(RfcommCloseReason::Timeout)
+    );
+
+    let hold = PostWifiClosePolicy::HoldUntilPeerOrCancel {
+        max_hold: UNPAIRED_RFCOMM_MAX_HOLD,
+    };
+    assert_eq!(
+        post_wifi_creds_close_reason_with_policy(Duration::from_millis(15), 0, hold, false),
+        None
+    );
+    assert_eq!(
+        post_wifi_creds_close_reason_with_policy(Duration::from_millis(29_999), 0, hold, false),
+        None
+    );
+    assert_eq!(
+        post_wifi_creds_close_reason_with_policy(Duration::from_millis(29_999), 1, hold, false),
+        None
+    );
+    assert_eq!(
+        post_wifi_creds_close_reason_with_policy(Duration::ZERO, 1, hold, true),
+        Some(RfcommCloseReason::Cancelled)
+    );
+    assert_eq!(
+        post_wifi_creds_close_reason_with_policy(Duration::from_secs(30), 0, hold, false),
+        Some(RfcommCloseReason::Timeout)
+    );
+}
+
+#[test]
+fn unpaired_hold_stays_open_past_fast_close_and_exits_on_cancel_peer_eof_or_timeout() {
+    let (cancelled, cancel_latency) = drive_unpaired_hold_case(UnpairedHoldExitMode::Cancel);
+    assert_eq!(cancelled.close_reason, RfcommCloseReason::Cancelled);
+    assert_eq!(cancelled.unacked, 0);
+    assert!(
+        cancelled.elapsed_ms >= 50,
+        "expected hold past 15 ms FastClose, got {} ms",
+        cancelled.elapsed_ms
+    );
+    assert!(
+        cancel_latency < Duration::from_millis(300),
+        "expected prompt cancel exit within 300 ms, took {cancel_latency:?}"
+    );
+
+    let (peer_eof, eof_latency) = drive_unpaired_hold_case(UnpairedHoldExitMode::PeerEof);
+    assert_eq!(peer_eof.close_reason, RfcommCloseReason::PeerEof);
+    assert!(peer_eof.elapsed_ms >= 50);
+    assert!(
+        eof_latency < Duration::from_millis(300),
+        "expected immediate PeerEof exit, took {eof_latency:?}"
+    );
+
+    let (timed_out, _) = drive_unpaired_hold_case(UnpairedHoldExitMode::Timeout);
+    assert_eq!(timed_out.close_reason, RfcommCloseReason::Timeout);
+    assert!(
+        timed_out.elapsed_ms >= 110 && timed_out.elapsed_ms < 500,
+        "expected bounded 120 ms timeout without extension, got {} ms",
+        timed_out.elapsed_ms
+    );
+}

@@ -7,10 +7,13 @@ use super::shared::{ActiveRfcommGuard, BluezShared, BtStatusEvent};
 use super::should_persist_bt_last;
 use crate::bt_cache::parse_mac;
 use crate::control::{Iap2Event, Iap2SessionConfig, Iap2TransportMode};
-use crate::rfcomm_runner::run_rfcomm_session_with_readiness;
+use crate::rfcomm_runner::{
+    PostWifiClosePolicy, RfcommSessionOptions, UNPAIRED_RFCOMM_MAX_HOLD,
+    run_rfcomm_session_with_options,
+};
 use std::os::unix::io::RawFd;
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -54,6 +57,105 @@ fn build_iap2_session_config(shared: &BluezShared) -> Iap2SessionConfig {
     }
 }
 
+fn run_rfcomm_worker(
+    fd: RawFd,
+    peer_mac: String,
+    sess_cfg: Iap2SessionConfig,
+    is_hap_paired: bool,
+    shared_t: Arc<BluezShared>,
+    active_guard: ActiveRfcommGuard,
+) {
+    let _active_guard = active_guard;
+    let post_wifi_close_policy = if is_hap_paired {
+        PostWifiClosePolicy::FastClose
+    } else {
+        PostWifiClosePolicy::HoldUntilPeerOrCancel {
+            max_hold: UNPAIRED_RFCOMM_MAX_HOLD,
+        }
+    };
+    let mut wifi_creds_sent = false;
+    // Latched on the first `WifiCredentialsSent` strictly before `shared_t.emit(...)` so a
+    // pre-credentials retry or delayed `Discoverable=true` edge cannot cancel `0x5703` at 0 ms,
+    // while any Wi-Fi arrival or control preemption during/after `WifiCredentialsSent` releases
+    // the unpaired hold within `<= 50 ms`.
+    let hold_cancel_epoch = Arc::new(AtomicU32::new(
+        shared_t.rfcomm_cancel_epoch.load(Ordering::Acquire),
+    ));
+    let hold_cancel_epoch_ev = Arc::clone(&hold_cancel_epoch);
+    let shared_cancel = Arc::clone(&shared_t);
+    let res = run_rfcomm_session_with_options(
+        fd,
+        sess_cfg,
+        Arc::clone(&shared_t.mfi),
+        Arc::clone(&shared_t.stop),
+        RfcommSessionOptions {
+            audio_output_ready: Arc::clone(&shared_t.cfg.audio_output_ready),
+            post_wifi_close_policy,
+            should_cancel_hold: move || {
+                shared_cancel.rfcomm_cancel_epoch.load(Ordering::Acquire)
+                    != hold_cancel_epoch.load(Ordering::Acquire)
+                    || shared_cancel.wifi_carplay_active.load(Ordering::Relaxed)
+            },
+        },
+        |ev| {
+            if matches!(ev, Iap2Event::WifiCredentialsSent) && !wifi_creds_sent {
+                wifi_creds_sent = true;
+                hold_cancel_epoch_ev.store(
+                    shared_t.rfcomm_cancel_epoch.load(Ordering::Acquire),
+                    Ordering::Release,
+                );
+            }
+            shared_t.emit(BtStatusEvent::Iap2Event {
+                peer_mac: peer_mac.clone(),
+                event: ev,
+            });
+        },
+    );
+    let outcome = match res {
+        Ok(out) => out,
+        Err((out, err)) => {
+            shared_t.emit(BtStatusEvent::Error(format!(
+                "BT iAP2 session error: {err}"
+            )));
+            // Back off 5 s after auth/identification errors so we don't thrash BT.
+            if let Ok(mut pg) = shared_t.pager.lock() {
+                pg.defer_at_least(Instant::now(), Duration::from_secs(5));
+            }
+            out
+        }
+    };
+    // `run_rfcomm_session_with_options` has already closed `fd` via FdGuard.
+    // For already-HAP-paired peers, tear down the peer BR/EDR ACL sequentially on this
+    // worker thread after sending Wi-Fi credentials so `LMP_DETACH` completes cleanly
+    // before `active_rfcomm` drops or the host switches 2.4 GHz radio priority to Wi-Fi.
+    // First-time unpaired peers skip immediate ACL teardown here so iOS's "Use CarPlay?"
+    // consent prompts complete without disconnection; Wi-Fi arrival handles ACL teardown.
+    let disconnect = if wifi_creds_sent
+        && is_hap_paired
+        && shared_t.cfg.disconnect_acl_on_bootstrap
+        && !shared_t.stop.load(Ordering::Relaxed)
+        && !shared_t.wifi_carplay_active.load(Ordering::Relaxed)
+        && parse_mac(&peer_mac).is_some_and(|m| m != [0u8; 6])
+    {
+        Some(disconnect_peer_sync_cached(
+            &shared_t,
+            &peer_mac,
+            POST_WIFI_DISCONNECT_WAIT,
+        ))
+    } else {
+        None
+    };
+    shared_t.emit(BtStatusEvent::BtBootstrapComplete {
+        peer_mac,
+        wifi_creds_sent,
+        disconnect,
+        close_reason: outcome.close_reason,
+        elapsed_ms: outcome.elapsed_ms,
+        unacked: outcome.unacked,
+    });
+    drop(_active_guard);
+}
+
 /// Spawns the `cprx-iap2-bt` RFCOMM worker thread, transferring exclusive ownership of `fd` and
 /// `active_guard` before invoking `AclConnected` callbacks or persisting `bt-last.txt`.
 pub(super) fn spawn_rfcomm_worker(
@@ -65,6 +167,7 @@ pub(super) fn spawn_rfcomm_worker(
 ) {
     let sess_cfg = build_iap2_session_config(shared);
     let peer_mac_post_spawn = peer_mac.clone();
+    let is_hap_paired = shared.cfg.peer_cache.is_peer_hap_paired(&peer_mac);
     let shared_t = Arc::clone(shared);
 
     // Spawn `cprx-iap2-bt` BEFORE `on_status(AclConnected)` and any persistent `bt-last.txt`
@@ -73,68 +176,18 @@ pub(super) fn spawn_rfcomm_worker(
     if let Err(e) = thread::Builder::new()
         .name("cprx-iap2-bt".into())
         .spawn(move || {
-            let _active_guard = active_guard;
-            let mut wifi_creds_sent = false;
-            let res = run_rfcomm_session_with_readiness(
+            run_rfcomm_worker(
                 fd,
-                sess_cfg,
-                Arc::clone(&shared_t.mfi),
-                Arc::clone(&shared_t.stop),
-                Arc::clone(&shared_t.cfg.audio_output_ready),
-                |ev| {
-                    if matches!(ev, Iap2Event::WifiCredentialsSent) {
-                        wifi_creds_sent = true;
-                    }
-                    shared_t.emit(BtStatusEvent::Iap2Event {
-                        peer_mac: peer_mac.clone(),
-                        event: ev,
-                    });
-                },
-            );
-            let outcome = match res {
-                Ok(out) => out,
-                Err((out, err)) => {
-                    shared_t.emit(BtStatusEvent::Error(format!(
-                        "BT iAP2 session error: {err}"
-                    )));
-                    // Back off 5 s after auth/identification errors so we don't thrash BT.
-                    if let Ok(mut pg) = shared_t.pager.lock() {
-                        pg.defer_at_least(Instant::now(), Duration::from_secs(5));
-                    }
-                    out
-                }
-            };
-            // `run_rfcomm_session_with_readiness` has already closed `fd` via FdGuard.
-            // Tear down the peer BR/EDR ACL sequentially on this worker thread after sending Wi-Fi
-            // credentials so `LMP_DETACH` completes cleanly before `active_rfcomm` drops or the
-            // host switches 2.4 GHz radio priority to Wi-Fi.
-            let disconnect = if wifi_creds_sent
-                && shared_t.cfg.disconnect_acl_on_bootstrap
-                && !shared_t.stop.load(Ordering::Relaxed)
-                && !shared_t.wifi_carplay_active.load(Ordering::Relaxed)
-                && parse_mac(&peer_mac).is_some_and(|m| m != [0u8; 6])
-            {
-                Some(disconnect_peer_sync_cached(
-                    &shared_t,
-                    &peer_mac,
-                    POST_WIFI_DISCONNECT_WAIT,
-                ))
-            } else {
-                None
-            };
-            shared_t.emit(BtStatusEvent::BtBootstrapComplete {
                 peer_mac,
-                wifi_creds_sent,
-                disconnect,
-                close_reason: outcome.close_reason,
-                elapsed_ms: outcome.elapsed_ms,
-                unacked: outcome.unacked,
-            });
-            drop(_active_guard);
+                sess_cfg,
+                is_hap_paired,
+                shared_t,
+                active_guard,
+            );
         })
     {
         // SAFETY: `fd` is an open, exclusively owned RFCOMM descriptor that was not transferred
-        // to `run_rfcomm_session_with_readiness` because spawning `cprx-iap2-bt` failed.
+        // to `run_rfcomm_session_with_options` because spawning `cprx-iap2-bt` failed.
         unsafe {
             libc::close(fd);
         }

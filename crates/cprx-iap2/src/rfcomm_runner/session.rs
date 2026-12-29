@@ -2,8 +2,8 @@
 //! Blocking poll-loop state machine driving a Bluetooth RFCOMM iAP2 bootstrap session.
 
 use super::{
-    RfcommCloseReason, RfcommSessionOutcome, detect_retry_interval, post_wifi_creds_close_reason,
-    write_all_fd,
+    PostWifiClosePolicy, RfcommCloseReason, RfcommSessionOutcome, UNPAIRED_HOLD_POLL_MS,
+    detect_retry_interval, post_wifi_creds_close_reason_with_policy, write_all_fd,
 };
 use crate::control::{Iap2ControlSession, Iap2Event, Iap2SessionConfig};
 use crate::link::{Iap2Link, LinkPhase, LinkStreamParser};
@@ -30,11 +30,20 @@ enum StepAction {
     Close(RfcommCloseReason),
 }
 
-struct RfcommRunner<F> {
+/// Options configuring readiness gating and post-`WifiCredentialsSent` RFCOMM close behavior.
+pub struct RfcommSessionOptions<C> {
+    pub audio_output_ready: Arc<AtomicBool>,
+    pub post_wifi_close_policy: PostWifiClosePolicy,
+    pub should_cancel_hold: C,
+}
+
+struct RfcommRunner<F, C> {
     fd: RawFd,
     mfi: Arc<dyn MfiProvider>,
     stop: Arc<AtomicBool>,
     audio_output_ready: Arc<AtomicBool>,
+    close_policy: PostWifiClosePolicy,
+    should_cancel_hold: C,
     on_event: F,
     link: Iap2Link,
     parser: LinkStreamParser,
@@ -45,7 +54,7 @@ struct RfcommRunner<F> {
     wifi_sent_at: Option<Instant>,
 }
 
-impl<F: FnMut(Iap2Event)> RfcommRunner<F> {
+impl<F: FnMut(Iap2Event), C: FnMut() -> bool> RfcommRunner<F, C> {
     fn make_outcome(&self, reason: RfcommCloseReason) -> RfcommSessionOutcome {
         RfcommSessionOutcome {
             close_reason: reason,
@@ -73,7 +82,7 @@ impl<F: FnMut(Iap2Event)> RfcommRunner<F> {
         }
         for ev in events {
             if ev == Iap2Event::WifiCredentialsSent {
-                self.wifi_sent_at = Some(Instant::now());
+                self.wifi_sent_at.get_or_insert_with(Instant::now);
             }
             let fatal = matches!(
                 ev,
@@ -164,13 +173,22 @@ impl<F: FnMut(Iap2Event)> RfcommRunner<F> {
             return Ok(StepAction::Close(RfcommCloseReason::Timeout));
         }
 
-        // Close RFCOMM promptly once iOS ACKs `0x5703` (15 ms acked / 450 ms hard cap) so the
-        // subsequent synchronous BT ACL `MGMT_OP_DISCONNECT` finishes `LMP_DETACH` cleanly.
-        if let Some(t) = self.wifi_sent_at
-            && let Some(reason) =
-                post_wifi_creds_close_reason(t.elapsed(), self.link.unacked_count())
-        {
-            return Ok(StepAction::Close(reason));
+        // Apply post-`WifiCredentialsSent` close policy: paired fast-path closes promptly once
+        // `0x5703` is ACKed (15 ms / 450 ms cap); first-time unpaired holds passively until
+        // `PeerEof`, Wi-Fi arrival / control cancel, or `max_hold`.
+        if let Some(t) = self.wifi_sent_at {
+            let cancelled = matches!(
+                self.close_policy,
+                PostWifiClosePolicy::HoldUntilPeerOrCancel { .. }
+            ) && (self.should_cancel_hold)();
+            if let Some(reason) = post_wifi_creds_close_reason_with_policy(
+                t.elapsed(),
+                self.link.unacked_count(),
+                self.close_policy,
+                cancelled,
+            ) {
+                return Ok(StepAction::Close(reason));
+            }
         }
 
         Ok(StepAction::Continue)
@@ -202,7 +220,10 @@ impl<F: FnMut(Iap2Event)> RfcommRunner<F> {
                 break;
             }
             let poll_ms = if self.wifi_sent_at.is_some() {
-                5
+                match self.close_policy {
+                    PostWifiClosePolicy::FastClose => 5,
+                    PostWifiClosePolicy::HoldUntilPeerOrCancel { .. } => UNPAIRED_HOLD_POLL_MS,
+                }
             } else if self.link.phase() == LinkPhase::Detecting
                 || self.ctrl.has_deferred_wifi_handoff()
             {
@@ -285,6 +306,34 @@ pub fn run_rfcomm_session_with_readiness<F>(
 where
     F: FnMut(Iap2Event),
 {
+    run_rfcomm_session_with_options(
+        fd,
+        cfg,
+        mfi,
+        stop,
+        RfcommSessionOptions {
+            audio_output_ready,
+            post_wifi_close_policy: PostWifiClosePolicy::FastClose,
+            should_cancel_hold: || false,
+        },
+        on_event,
+    )
+}
+
+/// Runs a complete Bluetooth RFCOMM iAP2 bootstrap session on `fd` (takes ownership and closes
+/// `fd` on return) with explicit readiness gating and post-`WifiCredentialsSent` close policy.
+pub fn run_rfcomm_session_with_options<F, C>(
+    fd: RawFd,
+    cfg: Iap2SessionConfig,
+    mfi: Arc<dyn MfiProvider>,
+    stop: Arc<AtomicBool>,
+    opts: RfcommSessionOptions<C>,
+    on_event: F,
+) -> Result<RfcommSessionOutcome, (RfcommSessionOutcome, String)>
+where
+    F: FnMut(Iap2Event),
+    C: FnMut() -> bool,
+{
     let _guard = FdGuard(fd);
 
     // SAFETY: `fd` is exclusively owned by `_guard` for the duration of this function;
@@ -301,7 +350,9 @@ where
         fd,
         mfi,
         stop,
-        audio_output_ready,
+        audio_output_ready: opts.audio_output_ready,
+        close_policy: opts.post_wifi_close_policy,
+        should_cancel_hold: opts.should_cancel_hold,
         on_event,
         link: Iap2Link::new(0x01),
         parser: LinkStreamParser::default(),

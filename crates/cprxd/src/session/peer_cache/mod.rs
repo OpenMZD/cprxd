@@ -131,6 +131,17 @@ impl BtPeerCache for PairingStoreBtPeerCache {
             let _ = s.clear_rfcomm_channels();
         }
     }
+
+    fn is_peer_hap_paired(&self, peer_mac: &str) -> bool {
+        self.store
+            .lock()
+            .ok()
+            .and_then(|s| {
+                s.controller_for_mac(peer_mac)
+                    .map(|cid| s.find_controller(cid).is_some())
+            })
+            .unwrap_or(false)
+    }
 }
 
 #[cfg(test)]

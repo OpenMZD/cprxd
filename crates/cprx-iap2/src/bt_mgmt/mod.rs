@@ -247,9 +247,14 @@ pub enum DirectRfcommErrnoClass {
 /// Classifies a `connect(2)` / `SO_ERROR` errno from a direct `BTPROTO_RFCOMM` dial.
 ///
 /// Linux `net/bluetooth/lib.c` (`bt_to_errno`) maps `HCI_ERROR_AUTH_FAILURE` (`0x05`) to
-/// `EACCES`, `HCI_ERROR_PAIRING_NOT_ALLOWED` (`0x18`) to `EPERM`, and
-/// `HCI_ERROR_PIN_OR_KEY_MISSING` (`0x06`) to `EKEYREJECTED` (`129` on Linux).
+/// `EACCES`, `HCI_ERROR_PIN_OR_KEY_MISSING` (`0x06`) to `EBADE` (`52`, `"Invalid exchange"`),
+/// and `HCI_ERROR_PAIRING_NOT_ALLOWED` (`0x18`) to `EPERM` (`EKEYREJECTED` (`129`) is also
+/// classified as auth failure for defensive coverage).
 pub const fn classify_direct_rfcomm_errno(so_err: i32) -> DirectRfcommErrnoClass {
+    #[cfg(target_os = "linux")]
+    const EBADE_CODE: i32 = libc::EBADE;
+    #[cfg(not(target_os = "linux"))]
+    const EBADE_CODE: i32 = 52;
     #[cfg(target_os = "linux")]
     const EKEYREJECTED_CODE: i32 = libc::EKEYREJECTED;
     #[cfg(not(target_os = "linux"))]
@@ -257,7 +262,9 @@ pub const fn classify_direct_rfcomm_errno(so_err: i32) -> DirectRfcommErrnoClass
 
     match so_err {
         libc::ECONNREFUSED => DirectRfcommErrnoClass::ChannelRefused,
-        libc::EACCES | libc::EPERM | EKEYREJECTED_CODE => DirectRfcommErrnoClass::AuthFailed,
+        libc::EACCES | libc::EPERM | EBADE_CODE | EKEYREJECTED_CODE => {
+            DirectRfcommErrnoClass::AuthFailed
+        }
         libc::ETIMEDOUT | libc::EHOSTDOWN | libc::EHOSTUNREACH => DirectRfcommErrnoClass::TimedOut,
         _ => DirectRfcommErrnoClass::Unavailable,
     }
@@ -269,8 +276,8 @@ pub enum DirectRfcommOutcome {
     Connected(std::os::unix::io::RawFd),
     /// Remote peer refused the cached RFCOMM server channel (`ECONNREFUSED`, e.g. iOS rotated it).
     ChannelRefused,
-    /// Bluetooth link authentication or security rejected (`EACCES`, `EPERM`, `EKEYREJECTED`,
-    /// e.g. mismatched or missing LinkKey).
+    /// Bluetooth link authentication or security rejected (`EACCES`, `EPERM`, `EBADE`,
+    /// `EKEYREJECTED`, e.g. mismatched or missing LinkKey).
     AuthFailed(String),
     /// Timed out waiting for peer ACL/RFCOMM (phone not yet in range or radio busy).
     TimedOut,

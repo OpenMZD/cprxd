@@ -144,17 +144,16 @@ fn handle_device_properties_changed(
     }
 
     let now = Instant::now();
-    let ext_pairing = shared.is_external_pairing_active(pairing_tracker);
-    let in_pairing = ext_pairing || shared.cfg.policy.is_explicit_pairing_active(now);
     let self_induced = shared
         .pager
         .lock()
-        .map(|pg| pg.is_self_induced_connected_signal(now, peer_mac.as_deref(), in_pairing))
+        .map(|pg| pg.is_self_induced_connected_signal(now, peer_mac.as_deref()))
         .unwrap_or(false);
     if self_induced {
         return;
     }
 
+    let ext_pairing = shared.is_external_pairing_active(pairing_tracker);
     if !shared
         .cfg
         .policy
@@ -177,7 +176,6 @@ fn handle_device_properties_changed(
                     now,
                     peer_mac.as_deref(),
                     saw_services_resolved,
-                    in_pairing,
                 )
             })
             .unwrap_or(false);
@@ -216,10 +214,18 @@ fn handle_adapter_properties_changed(
             break;
         }
     }
-    if (disc_upd.is_some() || pair_upd.is_some())
-        && let Ok(mut tr) = pairing_tracker.lock()
-        && let Some(active) = tr.update(disc_upd, pair_upd)
-    {
+    let adapter_pairing_edge = if disc_upd.is_some() || pair_upd.is_some() {
+        pairing_tracker
+            .lock()
+            .ok()
+            .and_then(|mut tr| tr.update(disc_upd, pair_upd))
+    } else {
+        None
+    };
+    if let Some(active) = adapter_pairing_edge {
+        if active && let Ok(mut pg) = shared.pager.lock() {
+            pg.on_pairing_started();
+        }
         shared.emit(BtStatusEvent::AdapterPairingWindow { active });
     }
 }

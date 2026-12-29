@@ -2,7 +2,7 @@
 //! BlueZ D-Bus outbound page launcher and `cprx-bt-page` worker thread.
 
 use super::dbus_ops::{IAP2_PHONE_UUID, mac_to_device_path};
-use super::pager::{PageAttemptOutcome, classify_page_error, collect_paging_candidates};
+use super::pager::{PageAttemptOutcome, classify_dbus_page_error, collect_paging_candidates};
 use super::policy::AdapterPairingTracker;
 #[cfg(target_os = "linux")]
 use super::rfcomm::try_direct_rfcomm_page;
@@ -134,7 +134,7 @@ fn run_bt_page_worker(
                 );
                 match res {
                     Ok(()) => PageAttemptOutcome::Ok,
-                    Err(err) => classify_page_error(&err.to_string()),
+                    Err(err) => classify_dbus_page_error(err.name(), err.message()),
                 }
             }
             Err(err) => {

@@ -135,6 +135,7 @@ impl SharedRuntimeState {
             self.clear_carplay_incoming();
             #[cfg(all(target_os = "linux", feature = "bluez-dbus"))]
             if let Some(ctl) = self.bt_ctl() {
+                ctl.on_pairing_started();
                 ctl.defer_paging(Duration::from_millis(500));
                 ctl.request_disconnect(displaced_mac, false);
             }

@@ -31,8 +31,8 @@ pub use disconnect::{
     resolve_bt_disconnect_with, system_dbus_socket_ready, wait_for_bt_disconnect,
 };
 pub use pager::{
-    BtPagerState, PageAttemptOutcome, RefusedRfcommCache, classify_page_error,
-    collect_paging_candidates,
+    BtPagerState, PageAttemptOutcome, RefusedRfcommCache, classify_dbus_page_error,
+    classify_page_error, collect_paging_candidates,
 };
 pub use policy::{AdapterPairingState, AdapterPairingTracker, PagingPause};
 pub use transport::{AllowAllBtPolicy, BtPeerCache, BtTransportPolicy, LegacyFileBtPeerCache};

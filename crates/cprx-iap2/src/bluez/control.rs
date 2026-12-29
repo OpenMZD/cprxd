@@ -38,6 +38,15 @@ impl BluezControl {
         }
     }
 
+    /// Invalidates pre-pairing outbound page echo tracking and advances pager generation when an
+    /// explicit pairing window opens so pre-pairing in-flight/failed pages cannot suppress or
+    /// clobber a fresh re-pair.
+    pub fn on_pairing_started(&self) {
+        if let Ok(mut pg) = self.shared.pager.lock() {
+            pg.on_pairing_started();
+        }
+    }
+
     /// Clears any generic paging pause after exiting pairing mode and re-arms outbound paging
     /// when idle and not suppressed by `BtTransportPolicy`.
     pub fn resume_after_pairing_exit(&self) {

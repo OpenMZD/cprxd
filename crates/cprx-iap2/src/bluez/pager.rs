@@ -26,6 +26,8 @@ pub fn classify_page_error(msg: &str) -> PageAttemptOutcome {
     } else if msg.contains("Authentication")
         || msg.contains("Permission denied")
         || msg.contains("Operation not permitted")
+        || msg.contains("Invalid exchange")
+        || msg.contains("EBADE")
         || msg.contains("NotPermitted")
         || msg.contains("NotAuthorized")
         || msg.contains("Key rejected")
@@ -46,6 +48,18 @@ pub fn classify_page_error(msg: &str) -> PageAttemptOutcome {
         PageAttemptOutcome::UnknownObject
     } else {
         PageAttemptOutcome::OtherError
+    }
+}
+
+/// Classifies a BlueZ `ConnectProfile` D-Bus error using both the D-Bus error name
+/// (e.g. `org.bluez.Error.NotPermitted`) and the message body, since `dbus::Error`'s
+/// `Display` implementation prints only `message()` and omits `name()`.
+pub fn classify_dbus_page_error(name: Option<&str>, message: Option<&str>) -> PageAttemptOutcome {
+    match (name, message) {
+        (Some(n), Some(m)) => classify_page_error(&format!("{n}: {m}")),
+        (Some(n), None) => classify_page_error(n),
+        (None, Some(m)) => classify_page_error(m),
+        (None, None) => PageAttemptOutcome::OtherError,
     }
 }
 
@@ -136,21 +150,28 @@ impl BtPagerState {
         self.event_triggered = true;
     }
 
+    /// Clears pre-pairing outbound page echo tracking and advances `gen_id` when a new pairing
+    /// window opens (adapter `Discoverable` edge or explicit `SetPairingMode(true)`).
+    ///
+    /// This guarantees a pre-pairing failed or still-in-flight outbound page can neither suppress
+    /// a fresh re-pair nor clobber the fresh pairing window with a stale `record_outcome()`, while
+    /// any outbound page launched *after* pairing starts still gets full self-induced echo
+    /// suppression (preventing 300 ms storms during long `explicit_pairing_until` or
+    /// `PostSspGrace` windows once `HoldMode` opens).
+    pub fn on_pairing_started(&mut self) {
+        self.last_page = None;
+        self.gen_id = self.gen_id.wrapping_add(1);
+    }
+
     /// Returns `true` if a `Device1.PropertiesChanged(Connected=true / ServicesResolved=true)`
     /// signal for `peer_mac` is a self-induced ACL echo from our own active or recently completed
     /// outbound page attempt to that same peer (and therefore must NOT reset `attempts = 0` or
     /// invalidate the in-flight page's `gen_id`).
     ///
     /// Returns `false` for different peers, genuine inbound reconnects arriving after
-    /// [`SELF_CONNECTED_ECHO_WINDOW`] (`5 s`) of calm settlement, and fresh pairing signals while
-    /// an active pairing window (`in_pairing`) is open and no outbound page to `peer_mac` is in
-    /// flight.
-    pub fn is_self_induced_connected_signal(
-        &self,
-        now: Instant,
-        peer_mac: Option<&str>,
-        in_pairing: bool,
-    ) -> bool {
+    /// [`SELF_CONNECTED_ECHO_WINDOW`] (`5 s`) of calm settlement, and fresh pairing connections
+    /// after [`Self::on_pairing_started`] cleared pre-pairing page tracking.
+    pub fn is_self_induced_connected_signal(&self, now: Instant, peer_mac: Option<&str>) -> bool {
         let Some(ref lp) = self.last_page else {
             return false;
         };
@@ -158,14 +179,10 @@ impl BtPagerState {
         if !same_peer {
             return false;
         }
-        if lp.in_flight {
-            return true;
-        }
-        if in_pairing {
-            return false;
-        }
-        lp.finished_at
-            .is_some_and(|t| now.saturating_duration_since(t) < SELF_CONNECTED_ECHO_WINDOW)
+        lp.in_flight
+            || lp
+                .finished_at
+                .is_some_and(|t| now.saturating_duration_since(t) < SELF_CONNECTED_ECHO_WINDOW)
     }
 
     /// Arms an outbound page on `Device1.PropertiesChanged`:
@@ -188,9 +205,8 @@ impl BtPagerState {
         now: Instant,
         peer_mac: Option<&str>,
         services_resolved: bool,
-        in_pairing: bool,
     ) -> bool {
-        if self.is_self_induced_connected_signal(now, peer_mac, in_pairing) {
+        if self.is_self_induced_connected_signal(now, peer_mac) {
             return false;
         }
         self.on_device_connected_signal(now, services_resolved);
@@ -230,10 +246,16 @@ impl BtPagerState {
         }
     }
 
-    /// Aborts a started attempt whose worker thread failed to spawn, releasing `in_flight` and
-    /// deferring the next page by at least `delay`.
+    /// Aborts a started attempt whose worker thread failed to spawn, clearing its echo tracker
+    /// (since no Bluetooth page hit the wire) and deferring the next page by at least `delay`.
     pub fn abort_attempt(&mut self, launched_gen: u32, now: Instant, delay: Duration) {
-        self.finish_attempt_without_backoff(launched_gen, now);
+        if self
+            .last_page
+            .as_ref()
+            .is_some_and(|lp| lp.gen_id == launched_gen)
+        {
+            self.last_page = None;
+        }
         self.defer_at_least(now, delay);
     }
 

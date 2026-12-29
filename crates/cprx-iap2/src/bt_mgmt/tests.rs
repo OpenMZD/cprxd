@@ -195,7 +195,11 @@ fn read_info_and_cold_power_plan() {
 }
 
 #[test]
-fn classify_direct_rfcomm_errno_maps_eacces_eperm_and_ekeyrejected_to_auth_failed() {
+fn classify_direct_rfcomm_errno_maps_auth_and_key_missing_errnos_to_auth_failed() {
+    #[cfg(target_os = "linux")]
+    const EBADE_CODE: i32 = libc::EBADE;
+    #[cfg(not(target_os = "linux"))]
+    const EBADE_CODE: i32 = 52;
     #[cfg(target_os = "linux")]
     const EKEYREJECTED_CODE: i32 = libc::EKEYREJECTED;
     #[cfg(not(target_os = "linux"))]
@@ -207,6 +211,10 @@ fn classify_direct_rfcomm_errno_maps_eacces_eperm_and_ekeyrejected_to_auth_faile
     );
     assert_eq!(
         classify_direct_rfcomm_errno(libc::EPERM),
+        DirectRfcommErrnoClass::AuthFailed
+    );
+    assert_eq!(
+        classify_direct_rfcomm_errno(EBADE_CODE),
         DirectRfcommErrnoClass::AuthFailed
     );
     assert_eq!(

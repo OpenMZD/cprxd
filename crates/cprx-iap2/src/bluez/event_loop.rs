@@ -176,9 +176,14 @@ impl LoopTickState {
             if let Ok(mut g) = shared.adapter_mac_state.lock() {
                 *g = (new_mac.clone(), parse_mac(&new_mac).unwrap_or([0u8; 6]));
             }
-            if let Ok(mut tr) = pairing_tracker.lock()
-                && let Some(active) = tr.update(Some(new_disc), Some(new_pair))
-            {
+            let adapter_pairing_edge = pairing_tracker
+                .lock()
+                .ok()
+                .and_then(|mut tr| tr.update(Some(new_disc), Some(new_pair)));
+            if let Some(active) = adapter_pairing_edge {
+                if active && let Ok(mut pg) = shared.pager.lock() {
+                    pg.on_pairing_started();
+                }
                 shared.emit(BtStatusEvent::AdapterPairingWindow { active });
             }
             if register_bluez_profiles(conn, shared.on_status.as_ref()) {
@@ -261,6 +266,9 @@ fn run_bluez_loop(shared: Arc<BluezShared>) {
 
     let pairing_tracker = Arc::new(Mutex::new(AdapterPairingTracker::new(init_disc, init_pair)));
     if init_disc {
+        if let Ok(mut pg) = shared.pager.lock() {
+            pg.on_pairing_started();
+        }
         shared.emit(BtStatusEvent::AdapterPairingWindow { active: true });
     }
     if let Ok(mut g) = shared.adapter_mac_state.lock() {

@@ -1,164 +1,17 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Non-blocking Happy-Eyeballs TCP connect race and HTTP/1.1 `/ctrl-int/1/connect` transport.
 
-use super::{CTRL_CONNECT_TIMEOUT, build_connect_invite_http};
+pub(super) use super::socket::{InviteErr, start_nonblocking_tcp_connect};
+use super::socket::{
+    PendingConnect, finalize_connected_stream, is_refused_errno, is_refused_io_err,
+    is_unreachable_errno, is_unreachable_io_err,
+};
+use super::{CTRL_CONNECT_TIMEOUT, CTRL_HAPPY_EYEBALLS_DELAY, build_connect_invite_http};
 use crate::rtsp_wire::{set_socket_qos, set_tcp_quickack};
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
-use std::os::unix::io::{AsRawFd, FromRawFd, RawFd};
+use std::os::unix::io::{AsRawFd, RawFd};
 use std::time::{Duration, Instant};
-
-#[derive(Debug)]
-pub(super) struct InviteErr {
-    pub(super) message: String,
-    pub(super) unreachable: bool,
-    pub(super) refused: bool,
-}
-
-fn is_unreachable_io_err(e: &std::io::Error) -> bool {
-    matches!(
-        e.kind(),
-        std::io::ErrorKind::NetworkUnreachable | std::io::ErrorKind::HostUnreachable
-    ) || matches!(
-        e.raw_os_error(),
-        Some(libc::ENETUNREACH | libc::EHOSTUNREACH)
-    )
-}
-
-fn is_unreachable_errno(errno: libc::c_int) -> bool {
-    matches!(errno, libc::ENETUNREACH | libc::EHOSTUNREACH)
-}
-
-fn is_refused_io_err(e: &std::io::Error) -> bool {
-    e.kind() == std::io::ErrorKind::ConnectionRefused
-        || e.raw_os_error() == Some(libc::ECONNREFUSED)
-}
-
-fn is_refused_errno(errno: libc::c_int) -> bool {
-    errno == libc::ECONNREFUSED
-}
-
-struct PendingConnect {
-    addr: SocketAddr,
-    fd: RawFd,
-}
-
-impl Drop for PendingConnect {
-    fn drop(&mut self) {
-        if self.fd >= 0 {
-            // SAFETY: `self.fd` is an exclusively owned socket descriptor opened by
-            // `start_nonblocking_tcp_connect` and not transferred to a `TcpStream` (`fd == -1`).
-            unsafe {
-                libc::close(self.fd);
-            }
-        }
-    }
-}
-
-fn build_sockaddr(addr: SocketAddr) -> (libc::c_int, libc::sockaddr_storage, libc::socklen_t) {
-    match addr {
-        SocketAddr::V4(v4) => {
-            // SAFETY: `libc::sockaddr_storage` is a plain-old-data C struct for which all-zero
-            // bytes are valid, and POSIX guarantees size and alignment sufficient for `sockaddr_in`.
-            let mut st: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
-            // SAFETY: `st` is uniquely borrowed and properly aligned for `libc::sockaddr_in`.
-            let sa = unsafe { &mut *(&raw mut st).cast::<libc::sockaddr_in>() };
-            sa.sin_family = libc::AF_INET as libc::sa_family_t;
-            sa.sin_port = v4.port().to_be();
-            sa.sin_addr = libc::in_addr {
-                s_addr: u32::from_ne_bytes(v4.ip().octets()),
-            };
-            (
-                libc::AF_INET,
-                st,
-                std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t,
-            )
-        }
-        SocketAddr::V6(v6) => {
-            // SAFETY: `libc::sockaddr_storage` is a plain-old-data C struct for which all-zero
-            // bytes are valid, and POSIX guarantees size and alignment sufficient for `sockaddr_in6`.
-            let mut st: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
-            // SAFETY: `st` is uniquely borrowed and properly aligned for `libc::sockaddr_in6`.
-            let sa = unsafe { &mut *(&raw mut st).cast::<libc::sockaddr_in6>() };
-            sa.sin6_family = libc::AF_INET6 as libc::sa_family_t;
-            sa.sin6_port = v6.port().to_be();
-            sa.sin6_flowinfo = v6.flowinfo();
-            sa.sin6_addr = libc::in6_addr {
-                s6_addr: v6.ip().octets(),
-            };
-            sa.sin6_scope_id = v6.scope_id();
-            (
-                libc::AF_INET6,
-                st,
-                std::mem::size_of::<libc::sockaddr_in6>() as libc::socklen_t,
-            )
-        }
-    }
-}
-
-fn start_nonblocking_tcp_connect(addr: SocketAddr) -> Result<(RawFd, bool), InviteErr> {
-    let (domain, storage, salen) = build_sockaddr(addr);
-
-    #[cfg(target_os = "linux")]
-    let sock_type = libc::SOCK_STREAM | libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC;
-    #[cfg(not(target_os = "linux"))]
-    let sock_type = libc::SOCK_STREAM;
-
-    // SAFETY: Standard POSIX `socket(2)` syscall with scalar domain/type/protocol arguments.
-    let fd = unsafe { libc::socket(domain, sock_type, 0) };
-    if fd < 0 {
-        let e = std::io::Error::last_os_error();
-        return Err(InviteErr {
-            message: format!("socket {addr}: {e}"),
-            unreachable: is_unreachable_io_err(&e),
-            refused: false,
-        });
-    }
-    #[cfg(not(target_os = "linux"))]
-    // SAFETY: `fd` is a valid open socket FD just created above and exclusively owned here.
-    unsafe {
-        let _ = libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC);
-        let flags = libc::fcntl(fd, libc::F_GETFL);
-        if flags >= 0 {
-            let _ = libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
-        }
-    }
-
-    // SAFETY: `fd` is an open socket FD, `storage` is initialized for `domain`, and `salen`
-    // matches the initialized address length.
-    let rc = unsafe { libc::connect(fd, (&raw const storage).cast::<libc::sockaddr>(), salen) };
-    if rc == 0 {
-        return Ok((fd, true));
-    }
-    let err = std::io::Error::last_os_error();
-    if matches!(
-        err.raw_os_error(),
-        Some(libc::EINPROGRESS) | Some(libc::EAGAIN)
-    ) {
-        return Ok((fd, false));
-    }
-    // SAFETY: `fd` is exclusively owned by this function and is not returned on error.
-    unsafe {
-        libc::close(fd);
-    }
-    Err(InviteErr {
-        message: format!("connect {addr}: {err}"),
-        unreachable: is_unreachable_io_err(&err),
-        refused: is_refused_io_err(&err),
-    })
-}
-
-fn finalize_connected_stream(fd: RawFd) -> TcpStream {
-    // SAFETY: `fd` is a live connected TCP socket FD whose exclusive ownership has been
-    // transferred here (caller either never wrapped it or disarmed `PendingConnect.fd = -1`).
-    unsafe {
-        let flags = libc::fcntl(fd, libc::F_GETFL);
-        if flags >= 0 {
-            let _ = libc::fcntl(fd, libc::F_SETFL, flags & !libc::O_NONBLOCK);
-        }
-        TcpStream::from_raw_fd(fd)
-    }
-}
 
 pub(super) enum RaceConnectOutcome {
     Connected {
@@ -174,41 +27,103 @@ pub(super) enum RaceConnectOutcome {
     },
 }
 
-enum BatchStart {
-    Ready(RaceConnectOutcome),
-    Pending {
-        pending: Vec<PendingConnect>,
-        failures: Vec<(SocketAddr, InviteErr)>,
-    },
+struct RaceLoopState<'a> {
+    batch: &'a [SocketAddr],
+    timeout: Duration,
+    stagger: Duration,
+    deadline: Instant,
+    next_idx: usize,
+    next_dial_at: Option<Instant>,
+    pending: Vec<PendingConnect>,
+    failures: Vec<(SocketAddr, InviteErr)>,
 }
 
-fn begin_race_batch<F>(batch: &[SocketAddr], should_abort: &F) -> BatchStart
-where
-    F: Fn() -> bool,
-{
-    let mut pending: Vec<PendingConnect> = Vec::with_capacity(batch.len());
-    let mut failures: Vec<(SocketAddr, InviteErr)> = Vec::new();
-
-    for &addr in batch {
-        if should_abort() {
-            return BatchStart::Ready(RaceConnectOutcome::Aborted { failures });
-        }
-        match start_nonblocking_tcp_connect(addr) {
-            Ok((fd, true)) => {
-                // Immediate connect winner -> drop any previously opened pending sockets.
-                pending.clear();
-                return BatchStart::Ready(RaceConnectOutcome::Connected {
-                    addr,
-                    stream: finalize_connected_stream(fd),
-                    failures,
-                });
-            }
-            Ok((fd, false)) => pending.push(PendingConnect { addr, fd }),
-            Err(err) => failures.push((addr, err)),
+impl<'a> RaceLoopState<'a> {
+    fn new(batch: &'a [SocketAddr], timeout: Duration, stagger: Duration) -> Self {
+        Self {
+            batch,
+            timeout,
+            stagger,
+            deadline: Instant::now() + timeout,
+            next_idx: 0,
+            next_dial_at: None,
+            pending: Vec::with_capacity(batch.len()),
+            failures: Vec::new(),
         }
     }
 
-    BatchStart::Pending { pending, failures }
+    fn dial_due<FStart, FAbort>(
+        &mut self,
+        start_connect: &mut FStart,
+        should_abort: &FAbort,
+    ) -> Option<RaceConnectOutcome>
+    where
+        FStart: FnMut(SocketAddr) -> Result<(RawFd, bool), InviteErr>,
+        FAbort: Fn() -> bool,
+    {
+        while self.next_idx < self.batch.len()
+            && (self.pending.is_empty() || self.next_dial_at.is_none_or(|at| Instant::now() >= at))
+        {
+            if should_abort() {
+                return Some(RaceConnectOutcome::Aborted {
+                    failures: std::mem::take(&mut self.failures),
+                });
+            }
+            if self.next_idx > 0 && Instant::now() >= self.deadline {
+                break;
+            }
+            let addr = self.batch[self.next_idx];
+            self.next_idx += 1;
+            match start_connect(addr) {
+                Ok((fd, true)) => {
+                    // Immediate connect winner: close any previously opened pending sockets.
+                    self.pending.clear();
+                    return Some(RaceConnectOutcome::Connected {
+                        addr,
+                        stream: finalize_connected_stream(fd),
+                        failures: std::mem::take(&mut self.failures),
+                    });
+                }
+                Ok((fd, false)) => {
+                    self.pending.push(PendingConnect { addr, fd });
+                    self.next_dial_at =
+                        (self.next_idx < self.batch.len()).then(|| Instant::now() + self.stagger);
+                }
+                Err(err) => {
+                    self.failures.push((addr, err));
+                }
+            }
+        }
+        None
+    }
+
+    fn poll_wait_ms(&self, now: Instant, rem: Duration) -> libc::c_int {
+        let mut wait_dur = rem.min(Duration::from_millis(50));
+        if self.next_idx < self.batch.len()
+            && let Some(dial_at) = self.next_dial_at
+        {
+            wait_dur = wait_dur.min(dial_at.saturating_duration_since(now));
+        }
+        let ms = wait_dur.as_millis().min(libc::c_int::MAX as u128) as libc::c_int;
+        if ms == 0 && !wait_dur.is_zero() {
+            1
+        } else {
+            ms
+        }
+    }
+
+    fn fail_all_pending(&mut self, msg_fn: impl Fn(SocketAddr) -> String) {
+        for p in self.pending.drain(..) {
+            self.failures.push((
+                p.addr,
+                InviteErr {
+                    message: msg_fn(p.addr),
+                    unreachable: false,
+                    refused: false,
+                },
+            ));
+        }
+    }
 }
 
 fn check_ready_sockets(
@@ -272,9 +187,11 @@ fn check_ready_sockets(
     None
 }
 
-/// True `0 ms` parallel Happy-Eyeballs TCP connect race over up to 2 addresses in a single
-/// `libc::poll()` loop (zero extra threads). The first `POLLOUT` with `SO_ERROR == 0` wins and
-/// immediately closes the losing socket.
+/// RFC 8305 Happy-Eyeballs TCP connect race over up to 2 addresses in a single `libc::poll()`
+/// loop (zero extra threads): dials `batch[0]` first and grants it [`CTRL_HAPPY_EYEBALLS_DELAY`]
+/// (`75 ms`) before dialing `batch[1]` in parallel. If `batch[0]` fails early (synchronously or
+/// asynchronously), `batch[1]` is dialed immediately with `0 ms` extra wait. The first `POLLOUT`
+/// with `SO_ERROR == 0` wins and immediately closes any losing socket.
 pub(super) fn connect_parallel_race<F>(
     batch: &[SocketAddr],
     timeout: Duration,
@@ -283,36 +200,50 @@ pub(super) fn connect_parallel_race<F>(
 where
     F: Fn() -> bool,
 {
-    let (mut pending, mut failures) = match begin_race_batch(batch, should_abort) {
-        BatchStart::Ready(outcome) => return outcome,
-        BatchStart::Pending { pending, failures } => (pending, failures),
-    };
+    connect_parallel_race_with(
+        batch,
+        timeout,
+        CTRL_HAPPY_EYEBALLS_DELAY,
+        start_nonblocking_tcp_connect,
+        should_abort,
+    )
+}
 
-    let deadline = Instant::now() + timeout;
-    while !pending.is_empty() {
-        if should_abort() {
-            return RaceConnectOutcome::Aborted { failures };
+pub(super) fn connect_parallel_race_with<FStart, FAbort>(
+    batch: &[SocketAddr],
+    timeout: Duration,
+    stagger: Duration,
+    mut start_connect: FStart,
+    should_abort: &FAbort,
+) -> RaceConnectOutcome
+where
+    FStart: FnMut(SocketAddr) -> Result<(RawFd, bool), InviteErr>,
+    FAbort: Fn() -> bool,
+{
+    let mut state = RaceLoopState::new(batch, timeout, stagger);
+
+    loop {
+        if let Some(outcome) = state.dial_due(&mut start_connect, should_abort) {
+            return outcome;
         }
-        let rem = deadline.saturating_duration_since(Instant::now());
+        if state.pending.is_empty() {
+            break;
+        }
+        if should_abort() {
+            return RaceConnectOutcome::Aborted {
+                failures: state.failures,
+            };
+        }
+        let now = Instant::now();
+        let rem = state.deadline.saturating_duration_since(now);
         if rem.is_zero() {
-            for p in pending.drain(..) {
-                failures.push((
-                    p.addr,
-                    InviteErr {
-                        message: format!(
-                            "connect {}: timed out ({} ms)",
-                            p.addr,
-                            timeout.as_millis()
-                        ),
-                        unreachable: false,
-                        refused: false,
-                    },
-                ));
-            }
+            let timeout_ms = state.timeout.as_millis();
+            state.fail_all_pending(|addr| format!("connect {addr}: timed out ({timeout_ms} ms)"));
             break;
         }
 
-        let mut pfds: Vec<libc::pollfd> = pending
+        let mut pfds: Vec<libc::pollfd> = state
+            .pending
             .iter()
             .map(|p| libc::pollfd {
                 fd: p.fd,
@@ -320,7 +251,7 @@ where
                 revents: 0,
             })
             .collect();
-        let wait_ms = rem.as_millis().min(50) as libc::c_int;
+        let wait_ms = state.poll_wait_ms(now, rem);
         // SAFETY: `pfds` is a valid contiguous buffer of `pfds.len()` initialized `pollfd`
         // entries whose descriptors remain open for the duration of this syscall.
         let rc = unsafe { libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, wait_ms) };
@@ -329,32 +260,27 @@ where
             if err.kind() == std::io::ErrorKind::Interrupted {
                 continue;
             }
-            for p in pending.drain(..) {
-                failures.push((
-                    p.addr,
-                    InviteErr {
-                        message: format!("poll {}: {err}", p.addr),
-                        unreachable: false,
-                        refused: false,
-                    },
-                ));
-            }
+            state.fail_all_pending(|addr| format!("poll {addr}: {err}"));
             break;
         }
         if rc == 0 {
             continue;
         }
 
-        if let Some((addr, stream)) = check_ready_sockets(&mut pending, &mut pfds, &mut failures) {
+        if let Some((addr, stream)) =
+            check_ready_sockets(&mut state.pending, &mut pfds, &mut state.failures)
+        {
             return RaceConnectOutcome::Connected {
                 addr,
                 stream,
-                failures,
+                failures: state.failures,
             };
         }
     }
 
-    RaceConnectOutcome::AllFailed { failures }
+    RaceConnectOutcome::AllFailed {
+        failures: state.failures,
+    }
 }
 
 pub(super) fn send_invite_on_stream(

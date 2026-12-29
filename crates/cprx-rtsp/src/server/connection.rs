@@ -74,9 +74,11 @@ impl RtspConnection {
         let _ = stream.set_write_timeout(Some(RTSP_WRITE_TIMEOUT));
         set_tcp_keepalive(stream.as_raw_fd());
         set_tcp_quickack(stream.as_raw_fd());
-        if ctx.cb.ev_ac_vo() {
-            set_socket_qos(stream.as_raw_fd(), 0xC0); // WMM AC_VO (DSCP CS6) for fast RTSP startup
-        }
+        // Linux `accept(2)` inherits `IP_TOS`/`IPV6_TCLASS` (`0xC0`) from the listener but resets
+        // `SO_PRIORITY` to `0` on child sockets (and `ip_tos2prio` maps DSCP CS6 `0xC0` to
+        // `TC_PRIO_BESTEFFORT`). Always apply `AC_VO` (`0xC0`, `SO_PRIORITY=6`) on RTSP Control
+        // regardless of `CPRX_EV_AC_VO` (which only controls Reverse Event TCP).
+        set_socket_qos(stream.as_raw_fd(), 0xC0);
 
         let (peer_ip, peer_scope) = resolve_peer_ip_scope(peer_addr, ctx.iface_index);
         let wifi_iap2_ctrl = ctx.cb.wifi_iap2_config().map(Iap2ControlSession::new);
@@ -102,6 +104,11 @@ impl RtspConnection {
             liveness: Arc::new(SessionLiveness::new(Instant::now())),
             wifi_iap2: WifiIap2Channel::new(wifi_iap2_ctrl),
         }
+    }
+
+    #[cfg(all(test, target_os = "linux"))]
+    pub(super) fn raw_fd(&self) -> std::os::unix::io::RawFd {
+        self.conn.raw_fd()
     }
 
     fn auth_ctx(&mut self) -> AuthContext<'_> {

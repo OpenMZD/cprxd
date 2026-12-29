@@ -274,3 +274,71 @@ fn rtsp_disconnect_reason_uri_path_and_peer_scope_resolution() {
         (IpAddr::V6(Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 1)), 7)
     );
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn accepted_rtsp_control_socket_preserves_ac_vo_qos_and_so_priority_when_ev_ac_vo_is_false() {
+    use super::super::callbacks::RtspCallbacks;
+    use super::super::connection::RtspConnection;
+    use super::super::listener::RtspAcceptContext;
+    use super::MockRtspCallbacks;
+    use crate::rtsp_wire::bind_dual_stack_tcp_qos;
+    use cprx_hap::store::PairingStore;
+    use std::net::TcpStream;
+    use std::sync::atomic::AtomicBool;
+
+    fn getsockopt_i32(fd: std::os::unix::io::RawFd, level: libc::c_int, opt: libc::c_int) -> i32 {
+        let mut val: libc::c_int = -1;
+        let mut len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+        // SAFETY: `fd` is a valid open test socket fd and `&mut val` points to a valid `c_int`.
+        let rc = unsafe {
+            libc::getsockopt(
+                fd,
+                level,
+                opt,
+                (&raw mut val).cast::<libc::c_void>(),
+                &mut len,
+            )
+        };
+        assert_eq!(rc, 0, "getsockopt(level={level}, opt={opt}) failed");
+        val
+    }
+
+    let listener = bind_dual_stack_tcp_qos(0, Some(0xC0)).expect("bind RTSP listener");
+    let port = listener.local_addr().unwrap().port();
+    let client = TcpStream::connect(("127.0.0.1", port)).expect("connect loopback");
+    let (stream, peer_addr) = listener.accept().expect("accept loopback");
+
+    let cb = Arc::new(MockRtspCallbacks::new(false));
+    assert!(!cb.ev_ac_vo(), "test requires ev_ac_vo() == false");
+    let store = PairingStore::generate_fresh(std::env::temp_dir().join("cprx-rtsp-qos-test.json"))
+        .expect("generate in-memory pairing store");
+    let ctx = RtspAcceptContext {
+        iface_index: 0,
+        store: Arc::new(Mutex::new(store)),
+        mfi: None,
+        cb: cb as Arc<dyn RtspCallbacks>,
+        session_ctl: ActiveSessionControl::new(),
+        daemon_stop: Arc::new(AtomicBool::new(false)),
+    };
+    let conn = RtspConnection::new(stream, peer_addr, &ctx);
+    let fd = conn.raw_fd();
+
+    assert_eq!(
+        getsockopt_i32(fd, libc::IPPROTO_IP, libc::IP_TOS),
+        0xC0,
+        "RTSP Control must preserve IP_TOS=0xC0 when ev_ac_vo=false"
+    );
+    assert_eq!(
+        getsockopt_i32(fd, libc::IPPROTO_IPV6, libc::IPV6_TCLASS),
+        0xC0,
+        "RTSP Control must preserve IPV6_TCLASS=0xC0 when ev_ac_vo=false"
+    );
+    assert_eq!(
+        getsockopt_i32(fd, libc::SOL_SOCKET, libc::SO_PRIORITY),
+        6,
+        "RTSP Control must set SO_PRIORITY=6 on accepted child sockets when ev_ac_vo=false"
+    );
+    drop(conn);
+    drop(client);
+}

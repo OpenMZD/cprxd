@@ -2,13 +2,16 @@
 //! Unit tests for `_carplay-ctrl._tcp` framing, address prioritization, `PeerIpHealth`
 //! state-machine invariants, and `PeerRecord` sticky tracking.
 
-use super::super::connect::{RaceConnectOutcome, connect_parallel_race, send_invite_on_stream};
+use super::super::connect::{
+    RaceConnectOutcome, connect_parallel_race, connect_parallel_race_with, send_invite_on_stream,
+    start_nonblocking_tcp_connect,
+};
 use super::super::health::{
     AttemptOutcome, MAX_TRACKED_FAILED_IPS, PeerIpHealth, PeerIpHealthMap, PeerRecord,
 };
 use super::super::{
-    CTRL_CONNECT_TIMEOUT, INVITE_OK_COOLDOWN, build_connect_invite_http, invite_error_backoff,
-    mac_bytes_to_u48_decimal, ordered_peer_addrs, plan_parallel_race_batches,
+    CTRL_CONNECT_TIMEOUT, CTRL_HAPPY_EYEBALLS_DELAY, INVITE_OK_COOLDOWN, build_connect_invite_http,
+    invite_error_backoff, mac_bytes_to_u48_decimal, ordered_peer_addrs, plan_parallel_race_batches,
     prioritized_peer_addrs,
 };
 use crate::mdns::CarPlayCtrlPeer;
@@ -398,4 +401,166 @@ fn parallel_happy_eyeballs_pairs_v4_and_v6_and_connects_with_zero_penalty() {
         RaceConnectOutcome::Aborted { .. } => panic!("unexpected abort"),
     }
     let _ = srv.join();
+}
+
+#[test]
+fn happy_eyeballs_fast_primary_completes_without_dialing_fallback() {
+    assert_eq!(CTRL_HAPPY_EYEBALLS_DELAY, Duration::from_millis(75));
+
+    let fast_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let fast_addr = fast_listener.local_addr().unwrap();
+    let unused_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let unused_addr = unused_listener.local_addr().unwrap();
+    unused_listener.set_nonblocking(true).unwrap();
+
+    let fast_srv = thread::spawn(move || {
+        let _ = fast_listener.accept();
+    });
+    let mut dialed = Vec::new();
+    match connect_parallel_race_with(
+        &[fast_addr, unused_addr],
+        CTRL_CONNECT_TIMEOUT,
+        CTRL_HAPPY_EYEBALLS_DELAY,
+        |addr| {
+            dialed.push(addr);
+            start_nonblocking_tcp_connect(addr)
+        },
+        &|| false,
+    ) {
+        RaceConnectOutcome::Connected { addr, failures, .. } => {
+            assert_eq!(addr, fast_addr);
+            assert!(failures.is_empty());
+        }
+        other => panic!("expected fast batch[0] to win, got {}", outcome_tag(&other)),
+    }
+    let _ = fast_srv.join();
+    assert_eq!(dialed, vec![fast_addr], "batch[1] must never be dialed");
+    assert!(
+        matches!(
+            unused_listener.accept(),
+            Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock
+        ),
+        "unused batch[1] listener must receive zero connections"
+    );
+}
+
+#[test]
+fn happy_eyeballs_immediate_primary_error_bypasses_stagger() {
+    let dead_sock = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let dead_addr = dead_sock.local_addr().unwrap();
+    drop(dead_sock);
+
+    let live_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let live_addr = live_listener.local_addr().unwrap();
+    let srv = thread::spawn(move || {
+        let _ = live_listener.accept();
+    });
+    let t0 = Instant::now();
+    match connect_parallel_race_with(
+        &[dead_addr, live_addr],
+        CTRL_CONNECT_TIMEOUT,
+        Duration::from_millis(400),
+        start_nonblocking_tcp_connect,
+        &|| false,
+    ) {
+        RaceConnectOutcome::Connected { addr, failures, .. } => {
+            assert_eq!(addr, live_addr);
+            assert_eq!(failures.len(), 1);
+            assert_eq!(failures[0].0, dead_addr);
+            assert!(failures[0].1.refused);
+            assert!(
+                t0.elapsed() < Duration::from_millis(150),
+                "early batch[0] error must bypass 400 ms stagger, took {:?}",
+                t0.elapsed()
+            );
+        }
+        other => panic!(
+            "expected immediate failover to batch[1], got {}",
+            outcome_tag(&other)
+        ),
+    }
+    let _ = srv.join();
+}
+
+#[test]
+fn happy_eyeballs_stalled_primary_dials_fallback_after_stagger_and_lets_fallback_win() {
+    use std::os::unix::io::AsRawFd;
+
+    // A listening TCP fd never becomes POLLOUT-ready on Linux/macOS, deterministically modeling
+    // a silent SYN drop without external network routes.
+    let stall_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let stalled_addr = stall_listener.local_addr().unwrap();
+    let live_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let live_addr = live_listener.local_addr().unwrap();
+    let srv = thread::spawn(move || {
+        if let Ok((mut s, _)) = live_listener.accept() {
+            let mut buf = [0u8; 256];
+            let _ = s.read(&mut buf);
+            let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
+        }
+    });
+    let stagger = Duration::from_millis(80);
+    let mut dial_times: Vec<(SocketAddr, Instant)> = Vec::new();
+    let t0 = Instant::now();
+    match connect_parallel_race_with(
+        &[stalled_addr, live_addr],
+        Duration::from_secs(1),
+        stagger,
+        |addr| {
+            dial_times.push((addr, Instant::now()));
+            if addr == stalled_addr {
+                // SAFETY: `stall_listener` stays alive for the duration of this call; `dup`
+                // returns a fresh owned fd closed cleanly by `PendingConnect::drop`.
+                let dup_fd = unsafe { libc::dup(stall_listener.as_raw_fd()) };
+                assert!(dup_fd >= 0, "dup(stall_listener) failed");
+                Ok((dup_fd, false))
+            } else {
+                start_nonblocking_tcp_connect(addr)
+            }
+        },
+        &|| false,
+    ) {
+        RaceConnectOutcome::Connected {
+            addr,
+            stream,
+            failures,
+        } => {
+            assert_eq!(addr, live_addr);
+            assert!(failures.is_empty());
+            let status = send_invite_on_stream(
+                stream,
+                addr,
+                live_addr.port(),
+                [0x02, 0x11, 0x22, 0x33, 0x44, 0x56],
+            )
+            .unwrap();
+            assert!(status.contains("200"), "status={status}");
+        }
+        other => panic!(
+            "expected batch[1] to win after stagger, got {}",
+            outcome_tag(&other)
+        ),
+    }
+    let _ = srv.join();
+    assert_eq!(dial_times.len(), 2);
+    assert_eq!(dial_times[0].0, stalled_addr);
+    assert_eq!(dial_times[1].0, live_addr);
+    let head_start = dial_times[1].1.saturating_duration_since(dial_times[0].1);
+    assert!(
+        head_start >= Duration::from_millis(70),
+        "batch[1] dialed too early before 80 ms stagger: {head_start:?}"
+    );
+    assert!(
+        t0.elapsed() < Duration::from_millis(450),
+        "batch[1] should win promptly after 80 ms stagger, took {:?}",
+        t0.elapsed()
+    );
+}
+
+fn outcome_tag(outcome: &RaceConnectOutcome) -> &'static str {
+    match outcome {
+        RaceConnectOutcome::Connected { .. } => "Connected",
+        RaceConnectOutcome::AllFailed { .. } => "AllFailed",
+        RaceConnectOutcome::Aborted { .. } => "Aborted",
+    }
 }

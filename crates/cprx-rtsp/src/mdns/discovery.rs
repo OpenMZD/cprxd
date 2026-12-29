@@ -410,3 +410,29 @@ impl MdnsDiscoveryState {
         MdnsPeriodicAction::default()
     }
 }
+
+/// Computes the `poll(2)` timeout (in ms) for the mDNS/Netlink event loop.
+///
+/// Uses `25 ms` only while IPv4 is still missing or during boosted idle discovery. IPv4-only
+/// interfaces (`has_ipv4 = true`, no IPv6) stay at `100 ms` instead of spinning at 40 Hz because
+/// Netlink `RTMGRP_IPV6_IFADDR` wakes `poll(2)` immediately if IPv6 ever appears later.
+pub const fn mdns_poll_timeout_ms(has_ipv4: bool, boosted: bool, is_idle: bool) -> i32 {
+    if !has_ipv4 || (boosted && is_idle) {
+        25
+    } else {
+        100
+    }
+}
+
+/// Computes the periodic `query_iface()` fallback refresh cadence.
+///
+/// Uses `50 ms` only while IPv4 is still missing. Once IPv4 is present, stays at `1 s` even on
+/// IPv4-only interfaces because Netlink `RTMGRP_IPV4_IFADDR | RTMGRP_IPV6_IFADDR` wakes the loop
+/// immediately on real address changes.
+pub const fn mdns_addr_refresh_interval(has_ipv4: bool) -> Duration {
+    if !has_ipv4 {
+        Duration::from_millis(50)
+    } else {
+        Duration::from_secs(1)
+    }
+}

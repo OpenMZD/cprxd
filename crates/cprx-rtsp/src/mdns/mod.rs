@@ -27,7 +27,7 @@ pub use discovery::{
     MdnsDiscoveryMode, MdnsDiscoveryState, MdnsNeighborOutcome, MdnsPeriodicAction,
     MdnsPeriodicKind, MdnsSocketFlags, format_mdns_trace_neigh_active,
     format_mdns_trace_rx_ctrl_peer, format_mdns_trace_rx_query, format_mdns_trace_trigger,
-    format_mdns_trace_tx,
+    format_mdns_trace_tx, mdns_addr_refresh_interval, mdns_poll_timeout_ms,
 };
 pub use netlink::{NetlinkRouteWake, parse_netlink_route_events};
 #[cfg(target_os = "linux")]

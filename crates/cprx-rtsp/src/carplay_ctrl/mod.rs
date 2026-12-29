@@ -9,6 +9,7 @@
 mod connect;
 mod health;
 mod inviter;
+mod socket;
 #[cfg(test)]
 mod tests;
 
@@ -20,11 +21,18 @@ pub use health::{PeerIpHealth, ordered_peer_addrs, prioritized_peer_addrs};
 pub use inviter::{CarPlayCtrlInviter, CtrlInviteEvent};
 
 /// Bounded per-batch TCP connect timeout for local 1-hop AP `_carplay-ctrl._tcp` invites.
-/// Because `connect_parallel_race()` already races IPv4 and IPv6 (`fe80::`) simultaneously at
-/// `t = 0 ms` (Happy Eyeballs), healthy AP links still complete SYN-ACK in `2-25 ms` with zero
-/// failover penalty, while clients waking from 802.11 Power Save (`400-900 ms`) complete cleanly
-/// without premature `RST` churn or ARP/ND `DELAY -> PROBE` retries.
+/// Because `connect_parallel_race()` runs RFC 8305 Happy Eyeballs with a
+/// [`CTRL_HAPPY_EYEBALLS_DELAY`] (`75 ms`) head start for the primary family (IPv4) before racing
+/// the fallback (`fe80::`) in parallel, healthy IPv4 AP links complete in `2-25 ms` without ever
+/// dialing IPv6, immediate primary errors fail over with `0 ms` delay, and clients waking from
+/// 802.11 Power Save (`400-900 ms`) complete cleanly without premature `RST` churn.
 pub const CTRL_CONNECT_TIMEOUT: Duration = Duration::from_millis(1200);
+
+/// RFC 8305 Happy-Eyeballs head-start delay given to the primary candidate (`batch[0]`, typically
+/// IPv4) before starting the fallback family (`batch[1]`, typically `fe80::`) in parallel.
+/// If `batch[0]` fails synchronously or asynchronously before this delay elapses, `batch[1]` is
+/// dialed immediately with `0 ms` additional wait.
+pub const CTRL_HAPPY_EYEBALLS_DELAY: Duration = Duration::from_millis(75);
 
 /// Cooldown after an HTTP `200 OK` `/ctrl-int/1/connect` invite on the same `(instance, port)`
 /// so follow-up mDNS packets adding extra addresses do not fire duplicate invites while iOS is
@@ -60,9 +68,11 @@ pub fn build_connect_invite_http(port: u16, receiver_mac: [u8; 6]) -> Vec<u8> {
     .into_bytes()
 }
 
-/// Splits `candidates` into sequential parallel-race batches of up to 2 addresses, always pairing
+/// Splits `candidates` into sequential Happy-Eyeballs batches of up to 2 addresses, always pairing
 /// the top candidate with the highest-priority candidate of the opposite IP family (IPv4 +
-/// `fe80::`) when available so Happy-Eyeballs races IPv4 and IPv6 simultaneously with `0 ms` stagger.
+/// `fe80::`) when available so `connect_parallel_race()` gives `batch[0]` a
+/// [`CTRL_HAPPY_EYEBALLS_DELAY`] head start before racing `batch[1]` in parallel (or fails over to
+/// `batch[1]` immediately on early error).
 pub fn plan_parallel_race_batches(candidates: &[SocketAddr]) -> Vec<Vec<SocketAddr>> {
     let mut remaining: Vec<SocketAddr> = candidates.to_vec();
     let mut batches: Vec<Vec<SocketAddr>> = Vec::new();

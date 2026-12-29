@@ -366,3 +366,22 @@ fn mdns_peer_query_and_neighbor_arm_burst_and_enforce_cooldown() {
         }
     );
 }
+
+#[test]
+fn mdns_poll_and_refresh_cadence_avoid_ipv4_only_spin_while_preserving_no_ipv4_and_boosted_idle() {
+    // IPv4-only interface (cur_ipv4=Some, cur_ipv6=None): steady 100 ms poll & 1 s refresh;
+    // active session never spins at 25 ms even if a boost window is still set.
+    assert_eq!(mdns_poll_timeout_ms(true, false, true), 100);
+    assert_eq!(mdns_poll_timeout_ms(true, false, false), 100);
+    assert_eq!(mdns_poll_timeout_ms(true, true, false), 100);
+    assert_eq!(mdns_addr_refresh_interval(true), Duration::from_secs(1));
+
+    // Boosted idle discovery still polls at 25 ms for responsive burst timing.
+    assert_eq!(mdns_poll_timeout_ms(true, true, true), 25);
+
+    // Missing IPv4 (cur_ipv4=None) polls at 25 ms and refreshes at 50 ms until IPv4 appears.
+    for (boosted, is_idle) in [(false, false), (false, true), (true, false), (true, true)] {
+        assert_eq!(mdns_poll_timeout_ms(false, boosted, is_idle), 25);
+    }
+    assert_eq!(mdns_addr_refresh_interval(false), Duration::from_millis(50));
+}

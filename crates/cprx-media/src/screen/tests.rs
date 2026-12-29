@@ -419,39 +419,80 @@ fn screen_socket_tuning_sets_ac_vi_priority_and_reads_live_tcp_info() {
 #[test]
 fn screen_quickack_flushes_trailing_ack_and_restores_pingpong_decimation() {
     use std::io::Read;
+    use std::time::Instant;
+
+    fn query_unacked(fd: std::os::unix::io::RawFd) -> u32 {
+        // SAFETY: `libc::tcp_info` is a C POD struct where all-zero bits are valid.
+        let mut info: libc::tcp_info = unsafe { std::mem::zeroed() };
+        let mut len = std::mem::size_of::<libc::tcp_info>() as libc::socklen_t;
+        // SAFETY: `fd` is a valid connected TCP socket fd and `&mut info` has exact capacity `len`.
+        let rc = unsafe {
+            libc::getsockopt(
+                fd,
+                libc::IPPROTO_TCP,
+                libc::TCP_INFO,
+                (&raw mut info).cast::<libc::c_void>(),
+                &mut len,
+            )
+        };
+        assert_eq!(rc, 0, "getsockopt(TCP_INFO) failed on client socket");
+        info.tcpi_unacked
+    }
 
     let listener = bind_screen_listener().expect("bind dual-stack screen listener");
     let port = listener.local_addr().unwrap().port();
     let mut client = TcpStream::connect(("127.0.0.1", port)).expect("connect loopback");
+    client.set_nodelay(true).expect("disable Nagle on client");
     let (mut server, _) = listener.accept().expect("accept loopback");
-    let fd = server.as_raw_fd();
+    server.set_nodelay(true).expect("disable Nagle on server");
+    let server_fd = server.as_raw_fd();
+    let client_fd = client.as_raw_fd();
 
-    // Explicitly enable TCP_QUICKACK = 1 first so we prove quickack() restores pingpong (0).
-    let one: libc::c_int = 1;
-    // SAFETY: `fd` is a valid connected TCP socket fd and `&one` is a stack `c_int`.
+    // Enter kernel pingpong (delayed-ACK) mode BEFORE sending the odd trailing payload so
+    // Linux arms TCP_DELACK_MIN (40 ms) instead of immediate-ACKing on arrival.
+    let zero: libc::c_int = 0;
+    // SAFETY: `server_fd` is a valid connected TCP socket fd and `&zero` is a stack `c_int`.
     let rc = unsafe {
         libc::setsockopt(
-            fd,
+            server_fd,
             libc::IPPROTO_TCP,
             libc::TCP_QUICKACK,
-            (&raw const one).cast::<libc::c_void>(),
+            (&raw const zero).cast::<libc::c_void>(),
             std::mem::size_of::<libc::c_int>() as libc::socklen_t,
         )
     };
-    assert_eq!(rc, 0, "setsockopt(TCP_QUICKACK, 1) must succeed on Linux");
+    assert_eq!(rc, 0, "setsockopt(TCP_QUICKACK, 0) must succeed on Linux");
     assert_eq!(
-        getsockopt_c_int(fd, libc::IPPROTO_TCP, libc::TCP_QUICKACK),
-        1,
-        "expected TCP_QUICKACK=1 before trailing-ACK flush"
+        getsockopt_c_int(server_fd, libc::IPPROTO_TCP, libc::TCP_QUICKACK),
+        0,
+        "expected server pingpong mode (TCP_QUICKACK=0) before payload write"
     );
 
-    client.write_all(&[0x5Au8; 128]).expect("write payload");
+    client.write_all(&[0x5Au8; 128]).expect("write odd payload");
     let mut buf = [0u8; 128];
-    server.read_exact(&mut buf).expect("read payload");
+    server.read_exact(&mut buf).expect("read odd payload");
 
-    quickack(fd);
+    let unacked_before = query_unacked(client_fd);
+    assert!(
+        unacked_before > 0,
+        "delayed ACK must be pending on server before quickack() (client tcpi_unacked={unacked_before})"
+    );
+
+    // One-shot trailing-ACK flush: val=1 must immediately flush the pending delayed ACK
+    // (well below 40 ms TCP_DELACK_MIN), then val=0 must restore pingpong decimation.
+    let t0 = Instant::now();
+    quickack(server_fd);
+    while query_unacked(client_fd) > 0 && t0.elapsed() < Duration::from_millis(15) {
+        thread::sleep(Duration::from_millis(1));
+    }
     assert_eq!(
-        getsockopt_c_int(fd, libc::IPPROTO_TCP, libc::TCP_QUICKACK),
+        query_unacked(client_fd),
+        0,
+        "quickack() must flush pending delayed ACK promptly (elapsed {:?})",
+        t0.elapsed()
+    );
+    assert_eq!(
+        getsockopt_c_int(server_fd, libc::IPPROTO_TCP, libc::TCP_QUICKACK),
         0,
         "screen quickack() must restore pingpong (TCP_QUICKACK=0) after flushing"
     );

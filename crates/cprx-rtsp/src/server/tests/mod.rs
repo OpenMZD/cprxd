@@ -18,6 +18,7 @@ pub(super) struct MockRtspCallbacks {
     pub(super) infos: Mutex<Vec<String>>,
     pub(super) warns: Mutex<Vec<String>>,
     pub(super) fail_setup: bool,
+    pub(super) ev_ac_vo_enabled: bool,
 }
 
 impl MockRtspCallbacks {
@@ -28,6 +29,7 @@ impl MockRtspCallbacks {
             infos: Mutex::new(Vec::new()),
             warns: Mutex::new(Vec::new()),
             fail_setup,
+            ev_ac_vo_enabled: false,
         }
     }
 }
@@ -40,7 +42,7 @@ impl RtspCallbacks for MockRtspCallbacks {
         None
     }
     fn ev_ac_vo(&self) -> bool {
-        true
+        self.ev_ac_vo_enabled
     }
     fn oem_return_take_screen(&self) -> bool {
         false

@@ -6,7 +6,7 @@ use super::control::{MdnsControl, wait_for_initial_iface};
 use super::discovery::{
     MDNS_BOOST_WINDOW, MdnsDiscoveryState, MdnsSocketFlags, format_mdns_trace_neigh_active,
     format_mdns_trace_rx_ctrl_peer, format_mdns_trace_rx_query, format_mdns_trace_trigger,
-    format_mdns_trace_tx,
+    format_mdns_trace_tx, mdns_addr_refresh_interval, mdns_poll_timeout_ms,
 };
 use super::netlink::NetlinkRouteWake;
 use super::sockets::{
@@ -140,11 +140,8 @@ where
 
     fn poll_sockets(&self, now: Instant) -> libc::c_short {
         let boosted = self.is_boosted(now);
-        let poll_ms = if (boosted && (self.is_idle)()) || self.cur_ipv6.is_none() {
-            25
-        } else {
-            100
-        };
+        let poll_ms =
+            mdns_poll_timeout_ms(self.cur_ipv4.is_some(), boosted, (self.is_idle)()) as libc::c_int;
         poll_mdns_and_netlink(
             self.sock_v6.as_ref().map(|s| s.as_raw_fd()).unwrap_or(-1),
             self.sock_v4.as_ref().map(|s| s.as_raw_fd()).unwrap_or(-1),
@@ -255,11 +252,7 @@ where
     }
 
     fn maybe_refresh_iface_addrs(&mut self, iface_addr_changed: bool) {
-        let refresh_iv = if self.cur_ipv4.is_none() || self.cur_ipv6.is_none() {
-            Duration::from_millis(50)
-        } else {
-            Duration::from_secs(1)
-        };
+        let refresh_iv = mdns_addr_refresh_interval(self.cur_ipv4.is_some());
         if !iface_addr_changed && self.last_addr_refresh.elapsed() < refresh_iv {
             return;
         }

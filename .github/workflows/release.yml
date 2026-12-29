@@ -285,11 +285,12 @@ jobs:
           sim-assets/cprxd-sim-macos-arm64 --sim --run-dir "$SMOKE_DIR/run" --sim-script "$SMOKE_DIR/smoke.sim"
           (
             cd sim-assets
-            LC_ALL=C shasum -a 256 cprxd-sim-macos-arm64 > SHA256SUMS.sim-macos
-            shasum -a 256 -c SHA256SUMS.sim-macos
+            LC_ALL=C shasum -a 256 cprxd-sim-macos-arm64 > cprxd-sim-macos-arm64.sha256
+            chmod 0644 cprxd-sim-macos-arm64.sha256
+            shasum -a 256 -c cprxd-sim-macos-arm64.sha256
           )
           ls -lh sim-assets/
-          cat sim-assets/SHA256SUMS.sim-macos
+          cat sim-assets/cprxd-sim-macos-arm64.sha256
 
       - name: Upload macOS Host Simulator Asset
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -302,11 +303,13 @@ jobs:
   publish-release:
     name: Publish GitHub Release
     runs-on: ubuntu-latest
-    needs: [build-reproducible, build-sim-linux, build-sim-macos]
+    needs: [build-reproducible, build-sim-linux]
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     permissions:
       contents: write
     timeout-minutes: 10
+    outputs:
+      release_tag: ${{ steps.publish.outputs.release_tag }}
     steps:
       - name: Download Verified ARMv7 Release Assets
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
@@ -322,14 +325,8 @@ jobs:
           path: release-assets
           digest-mismatch: error
 
-      - name: Download macOS Host Simulator Asset
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: cprxd-sim-macos-assets
-          path: release-assets
-          digest-mismatch: error
-
       - name: Verify Checksums & Publish GitHub Release
+        id: publish
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
@@ -342,14 +339,12 @@ jobs:
           cd release-assets
           sha256sum -c SHA256SUMS.armhf
           sha256sum -c SHA256SUMS.sim-linux
-          sha256sum -c SHA256SUMS.sim-macos
 
           LAYER_NAME="cprxd-layer-${RELEASE_VERSION}.tar.zst"
           LC_ALL=C sha256sum \
             cprxd-armhf \
             "$LAYER_NAME" \
-            cprxd-sim-linux-x86_64 \
-            cprxd-sim-macos-arm64 > SHA256SUMS
+            cprxd-sim-linux-x86_64 > SHA256SUMS
           sha256sum -c SHA256SUMS
 
           if gh release view "$RELEASE_TAG" --repo "$GH_REPO" >/dev/null 2>&1; then
@@ -360,7 +355,6 @@ jobs:
           BIN_BYTES="$(wc -c < cprxd-armhf | tr -d '[:space:]')"
           LAYER_BYTES="$(wc -c < "$LAYER_NAME" | tr -d '[:space:]')"
           SIM_LINUX_BYTES="$(wc -c < cprxd-sim-linux-x86_64 | tr -d '[:space:]')"
-          SIM_MACOS_BYTES="$(wc -c < cprxd-sim-macos-arm64 | tr -d '[:space:]')"
 
           cat > ../release-notes.md <<EOF
           Clean-room, GPL-3.0-or-later **cprxd ${RELEASE_TAG}** reproducible ARMv7-A + host simulator release.
@@ -369,8 +363,8 @@ jobs:
           - \`cprxd-armhf\` (${BIN_BYTES} bytes, \`< 3.0 MiB\`, ARMv7-A hard-float Cortex-A9 + NEON, \`GLIBC <= 2.34\`, \`0 libatomic\`, zero OpenSSL/X11)
           - \`${LAYER_NAME}\` (${LAYER_BYTES} bytes, deterministic USTAR + \`zstd -19 -T1\` \`mzd-pack\` \`[[layers]]\` sidecar archive with \`usr/bin/cprxd\` and pinned \`etc/mzd/services.d/cprxd.sh\`)
           - \`cprxd-sim-linux-x86_64\` (${SIM_LINUX_BYTES} bytes, stripped Linux x86_64 host binary with \`--sim\` standalone simulator)
-          - \`cprxd-sim-macos-arm64\` (${SIM_MACOS_BYTES} bytes, stripped Apple Silicon macOS host binary with \`--sim\` standalone simulator)
-          - \`SHA256SUMS\`
+          - \`SHA256SUMS\` (immutable SHA-256 manifest for the ARMv7 and Linux assets above)
+          - \`cprxd-sim-macos-arm64\` + \`cprxd-sim-macos-arm64.sha256\`: attached automatically from the companion \`Build Host Simulator (macOS ARM64)\` workflow job once completed (verify via \`shasum -a 256 -c cprxd-sim-macos-arm64.sha256\`).
 
           ### Reproducibility Attestation
           - \`cprxd-armhf\` and \`${LAYER_NAME}\` were built twice from independent clean directory paths inside the pinned Debian 12 bookworm cross-build container (\`scripts/Dockerfile.armhf\`, Rust \`${RUST_TOOLCHAIN_VERSION}\`, \`--locked --offline\`, \`--remap-path-prefix\`, \`--format=ustar --sort=name --mtime=@0 --owner=0 --group=0 --numeric-owner\`, \`zstd -19 -T1\`) and verified byte-for-byte identical.
@@ -397,5 +391,58 @@ jobs:
             cprxd-armhf \
             "$LAYER_NAME" \
             cprxd-sim-linux-x86_64 \
-            cprxd-sim-macos-arm64 \
             SHA256SUMS
+
+          printf 'release_tag=%s\n' "$RELEASE_TAG" >> "$GITHUB_OUTPUT"
+
+  attach-sim-macos:
+    name: Attach macOS Host Simulator Asset
+    runs-on: ubuntu-latest
+    needs: [publish-release, build-sim-macos]
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    permissions:
+      contents: write
+    timeout-minutes: 10
+    steps:
+      - name: Download macOS Host Simulator Asset
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: cprxd-sim-macos-assets
+          path: sim-macos-assets
+          digest-mismatch: error
+
+      - name: Verify Checksum & Attach macOS Simulator to GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ needs.publish-release.outputs.release_tag }}
+        run: |
+          cd sim-macos-assets
+          if [ -z "$RELEASE_TAG" ]; then
+            echo "ERROR: RELEASE_TAG output is empty" >&2
+            exit 1
+          fi
+          if [ ! -f cprxd-sim-macos-arm64 ] || [ -L cprxd-sim-macos-arm64 ]; then
+            echo "ERROR: cprxd-sim-macos-arm64 missing or symlink" >&2
+            exit 1
+          fi
+          if [ ! -f cprxd-sim-macos-arm64.sha256 ] || [ -L cprxd-sim-macos-arm64.sha256 ]; then
+            echo "ERROR: cprxd-sim-macos-arm64.sha256 missing or symlink" >&2
+            exit 1
+          fi
+          test "$(wc -l < cprxd-sim-macos-arm64.sha256 | tr -d '[:space:]')" -eq 1
+          grep -Eq '^[0-9a-f]{64}  cprxd-sim-macos-arm64$' cprxd-sim-macos-arm64.sha256
+          sha256sum -c cprxd-sim-macos-arm64.sha256
+
+          EXISTING_ASSETS="$(gh release view "$RELEASE_TAG" --repo "$GH_REPO" --json assets --jq '.assets[].name')"
+          for asset in cprxd-sim-macos-arm64 cprxd-sim-macos-arm64.sha256; do
+            if grep -Fxq "$asset" <<< "$EXISTING_ASSETS"; then
+              echo "ERROR: release asset '$asset' is already attached to $RELEASE_TAG in $GH_REPO; refusing to overwrite" >&2
+              exit 1
+            fi
+          done
+
+          gh release upload "$RELEASE_TAG" \
+            cprxd-sim-macos-arm64 \
+            cprxd-sim-macos-arm64.sha256 \
+            --repo "$GH_REPO"

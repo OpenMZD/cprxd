@@ -397,13 +397,13 @@ Single-line ASCII datagrams (`<= 128` bytes, reject control characters other tha
 ### 6.1 Rotary Knob Dispatch & Coalescer
 
 - **Neutral no-op suppression:** `K` datagrams with no button/D-pad change and `wheel == 0` are dropped immediately so redundant neutral frames never consume Reverse Event RTT.
-- **Pipelined discrete dispatch:** Expands non-zero `wheel` into discrete `±1` detent reports (capped at `32` steps/datagram) carrying the previous button state strictly before any button/D-pad edge, streaming over the bounded Reverse Event pipeline (`max_inflight = 6`, strict FIFO TCP byte order) so fast rotary spins match hardware detent speed without multi-click `+N` clamping or RTT stalls.
+- **Pipelined dispatch with 1-in-flight rotary pacing & coalescing:** `cprx-hid` expands non-zero `wheel` into discrete `±1` detent ticks (capped at `32` steps/datagram) carrying the previous button state strictly before any button/D-pad edge. On the Reverse Event channel, pure rotary turns (non-zero `wheel` with unchanged button/D-pad state) are paced to at most `1` unacknowledged rotary report in flight while queued turns coalesce their signed relative `Wheel` delta in-place within the HID descriptor's `[-127, +127]` range (splitting overflows losslessly and dropping opposite-direction sums that cancel to `0`), preventing 6-deep serial peer-handler queue buildup under rapid spins. Any knob button or D-pad edge (`Select`, `Back`, `Home`, directional tilt, or IPC `AcBack`) immediately unlocks queued rotary turns in strict spin-before-button FIFO order and bypasses rotary pacing.
 
 ### 6.2 Network Socket QoS
 
 | Socket | WMM Access Category | `IP_TOS` / `IPV6_TCLASS` | Buffer & TCP Tuning |
 |---|---|---|---|
-| **Reverse Events TCP** (`hidSendReport` / commands) | **`AC_BE`** (default; opt-in `AC_VO` via `CPRX_EV_AC_VO=1`) | `0x00` (`0xC0` if `CPRX_EV_AC_VO=1`) | Pre-`listen()` `TCP_NODELAY=1`, per-chunk `TCP_QUICKACK`, `nice -10` on Linux, bounded pipelining (`max_inflight=6`, strict FIFO TCP order) |
+| **Reverse Events TCP** (`hidSendReport` / commands) | **`AC_BE`** (default; opt-in `AC_VO` via `CPRX_EV_AC_VO=1`) | `0x00` (`0xC0` if `CPRX_EV_AC_VO=1`) | Pre-`listen()` `TCP_NODELAY=1`, per-chunk `TCP_QUICKACK`, `nice -10` on Linux, bounded pipelining (`max_inflight=6`, strict FIFO TCP order), 1-in-flight pacing + in-place coalescing for mid-drag touch (`CPRX_TOUCH_DRAG_INFLIGHT=1`) and pure rotary knob turns |
 | **RTCP TimeSync / KeepAlive UDP** (`timingPort` / `keepAlivePort`) | **`AC_VO`** | `0xC0` (DSCP CS6) | Dual-stack UDP, adaptive keep-awake cadence (`5×40 ms` lock burst, `80 ms` 4 s startup & 3 s transition boosts, `120 ms` duplex speech, `500 ms` steady, `2000 ms` stalled) |
 | **Screen Video TCP** (H.264 RX) | **`AC_VI`** | `0x80` (DSCP CS4) | Pre-`listen()` `TCP_NODELAY=1` + `AC_VI` QoS (`SO_PRIORITY=5`), `SO_RCVBUF` unlocked (Linux TCP DRS unless `CPRX_SCREEN_RCVBUF > 0`), per-frame one-shot trailing `TCP_QUICKACK` flush (`1` then `0`) |
 | **Uplink Mic Audio UDP** (Siri / Call TX) | **`AC_BE`** | `0x00` | Cloned `dataPort` UDP fd, `SO_SNDBUF = 32768`, drop frames `> 160 ms` old |

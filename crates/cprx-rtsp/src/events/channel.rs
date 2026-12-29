@@ -6,7 +6,7 @@ use super::telemetry::{EventTelemetry, InflightEntry, InflightState};
 use super::wire::encode_outbound_command_into;
 use super::{
     EVENT_PIPELINE_MAX_INFLIGHT, EVENT_READ_TIMEOUT, EVENT_TOUCH_DRAG_DEFAULT_INFLIGHT,
-    EVENT_WRITE_TIMEOUT, EventCommandKind, EventTelemetryCallback, EventTelemetryKind,
+    EVENT_WRITE_TIMEOUT, EventCommandKind, EventTelemetryCallback, EventTelemetryKind, PacingClass,
 };
 use crate::rtsp_wire::{
     RtspConn, SessionLiveness, SessionStopSignal, StopReason, bind_dual_stack_tcp_qos,
@@ -131,13 +131,17 @@ impl EventReader {
 
     fn flush_cadence_if_logged(&mut self, now: Instant) {
         if let Some(ref log_cb) = self.on_event_log {
-            let coalesced = self.sender.take_coalesced_touch();
+            let coalesced_touch = self.sender.take_coalesced_touch();
+            let coalesced_knob = self.sender.take_coalesced_knob();
             let backpressure = self.sender.take_backpressure_waits();
             let tcp = query_event_tcp_info(self.read_conn.raw_fd());
-            if let Some(line) = self
-                .telemetry
-                .flush_cadence(now, coalesced, backpressure, tcp)
-            {
+            if let Some(line) = self.telemetry.flush_cadence(
+                now,
+                coalesced_touch,
+                coalesced_knob,
+                backpressure,
+                tcp,
+            ) {
                 log_cb(EventTelemetryKind::HidEventCadence, &line);
             }
         }
@@ -154,7 +158,7 @@ impl EventReader {
         let Some(entry) = entry else {
             return;
         };
-        self.sender.on_inflight_acked(entry.is_touch_drag);
+        self.sender.on_inflight_acked(entry.pacing);
         self.sender.record_ack(entry.kind);
         if let Some(ref log_cb) = self.on_event_log {
             let fd = self.read_conn.raw_fd();
@@ -231,7 +235,7 @@ impl EventWriter {
     fn register_inflight(
         &self,
         kind: EventCommandKind,
-        is_touch_drag: bool,
+        pacing: PacingClass,
         enqueued_at: Instant,
         written_at: Instant,
     ) -> bool {
@@ -246,7 +250,7 @@ impl EventWriter {
         let inflight_depth = st.pending.len() + 1;
         st.pending.push_back(InflightEntry {
             kind,
-            is_touch_drag,
+            pacing,
             enqueued_at,
             written_at,
             inflight_depth,
@@ -264,16 +268,16 @@ impl EventWriter {
 
         while let Some(cmd) = self.sender.pop_ready(&self.stop) {
             let kind = cmd.kind;
-            let is_touch_drag = cmd.is_mid_drag;
+            let pacing = cmd.pacing;
             let enqueued_at = cmd.enqueued_at;
             if !encode_outbound_command_into(cmd, cseq, &mut bplist_buf, &mut wire_buf) {
-                self.sender.on_inflight_acked(is_touch_drag);
+                self.sender.on_inflight_acked(pacing);
                 continue;
             }
             cseq = cseq.wrapping_add(1).max(1);
 
-            if !self.register_inflight(kind, is_touch_drag, enqueued_at, Instant::now()) {
-                self.sender.on_inflight_acked(is_touch_drag);
+            if !self.register_inflight(kind, pacing, enqueued_at, Instant::now()) {
+                self.sender.on_inflight_acked(pacing);
                 break;
             }
             if self.write_conn.write_all_rtsp(&wire_buf).is_err() {

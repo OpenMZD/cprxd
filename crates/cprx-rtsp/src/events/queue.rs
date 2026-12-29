@@ -1,12 +1,14 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Priority outbound command queue (`HidOther > Touch > Control > Iap2`) with mid-drag in-flight
-//! pacing, edge priority bypass, and in-place touch drag coalescing.
+//! Priority outbound command queue (`HidOther > Knob > Touch > Control > Iap2`) with in-flight
+//! pacing, edge priority FIFO bypass, and in-place touch drag + rotary knob delta coalescing.
 
-use super::{
-    EVENT_PIPELINE_MAX_INFLIGHT, EVENT_TOUCH_DRAG_DEFAULT_INFLIGHT, EventCommandKind,
-    EventPriority, OutboundCommand, OutboundPayload,
+use super::coalesce::{
+    KnobCoalesceAction, clamp_wheel_report, touch_tip_bitmask, try_coalesce_rotary_back,
 };
-use crate::bplist::Plist;
+use super::{
+    EVENT_KNOB_ROTARY_MAX_INFLIGHT, EVENT_PIPELINE_MAX_INFLIGHT, EVENT_TOUCH_DRAG_DEFAULT_INFLIGHT,
+    EventCommandKind, EventPriority, OutboundCommand, OutboundPayload, PacingClass,
+};
 use crate::rtsp_wire::SessionStopSignal;
 use std::borrow::Cow;
 use std::collections::VecDeque;
@@ -16,14 +18,17 @@ use std::time::{Duration, Instant};
 
 struct EventQueueState {
     hid_other: VecDeque<OutboundCommand>,
+    hid_knob: VecDeque<OutboundCommand>,
     hid_touch: VecDeque<OutboundCommand>,
     control: VecDeque<OutboundCommand>,
     iap2: VecDeque<OutboundCommand>,
     inflight_total: usize,
     inflight_touch_drags: usize,
+    inflight_knob_rotary: usize,
     touch_drag_max_inflight: usize,
     backpressure_waits: u32,
     last_touch_tip_mask: Option<u8>,
+    last_knob_buttons: [u8; 3],
     closed: bool,
     connected: bool,
 }
@@ -32,21 +37,48 @@ impl EventQueueState {
     fn new(touch_drag_max_inflight: usize) -> Self {
         Self {
             hid_other: VecDeque::with_capacity(16),
+            hid_knob: VecDeque::with_capacity(8),
             hid_touch: VecDeque::with_capacity(8),
             control: VecDeque::with_capacity(16),
             iap2: VecDeque::with_capacity(16),
             inflight_total: 0,
             inflight_touch_drags: 0,
+            inflight_knob_rotary: 0,
             touch_drag_max_inflight: touch_drag_max_inflight.clamp(1, EVENT_PIPELINE_MAX_INFLIGHT),
             backpressure_waits: 0,
             last_touch_tip_mask: None,
+            last_knob_buttons: [0; 3],
             closed: false,
             connected: false,
         }
     }
 
     fn total_queued(&self) -> usize {
-        self.hid_other.len() + self.hid_touch.len() + self.control.len() + self.iap2.len()
+        self.hid_other.len()
+            + self.hid_knob.len()
+            + self.hid_touch.len()
+            + self.control.len()
+            + self.iap2.len()
+    }
+
+    /// Returns `true` when the head of `hid_knob` is ready to transmit.
+    ///
+    /// Pure rotary turns (`PacingClass::KnobRotary`) wait while `inflight_knob_rotary >= 1` so
+    /// subsequent spins coalesce their signed relative deltas in-place rather than piling 6 serial
+    /// HTTP requests behind a slow peer handler. The instant any non-rotary knob edge (Select,
+    /// Back, Home, D-pad tilt) queues behind pending rotary turn(s), the front unlocks immediately
+    /// to preserve strict spin-before-button FIFO order with zero rotary-cap delay.
+    fn can_pop_knob(&self) -> bool {
+        let Some(front) = self.hid_knob.front() else {
+            return false;
+        };
+        front.pacing != PacingClass::KnobRotary
+            || self.inflight_knob_rotary < EVENT_KNOB_ROTARY_MAX_INFLIGHT
+            || self
+                .hid_knob
+                .iter()
+                .skip(1)
+                .any(|cmd| cmd.pacing != PacingClass::KnobRotary)
     }
 
     /// Returns `true` when the head of `hid_touch` is ready to transmit.
@@ -60,13 +92,18 @@ impl EventQueueState {
         let Some(front) = self.hid_touch.front() else {
             return false;
         };
-        !front.is_mid_drag
+        front.pacing != PacingClass::TouchDrag
             || self.hid_touch.len() > 1
             || self.inflight_touch_drags < self.touch_drag_max_inflight
     }
 
     fn pop_next_eligible(&mut self) -> Option<OutboundCommand> {
         if let Some(cmd) = self.hid_other.pop_front() {
+            return Some(cmd);
+        }
+        if self.can_pop_knob()
+            && let Some(cmd) = self.hid_knob.pop_front()
+        {
             return Some(cmd);
         }
         if self.can_pop_touch()
@@ -84,6 +121,7 @@ struct ReverseEventShared {
     hid_acks: AtomicU32,
     knob_acks: AtomicU32,
     coalesced_touch: AtomicU32,
+    coalesced_knob: AtomicU32,
 }
 
 /// Thread-safe handle for enqueuing `POST /command` messages onto the Reverse Event TCP channel.
@@ -105,6 +143,7 @@ impl ReverseEventSender {
                 hid_acks: AtomicU32::new(0),
                 knob_acks: AtomicU32::new(0),
                 coalesced_touch: AtomicU32::new(0),
+                coalesced_knob: AtomicU32::new(0),
             }),
         }
     }
@@ -119,6 +158,10 @@ impl ReverseEventSender {
         self.shared.coalesced_touch.swap(0, Ordering::AcqRel)
     }
 
+    pub(super) fn take_coalesced_knob(&self) -> u32 {
+        self.shared.coalesced_knob.swap(0, Ordering::AcqRel)
+    }
+
     pub(super) fn take_backpressure_waits(&self) -> u32 {
         self.shared
             .queue
@@ -127,11 +170,17 @@ impl ReverseEventSender {
             .unwrap_or(0)
     }
 
-    pub(super) fn on_inflight_acked(&self, is_touch_drag: bool) {
+    pub(super) fn on_inflight_acked(&self, pacing: PacingClass) {
         if let Ok(mut st) = self.shared.queue.lock() {
             st.inflight_total = st.inflight_total.saturating_sub(1);
-            if is_touch_drag {
-                st.inflight_touch_drags = st.inflight_touch_drags.saturating_sub(1);
+            match pacing {
+                PacingClass::TouchDrag => {
+                    st.inflight_touch_drags = st.inflight_touch_drags.saturating_sub(1);
+                }
+                PacingClass::KnobRotary => {
+                    st.inflight_knob_rotary = st.inflight_knob_rotary.saturating_sub(1);
+                }
+                PacingClass::Immediate => {}
             }
             self.shared.cv.notify_one();
         }
@@ -167,25 +216,15 @@ impl ReverseEventSender {
         self.shared.knob_acks.load(Ordering::Acquire)
     }
 
-    /// Queues a reverse-event `POST /command` onto the open channel. Returns `false` if closed.
-    #[must_use]
-    pub fn send_command(&self, cmd_type: &str, params: Plist, priority: EventPriority) -> bool {
-        let kind = if priority == EventPriority::Hid {
-            EventCommandKind::OtherHid
-        } else {
-            EventCommandKind::ControlOrIap2
-        };
-        self.enqueue_non_touch(
-            OutboundPayload::Command {
-                cmd_type: Cow::Owned(cmd_type.to_string()),
-                params,
-            },
-            priority,
-            kind,
-        )
+    pub(super) fn can_queue_iap2_inner(&self) -> bool {
+        self.shared
+            .queue
+            .lock()
+            .map(|st| !st.closed && st.iap2.len() < 16)
+            .unwrap_or(false)
     }
 
-    fn enqueue_non_touch(
+    pub(super) fn enqueue_non_touch(
         &self,
         payload: OutboundPayload,
         priority: EventPriority,
@@ -200,7 +239,7 @@ impl ReverseEventSender {
         let item = OutboundCommand {
             payload,
             touch_tip_mask: None,
-            is_mid_drag: false,
+            pacing: PacingClass::Immediate,
             enqueued_at: Instant::now(),
             kind,
         };
@@ -228,7 +267,75 @@ impl ReverseEventSender {
         true
     }
 
-    fn enqueue_touch(
+    pub(super) fn enqueue_knob(&self, uuid: Cow<'static, str>, report: &[u8]) -> bool {
+        let Ok(mut st) = self.shared.queue.lock() else {
+            return false;
+        };
+        if st.closed {
+            return false;
+        }
+        let now = Instant::now();
+        let Ok(raw4) = <&[u8; 4]>::try_from(report) else {
+            if st.hid_knob.len() >= 64 {
+                st.hid_knob.pop_front();
+            }
+            st.hid_knob.push_back(OutboundCommand {
+                payload: OutboundPayload::from_hid_report(uuid, report),
+                touch_tip_mask: None,
+                pacing: PacingClass::Immediate,
+                enqueued_at: now,
+                kind: EventCommandKind::Knob,
+            });
+            self.shared.cv.notify_one();
+            return true;
+        };
+
+        let buttons = [raw4[0], raw4[1], raw4[2]];
+        let buttons_changed = buttons != st.last_knob_buttons;
+        st.last_knob_buttons = buttons;
+        let (mut normalized, wheel_delta) = clamp_wheel_report(raw4);
+        let is_pure_rotary = !buttons_changed && wheel_delta != 0;
+
+        if is_pure_rotary && let Some(back) = st.hid_knob.back_mut() {
+            match try_coalesce_rotary_back(back, uuid.as_ref(), buttons, wheel_delta, now) {
+                KnobCoalesceAction::Merged => {
+                    self.shared.coalesced_knob.fetch_add(1, Ordering::Relaxed);
+                    self.shared.cv.notify_one();
+                    return true;
+                }
+                KnobCoalesceAction::Cancelled => {
+                    st.hid_knob.pop_back();
+                    self.shared.coalesced_knob.fetch_add(2, Ordering::Relaxed);
+                    return true;
+                }
+                KnobCoalesceAction::OverflowSplit(rem) => {
+                    normalized[3] = rem as u8;
+                }
+                KnobCoalesceAction::NotCoalesced => {}
+            }
+        }
+
+        let payload_bytes: &[u8] = if is_pure_rotary { &normalized } else { raw4 };
+        let pacing = if is_pure_rotary {
+            PacingClass::KnobRotary
+        } else {
+            PacingClass::Immediate
+        };
+        if st.hid_knob.len() >= 64 {
+            st.hid_knob.pop_front();
+        }
+        st.hid_knob.push_back(OutboundCommand {
+            payload: OutboundPayload::from_hid_report(uuid, payload_bytes),
+            touch_tip_mask: None,
+            pacing,
+            enqueued_at: now,
+            kind: EventCommandKind::Knob,
+        });
+        self.shared.cv.notify_one();
+        true
+    }
+
+    pub(super) fn enqueue_touch(
         &self,
         uuid: Cow<'static, str>,
         report: &[u8],
@@ -249,19 +356,24 @@ impl ReverseEventSender {
             && !force_edge
             && raw_tip_mask.is_some_and(|m| m != 0 && st.last_touch_tip_mask == Some(m));
         st.last_touch_tip_mask = raw_tip_mask;
+        let pacing = if is_mid_drag {
+            PacingClass::TouchDrag
+        } else {
+            PacingClass::Immediate
+        };
 
         let now = Instant::now();
         if let Some(mask) = tip_mask
             && let Some(back) = st.hid_touch.back_mut()
-            && back.is_mid_drag
+            && back.pacing == PacingClass::TouchDrag
             && back.touch_tip_mask == Some(mask)
         {
             // Coalesce stale mid-drag touch frame in-place without ever overwriting an unsent
-            // press/multi-finger edge (`back.is_mid_drag == false`). If the incoming report is an
-            // explicit same-tip edge (e.g. a `pre_up_move` flush), promote `back.is_mid_drag` to
-            // `false` so it unlocks immediately ahead of the following `Up`.
+            // press/multi-finger edge (`back.pacing == Immediate`). If the incoming report is an
+            // explicit same-tip edge (e.g. a `pre_up_move` flush), promote `back.pacing` to
+            // `Immediate` so it unlocks immediately ahead of the following `Up`.
             back.payload = payload;
-            back.is_mid_drag = is_mid_drag;
+            back.pacing = pacing;
             back.enqueued_at = now;
             self.shared.coalesced_touch.fetch_add(1, Ordering::Relaxed);
             self.shared.cv.notify_one();
@@ -273,133 +385,12 @@ impl ReverseEventSender {
         st.hid_touch.push_back(OutboundCommand {
             payload,
             touch_tip_mask: tip_mask,
-            is_mid_drag,
+            pacing,
             enqueued_at: now,
             kind: EventCommandKind::Touch,
         });
         self.shared.cv.notify_one();
         true
-    }
-
-    /// Queues a generic `hidSendReport` onto the open reverse event channel. Returns `false` if closed.
-    #[must_use]
-    pub fn send_hid_report(&self, uuid: &str, report: &[u8]) -> bool {
-        self.enqueue_non_touch(
-            OutboundPayload::from_hid_report(Cow::Owned(uuid.to_string()), report),
-            EventPriority::Hid,
-            EventCommandKind::OtherHid,
-        )
-    }
-
-    /// Zero-allocation variant of [`Self::send_hid_report`] for static HID device UUID constants.
-    #[must_use]
-    pub fn send_hid_report_static(&self, uuid: &'static str, report: &[u8]) -> bool {
-        self.enqueue_non_touch(
-            OutboundPayload::from_hid_report(Cow::Borrowed(uuid), report),
-            EventPriority::Hid,
-            EventCommandKind::OtherHid,
-        )
-    }
-
-    /// Queues a rotary Commander knob `hidSendReport` onto the open reverse event channel.
-    #[must_use]
-    pub fn send_knob_hid_report(&self, uuid: &str, report: &[u8]) -> bool {
-        self.enqueue_non_touch(
-            OutboundPayload::from_hid_report(Cow::Owned(uuid.to_string()), report),
-            EventPriority::Hid,
-            EventCommandKind::Knob,
-        )
-    }
-
-    /// Zero-allocation variant of [`Self::send_knob_hid_report`] for static HID UUID constants.
-    #[must_use]
-    pub fn send_knob_hid_report_static(&self, uuid: &'static str, report: &[u8]) -> bool {
-        self.enqueue_non_touch(
-            OutboundPayload::from_hid_report(Cow::Borrowed(uuid), report),
-            EventPriority::Hid,
-            EventCommandKind::Knob,
-        )
-    }
-
-    /// Sends a touch HID report (5B single-touch or 24B 4-slot multi-touch), optionally coalescing
-    /// back-to-back moves that preserve the exact same tip-switch contact bitmask.
-    /// Returns `false` if the reverse event channel is closed.
-    #[must_use]
-    pub fn send_touch_hid_report(&self, uuid: &str, report: &[u8], coalesce: bool) -> bool {
-        self.enqueue_touch(Cow::Owned(uuid.to_string()), report, coalesce, false)
-    }
-
-    /// Zero-allocation touch HID report enqueue with explicit edge override (e.g. `force_edge = true`
-    /// for `Touch Down`, `Touch Up`, multi-finger count changes, and mandatory `pre_up_move` flushes).
-    #[must_use]
-    pub fn send_touch_hid_report_classified(
-        &self,
-        uuid: &'static str,
-        report: &[u8],
-        coalesce: bool,
-        force_edge: bool,
-    ) -> bool {
-        self.enqueue_touch(Cow::Borrowed(uuid), report, coalesce, force_edge)
-    }
-
-    #[must_use]
-    pub fn send_force_keyframe(&self, display_uuid: &str) -> bool {
-        self.send_command(
-            "forceKeyFrame",
-            Plist::dict(vec![("uuid", Plist::String(display_uuid.to_string()))]),
-            EventPriority::Control,
-        )
-    }
-
-    #[must_use]
-    pub fn send_night_mode(&self, enabled: bool) -> bool {
-        self.send_command(
-            "setNightMode",
-            Plist::dict(vec![("nightMode", Plist::Bool(enabled))]),
-            EventPriority::Control,
-        )
-    }
-
-    #[must_use]
-    pub fn send_request_ui(&self, url: &str) -> bool {
-        let params = if url.is_empty() {
-            Plist::dict(vec![])
-        } else {
-            Plist::dict(vec![("url", Plist::String(url.to_string()))])
-        };
-        self.send_command("requestUI", params, EventPriority::Control)
-    }
-
-    #[must_use]
-    pub fn send_request_siri(&self, action: u8) -> bool {
-        self.send_command(
-            "requestSiri",
-            Plist::dict(vec![("siriAction", Plist::UInt(u64::from(action)))]),
-            EventPriority::Control,
-        )
-    }
-
-    /// Returns `true` when the reverse event channel is open and the iAP2 queue has ample
-    /// headroom (`< 16` pending items, well below the 32-item cap) so sequenced iAP2 link packets
-    /// can be enqueued without risking queue-overflow drops and `tx_seq` gaps.
-    pub fn can_queue_iap2(&self) -> bool {
-        self.shared
-            .queue
-            .lock()
-            .map(|st| !st.closed && st.iap2.len() < 16)
-            .unwrap_or(false)
-    }
-
-    #[must_use]
-    pub fn send_iap2_message(&self, data: &[u8]) -> bool {
-        self.enqueue_non_touch(
-            OutboundPayload::Command {
-                cmd_type: Cow::Borrowed("iAPSendMessage"),
-                params: Plist::dict(vec![("data", Plist::Data(data.to_vec()))]),
-            },
-            EventPriority::Iap2,
-            EventCommandKind::ControlOrIap2,
-        )
     }
 
     pub fn close(&self) {
@@ -428,8 +419,14 @@ impl ReverseEventSender {
                         st.backpressure_waits = st.backpressure_waits.saturating_add(1);
                     }
                     st.inflight_total = st.inflight_total.saturating_add(1);
-                    if cmd.is_mid_drag {
-                        st.inflight_touch_drags = st.inflight_touch_drags.saturating_add(1);
+                    match cmd.pacing {
+                        PacingClass::TouchDrag => {
+                            st.inflight_touch_drags = st.inflight_touch_drags.saturating_add(1);
+                        }
+                        PacingClass::KnobRotary => {
+                            st.inflight_knob_rotary = st.inflight_knob_rotary.saturating_add(1);
+                        }
+                        PacingClass::Immediate => {}
                     }
                     return Some(cmd);
                 }
@@ -455,6 +452,7 @@ impl ReverseEventSender {
             let popped = st
                 .hid_other
                 .pop_front()
+                .or_else(|| st.hid_knob.pop_front())
                 .or_else(|| st.hid_touch.pop_front())
                 .or_else(|| st.control.pop_front())
                 .or_else(|| st.iap2.pop_front());
@@ -474,22 +472,5 @@ impl ReverseEventSender {
 impl Default for ReverseEventSender {
     fn default() -> Self {
         Self::new()
-    }
-}
-
-fn touch_tip_bitmask(report: &[u8]) -> Option<u8> {
-    match report.len() {
-        5 => Some(report[0] & 0x01),
-        24 => {
-            // 4-slot Multi-Touch layout: [slot_id, tip_switch, x_lo, x_hi, y_lo, y_hi] * 4
-            let mut m = 0u8;
-            for i in 0..4 {
-                if (report[i * 6 + 1] & 0x01) != 0 {
-                    m |= 1 << i;
-                }
-            }
-            Some(m)
-        }
-        _ => None,
     }
 }

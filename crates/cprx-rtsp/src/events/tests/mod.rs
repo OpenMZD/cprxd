@@ -2,4 +2,5 @@
 //! Unit and loopback integration tests for the Reverse Event TCP channel.
 
 mod channel_e2e;
+mod knob_e2e;
 mod unit;

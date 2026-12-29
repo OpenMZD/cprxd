@@ -163,11 +163,16 @@ fn synthetic_touch_pulse_routing_and_host_screen_timesync_updates() {
         uuid: HID_TOUCH_UUID,
         payload: vec![1, 42, 0, 184, 1],
     };
+    let knob_step = HidPulseStep::Report {
+        uuid: HID_KNOB_UUID,
+        payload: vec![0x04, 0, 0, 0],
+    };
     let media_step = HidPulseStep::Report {
         uuid: HID_MEDIA_UUID,
         payload: vec![0x04],
     };
     assert!(send_pulse_step_to_tx(&tx_pulse, &touch_step));
+    assert!(send_pulse_step_to_tx(&tx_pulse, &knob_step));
     assert!(send_pulse_step_to_tx(&tx_pulse, &media_step));
     tx_pulse.close();
     assert!(!send_pulse_step_to_tx(&tx_pulse, &touch_step));

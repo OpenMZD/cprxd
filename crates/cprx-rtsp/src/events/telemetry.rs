@@ -3,7 +3,7 @@
 
 use super::{
     EVENT_CADENCE_WINDOW, EVENT_SLOW_ACK_MIN_INTERVAL, EVENT_SLOW_ACK_THRESHOLD_US,
-    EVENT_TELEMETRY_MAX_SAMPLES, EventCommandKind,
+    EVENT_TELEMETRY_MAX_SAMPLES, EventCommandKind, PacingClass,
 };
 use crate::rtsp_wire::EventTcpInfo;
 use std::collections::VecDeque;
@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 #[derive(Debug, Clone, Copy)]
 pub(super) struct InflightEntry {
     pub(super) kind: EventCommandKind,
-    pub(super) is_touch_drag: bool,
+    pub(super) pacing: PacingClass,
     pub(super) enqueued_at: Instant,
     pub(super) written_at: Instant,
     pub(super) inflight_depth: usize,
@@ -169,7 +169,8 @@ impl EventTelemetry {
     pub(super) fn flush_cadence(
         &mut self,
         now: Instant,
-        coalesced: u32,
+        coalesced_touch: u32,
+        coalesced_knob: u32,
         backpressure: u32,
         tcp: Option<EventTcpInfo>,
     ) -> Option<String> {
@@ -188,7 +189,7 @@ impl EventTelemetry {
         let (ev_rtt_i, ev_rtt_f) = tenths_ms(t.rtt_us);
         let (ev_var_i, ev_var_f) = tenths_ms(t.rttvar_us);
         let line = format!(
-            "touch={} knob={} other={} ctrl={} coalesced={coalesced} max_inflight={} backpressure={backpressure} q_p50_ms={qp50_i}.{qp50_f} q_max_ms={qmax_i}.{qmax_f} rtt_p50_ms={rp50_i}.{rp50_f} rtt_p95_ms={rp95_i}.{rp95_f} rtt_max_ms={rmax_i}.{rmax_f} gt50={} gt100={} gt250={} ev_rtt_ms={ev_rtt_i}.{ev_rtt_f} ev_rttvar_ms={ev_var_i}.{ev_var_f} ev_retrans={} ev_total_retrans={} ev_unacked={} ev_cwnd={}",
+            "touch={} knob={} other={} ctrl={} coalesced={coalesced_touch} coalesced_knob={coalesced_knob} max_inflight={} backpressure={backpressure} q_p50_ms={qp50_i}.{qp50_f} q_max_ms={qmax_i}.{qmax_f} rtt_p50_ms={rp50_i}.{rp50_f} rtt_p95_ms={rp95_i}.{rp95_f} rtt_max_ms={rmax_i}.{rmax_f} gt50={} gt100={} gt250={} ev_rtt_ms={ev_rtt_i}.{ev_rtt_f} ev_rttvar_ms={ev_var_i}.{ev_var_f} ev_retrans={} ev_total_retrans={} ev_unacked={} ev_cwnd={}",
             self.touch,
             self.knob,
             self.other_hid,

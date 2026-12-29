@@ -97,6 +97,10 @@ pub(super) fn send_pulse_step_to_tx(tx: &ReverseEventSender, step: &HidPulseStep
         HidPulseStep::Report { uuid, payload } if *uuid == HID_TOUCH_UUID => {
             tx.send_touch_hid_report_classified(uuid, payload, false, true)
         }
+        // Keep synthetic knob pulses strictly FIFO inside `hid_knob` behind any queued rotation.
+        HidPulseStep::Report { uuid, payload } if *uuid == HID_KNOB_UUID => {
+            tx.send_knob_hid_report_static(uuid, payload)
+        }
         HidPulseStep::Report { uuid, payload } => tx.send_hid_report_static(uuid, payload),
         HidPulseStep::Siri { action } => tx.send_request_siri(*action),
     }
@@ -366,7 +370,7 @@ pub(super) fn dispatch_continuity_hid(
             }
             CarPlayHidAction::AcBack { pressed } => {
                 let b0 = if pressed { 0x04 } else { 0x00 };
-                tx.send_hid_report_static(HID_KNOB_UUID, &[b0, 0, 0, 0])
+                tx.send_knob_hid_report_static(HID_KNOB_UUID, &[b0, 0, 0, 0])
             }
             CarPlayHidAction::SiriVoicePulse => enqueue_hid_pulse(
                 pulses,

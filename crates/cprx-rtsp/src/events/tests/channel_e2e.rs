@@ -103,16 +103,16 @@ fn pipelined_event_channel_enforces_inflight_bound_fifo_order_and_splits_knob_ac
 
     let mut peer_conn = connect_encrypted_peer(port, &tx, &secret);
     let peer_handle = thread::spawn(move || {
-        // 1) Read the first 6 pipelined requests WITHOUT sending any 200 OK yet.
-        let mut first_batch_wheels = Vec::new();
+        // 1) Read the first 6 pipelined non-rotary knob edges WITHOUT sending any 200 OK yet.
+        let mut first_batch_dpad = Vec::new();
         for expected_cseq in 1..=(EVENT_PIPELINE_MAX_INFLIGHT as u32) {
             let req = peer_conn.read_request().unwrap().unwrap();
             assert_eq!(req.cseq(), expected_cseq.to_string());
             let pl = bplist::decode(&req.body).expect("decode bplist");
             let rep = pl.get("hidReport").and_then(Plist::as_data).unwrap();
-            first_batch_wheels.push(rep[3]);
+            first_batch_dpad.push(rep[1]);
         }
-        assert_eq!(first_batch_wheels, vec![1, 2, 3, 4, 5, 6]);
+        assert_eq!(first_batch_dpad, vec![1, 2, 3, 4, 5, 6]);
 
         // 2) Confirm inflight bound: 7th request MUST NOT arrive before at least one 200 OK.
         peer_conn
@@ -133,29 +133,29 @@ fn pipelined_event_channel_enforces_inflight_bound_fifo_order_and_splits_knob_ac
             .set_read_timeout(Some(Duration::from_secs(2)))
             .unwrap();
 
-        // 3) ACK first 6 -> remaining 4 knob reports (7..=10) + 1 touch report arrive in FIFO order.
+        // 3) ACK first 6 -> remaining 4 knob edges (7..=10) + 1 touch report arrive in FIFO order.
         for cseq in 1..=(EVENT_PIPELINE_MAX_INFLIGHT as u32) {
             write_ok(&mut peer_conn, &cseq.to_string());
         }
-        let mut rest_wheels = Vec::new();
+        let mut rest_dpad = Vec::new();
         for expected_cseq in (EVENT_PIPELINE_MAX_INFLIGHT as u32 + 1)..=11 {
             let req = peer_conn.read_request().unwrap().unwrap();
             assert_eq!(req.cseq(), expected_cseq.to_string());
             let pl = bplist::decode(&req.body).expect("decode tail bplist");
             let rep = pl.get("hidReport").and_then(Plist::as_data).unwrap();
             if expected_cseq <= 10 {
-                rest_wheels.push(rep[3]);
+                rest_dpad.push(rep[1]);
             } else {
                 assert_eq!(rep, &[1, 20, 0, 30, 0]);
             }
             write_ok(&mut peer_conn, &expected_cseq.to_string());
         }
-        assert_eq!(rest_wheels, vec![7, 8, 9, 10]);
+        assert_eq!(rest_dpad, vec![7, 8, 9, 10]);
         thread::sleep(Duration::from_millis(30));
     });
 
     for i in 1u8..=10 {
-        assert!(tx.send_knob_hid_report("knob-uuid", &[0, 0, 0, i]));
+        assert!(tx.send_knob_hid_report("knob-uuid", &[0, i, 0, 0]));
     }
     assert!(tx.send_touch_hid_report("touch-uuid", &[1, 20, 0, 30, 0], false));
 
@@ -220,7 +220,7 @@ fn event_channel_emits_slow_ack_and_teardown_cadence_with_coalesced_and_backpres
     });
 
     for i in 1..=(EVENT_PIPELINE_MAX_INFLIGHT as u8) {
-        assert!(tx.send_knob_hid_report("knob-uuid", &[0, 0, 0, i]));
+        assert!(tx.send_knob_hid_report("knob-uuid", &[0, i, 0, 0]));
     }
     thread::sleep(Duration::from_millis(20));
     // Down(10) stays preserved; Move1(20) + Move2(30) + Move3(50) coalesce to Move3(50) (coalesced=2).
@@ -264,7 +264,8 @@ fn event_channel_emits_slow_ack_and_teardown_cadence_with_coalesced_and_backpres
         .map(|(_, d)| d.as_str())
         .expect("expected teardown HidEventCadence");
     assert!(
-        cadence.contains("touch=2 knob=6 other=0 ctrl=0 coalesced=2 max_inflight=6")
+        cadence
+            .contains("touch=2 knob=6 other=0 ctrl=0 coalesced=2 coalesced_knob=0 max_inflight=6")
             && cadence.contains("backpressure=1")
             && cadence.contains("gt50="),
         "unexpected teardown HID_EVENT_CADENCE: {cadence}"
@@ -472,7 +473,7 @@ fn mid_drag_cap_coalesces_inflight_drags_while_edges_and_knob_bypass_fifo() {
         .map(|(_, d)| d.as_str())
         .expect("expected teardown HidEventCadence");
     assert!(
-        cadence.contains("touch=8 knob=1 other=0 ctrl=0 coalesced=2"),
+        cadence.contains("touch=8 knob=1 other=0 ctrl=0 coalesced=2 coalesced_knob=0"),
         "unexpected mid-drag cadence summary: {cadence}"
     );
 }
@@ -655,7 +656,7 @@ fn explicit_drag_cap_three_sustains_three_inflight_drags_then_coalesces_and_bypa
         .map(|(_, d)| d.as_str())
         .expect("expected teardown HidEventCadence");
     assert!(
-        cadence.contains("touch=7 knob=1 other=0 ctrl=0 coalesced=2"),
+        cadence.contains("touch=7 knob=1 other=0 ctrl=0 coalesced=2 coalesced_knob=0"),
         "unexpected explicit 3-drag cadence summary: {cadence}"
     );
 }

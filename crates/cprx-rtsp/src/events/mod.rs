@@ -1,13 +1,16 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Pipelined Reverse Event TCP Channel (`docs/WIRE_SPEC.md` §8.6).
 //!
-//! Dispatches `POST /command` requests on the encrypted Event TCP channel with 3-tier priority
-//! ordering (`Hid > Control > Iap2`), `AC_BE` (`0x00`) by default (opt-in `AC_VO` `0xC0` via
-//! `CPRX_EV_AC_VO=1`), one-shot `TCP_QUICKACK`, and Linux `nice -10` scheduling. Pipelines up to
-//! [`EVENT_PIPELINE_MAX_INFLIGHT`] requests in strict FIFO TCP byte order so rapid rotary detents
-//! stream at hardware rate with zero RTT stall.
+//! Dispatches `POST /command` requests on the encrypted Event TCP channel with priority ordering
+//! (`HidOther > Knob > Touch > Control > Iap2`), `AC_BE` (`0x00`) by default (opt-in `AC_VO`
+//! `0xC0` via `CPRX_EV_AC_VO=1`), one-shot `TCP_QUICKACK`, and Linux `nice -10` scheduling.
+//! Pipelines up to [`EVENT_PIPELINE_MAX_INFLIGHT`] non-coalesceable requests in strict FIFO TCP
+//! byte order while pacing coalesceable touch drags and pure rotary knob turns to prevent serial
+//! peer-handler queue buildup.
 
 mod channel;
+mod coalesce;
+mod commands;
 mod queue;
 mod telemetry;
 #[cfg(test)]
@@ -31,6 +34,9 @@ pub const EVENT_PIPELINE_MAX_INFLIGHT: usize = 6;
 /// stop-and-wait with in-place coalescing so each 200 OK immediately dispatches the freshest
 /// coordinate instead of queuing multiple stale drag moves behind a serial peer handler).
 pub const EVENT_TOUCH_DRAG_DEFAULT_INFLIGHT: usize = 1;
+/// Maximum simultaneously unacknowledged pure rotary knob turn reports (`1` paces rotary spins
+/// stop-and-wait with signed in-place delta coalescing while button/D-pad edges bypass in FIFO).
+pub const EVENT_KNOB_ROTARY_MAX_INFLIGHT: usize = 1;
 /// Maximum HID report payload stored inline on the stack (`24` bytes covers 4-slot multi-touch).
 pub(super) const MAX_INLINE_HID_REPORT: usize = 24;
 /// Periodic `HID_EVENT_CADENCE` summary interval (emitted only when `>= 1` command ACKed).
@@ -121,13 +127,20 @@ impl OutboundPayload {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum PacingClass {
+    Immediate,
+    TouchDrag,
+    KnobRotary,
+}
+
 #[derive(Debug, Clone)]
 pub(super) struct OutboundCommand {
     pub(super) payload: OutboundPayload,
     /// Optional touch tip-switch bitmask for in-place coalescing of identical-tip drag frames.
     pub(super) touch_tip_mask: Option<u8>,
-    /// `true` iff this command is a coalesceable mid-drag touch move subject to drag pacing.
-    pub(super) is_mid_drag: bool,
+    /// Pacing lane governing in-flight gating and in-place coalescing.
+    pub(super) pacing: PacingClass,
     pub(super) enqueued_at: Instant,
     pub(super) kind: EventCommandKind,
 }

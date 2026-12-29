@@ -477,3 +477,185 @@ fn mid_drag_cap_coalesces_inflight_drags_while_edges_and_knob_bypass_fifo() {
         "unexpected mid-drag cadence summary: {cadence}"
     );
 }
+
+struct DefaultDragBarriers {
+    mv1_ready: FlagBarrier,
+    mv2_ready: FlagBarrier,
+    mv3_ready: FlagBarrier,
+    knob_sent: FlagBarrier,
+    mv6_ready: FlagBarrier,
+    up_sent: FlagBarrier,
+}
+
+impl DefaultDragBarriers {
+    fn new() -> Self {
+        let mk = || Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+        Self {
+            mv1_ready: mk(),
+            mv2_ready: mk(),
+            mv3_ready: mk(),
+            knob_sent: mk(),
+            mv6_ready: mk(),
+            up_sent: mk(),
+        }
+    }
+}
+
+fn run_default_three_drag_peer(mut peer_conn: RtspConn, b: Arc<DefaultDragBarriers>) {
+    // 1) Down(10) + 3 concurrent unacked mid-drags (20, 30, 40) all arrive without any ACKs.
+    let r_down = peer_conn.read_request().unwrap().unwrap();
+    let r_mv1 = peer_conn.read_request().unwrap().unwrap();
+    assert_eq!(
+        decode_hid_req(&r_down),
+        ("touch-uuid".into(), vec![1, 10, 0, 20, 0])
+    );
+    assert_eq!(
+        decode_hid_req(&r_mv1),
+        ("touch-uuid".into(), vec![1, 20, 0, 20, 0])
+    );
+    signal_flag(&b.mv1_ready);
+
+    let r_mv2 = peer_conn.read_request().unwrap().unwrap();
+    assert_eq!(
+        decode_hid_req(&r_mv2),
+        ("touch-uuid".into(), vec![1, 30, 0, 20, 0])
+    );
+    signal_flag(&b.mv2_ready);
+
+    let r_mv3 = peer_conn.read_request().unwrap().unwrap();
+    assert_eq!(
+        decode_hid_req(&r_mv3),
+        ("touch-uuid".into(), vec![1, 40, 0, 20, 0])
+    );
+    signal_flag(&b.mv3_ready);
+
+    // 2) With 3 drags unacked, Knob(9) bypasses immediately while 4th..6th moves stay coalesced.
+    wait_flag(&b.knob_sent);
+    let r_knob = peer_conn.read_request().unwrap().unwrap();
+    assert_eq!(
+        decode_hid_req(&r_knob),
+        ("knob-uuid".into(), vec![0, 0, 0, 9])
+    );
+
+    peer_conn
+        .stream()
+        .set_read_timeout(Some(Duration::from_millis(60)))
+        .unwrap();
+    let blocked = peer_conn.read_request();
+    assert!(
+        matches!(
+            blocked,
+            Err(HapError::Io(ref e))
+                if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut)
+        ),
+        "4th mid-drag must wait while 3 drags are unacked, got: {blocked:?}"
+    );
+    peer_conn
+        .stream()
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+
+    // 3) ACK Down + Move1 -> coalesced Move6(70) dispatches immediately.
+    write_ok(&mut peer_conn, r_down.cseq());
+    write_ok(&mut peer_conn, r_mv1.cseq());
+    let r_mv6 = peer_conn.read_request().unwrap().unwrap();
+    assert_eq!(
+        decode_hid_req(&r_mv6),
+        ("touch-uuid".into(), vec![1, 70, 0, 20, 0])
+    );
+    signal_flag(&b.mv6_ready);
+
+    // 4) With 3 drags still unacked (Move2, Move3, Move6), Move7(80) + Up(80) bypass immediately.
+    write_ok(&mut peer_conn, r_knob.cseq());
+    wait_flag(&b.up_sent);
+    let r_mv7 = peer_conn.read_request().unwrap().unwrap();
+    let r_up = peer_conn.read_request().unwrap().unwrap();
+    assert_eq!(
+        decode_hid_req(&r_mv7),
+        ("touch-uuid".into(), vec![1, 80, 0, 20, 0])
+    );
+    assert_eq!(
+        decode_hid_req(&r_up),
+        ("touch-uuid".into(), vec![0, 80, 0, 20, 0])
+    );
+    for req in [r_mv2, r_mv3, r_mv6, r_mv7, r_up] {
+        write_ok(&mut peer_conn, req.cseq());
+    }
+    thread::sleep(Duration::from_millis(20));
+}
+
+#[test]
+fn default_event_channel_sustains_three_inflight_drags_then_coalesces_and_bypasses_edges() {
+    let secret = [0xa4u8; 32];
+    let stop = Arc::new(SessionStopSignal::new());
+    let liveness = Arc::new(SessionLiveness::new(Instant::now()));
+    let logs = Arc::new(Mutex::new(Vec::<(EventTelemetryKind, String)>::new()));
+    let logs_cb = Arc::clone(&logs);
+    let on_event_log: EventTelemetryCallback = Arc::new(move |kind, detail| {
+        logs_cb.lock().unwrap().push((kind, detail.to_string()));
+    });
+    let (port, tx) = spawn_reverse_event_channel(
+        secret,
+        false,
+        Arc::clone(&stop),
+        Arc::clone(&liveness),
+        Some(on_event_log),
+    )
+    .unwrap();
+
+    let peer_conn = connect_encrypted_peer(port, &tx, &secret);
+    let b = Arc::new(DefaultDragBarriers::new());
+    let bp = Arc::clone(&b);
+    let peer_handle = thread::spawn(move || run_default_three_drag_peer(peer_conn, bp));
+
+    assert!(tx.send_touch_hid_report_classified("touch-uuid", &[1, 10, 0, 20, 0], true, true));
+    assert!(tx.send_touch_hid_report_classified("touch-uuid", &[1, 20, 0, 20, 0], true, false));
+    wait_flag(&b.mv1_ready);
+    assert!(tx.send_touch_hid_report_classified("touch-uuid", &[1, 30, 0, 20, 0], true, false));
+    wait_flag(&b.mv2_ready);
+    assert!(tx.send_touch_hid_report_classified("touch-uuid", &[1, 40, 0, 20, 0], true, false));
+    wait_flag(&b.mv3_ready);
+
+    // 4th..6th moves coalesce in-place while 3 drags are in flight; Knob(9) bypasses immediately.
+    assert!(tx.send_touch_hid_report_classified("touch-uuid", &[1, 50, 0, 20, 0], true, false));
+    assert!(tx.send_touch_hid_report_classified("touch-uuid", &[1, 60, 0, 20, 0], true, false));
+    assert!(tx.send_touch_hid_report_classified("touch-uuid", &[1, 70, 0, 20, 0], true, false));
+    assert!(tx.send_knob_hid_report_static("knob-uuid", &[0, 0, 0, 9]));
+    signal_flag(&b.knob_sent);
+
+    wait_flag(&b.mv6_ready);
+    assert!(tx.send_touch_hid_report_classified("touch-uuid", &[1, 80, 0, 20, 0], true, false));
+    assert!(tx.send_touch_hid_report_classified("touch-uuid", &[0, 80, 0, 20, 0], true, true));
+    signal_flag(&b.up_sent);
+
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while tx.hid_ack_count() < 8 && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(tx.hid_ack_count(), 8);
+
+    stop.trigger(StopReason::DaemonShutdown);
+    tx.close();
+    peer_handle.join().unwrap();
+    for _ in 0..40 {
+        if logs
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(k, _)| *k == EventTelemetryKind::HidEventCadence)
+        {
+            break;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    let captured = logs.lock().unwrap();
+    let cadence = captured
+        .iter()
+        .find(|(k, _)| *k == EventTelemetryKind::HidEventCadence)
+        .map(|(_, d)| d.as_str())
+        .expect("expected teardown HidEventCadence");
+    assert!(
+        cadence.contains("touch=7 knob=1 other=0 ctrl=0 coalesced=2"),
+        "unexpected default 3-drag cadence summary: {cadence}"
+    );
+}

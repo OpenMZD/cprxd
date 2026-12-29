@@ -26,9 +26,10 @@ pub const EVENT_WRITE_TIMEOUT: Duration = Duration::from_secs(8);
 /// Bounded in-flight `POST /command` pipeline depth preserving strict FIFO wire order while
 /// letting fast rotary spins and touch edges stream at full hardware rate.
 pub const EVENT_PIPELINE_MAX_INFLIGHT: usize = 6;
-/// Default cap on simultaneously unacknowledged coalesceable mid-drag touch reports (`1` ensures
-/// stale intermediate drag samples coalesce in user space rather than queuing behind Wi-Fi jitter).
-pub const EVENT_TOUCH_DRAG_DEFAULT_INFLIGHT: usize = 1;
+/// Default cap on simultaneously unacknowledged coalesceable mid-drag touch reports (`3`
+/// sustains full 60 Hz drag delivery across typical 30-50 ms wireless event RTTs while
+/// coalescing 4th+ intermediate moves in user space during longer RF or peer stalls).
+pub const EVENT_TOUCH_DRAG_DEFAULT_INFLIGHT: usize = 3;
 /// Maximum HID report payload stored inline on the stack (`24` bytes covers 4-slot multi-touch).
 pub(super) const MAX_INLINE_HID_REPORT: usize = 24;
 /// Periodic `HID_EVENT_CADENCE` summary interval (emitted only when `>= 1` command ACKed).

@@ -230,6 +230,56 @@ fn mid_drag_cap_gates_lone_drag_while_edges_and_knobs_bypass_without_reordering(
 }
 
 #[test]
+fn default_mid_drag_cap_sustains_three_inflight_then_coalesces_with_edge_bypass() {
+    let tx = ReverseEventSender::new();
+    let stop = SessionStopSignal::new();
+
+    // Down (edge) + 3 concurrent unacked mid-drags all pop immediately under default cap (3).
+    assert!(tx.send_touch_hid_report_classified("u", &[1, 10, 0, 20, 0], true, true));
+    let down = tx.pop_ready(&stop).unwrap();
+    assert!(!down.is_mid_drag);
+
+    let mut drags = Vec::new();
+    for x in [20u8, 30, 40] {
+        assert!(tx.send_touch_hid_report_classified("u", &[1, x, 0, 20, 0], true, false));
+        let mv = tx.pop_ready(&stop).unwrap();
+        assert!(mv.is_mid_drag);
+        assert_eq!(mv.payload.hid_report_bytes(), Some(&[1, x, 0, 20, 0][..]));
+        drags.push(mv);
+    }
+
+    // With 3 mid-drags unacked, 4th..6th moves coalesce in-place while Knob bypasses immediately.
+    for x in [50u8, 60, 70] {
+        assert!(tx.send_touch_hid_report_classified("u", &[1, x, 0, 20, 0], true, false));
+    }
+    assert!(tx.send_knob_hid_report_static("k", &[0, 0, 0, 1]));
+    let knob = tx.pop_ready(&stop).unwrap();
+    assert_eq!(knob.kind, EventCommandKind::Knob);
+    assert_eq!(tx.take_coalesced_touch(), 2);
+
+    // ACKing 1 mid-drag immediately unblocks coalesced Move6(70).
+    tx.on_inflight_acked(drags[0].is_mid_drag);
+    let mv6 = tx.pop_ready(&stop).unwrap();
+    assert!(mv6.is_mid_drag);
+    assert_eq!(mv6.payload.hid_report_bytes(), Some(&[1, 70, 0, 20, 0][..]));
+
+    // With 3 drags still unacked (Move2, Move3, Move6), Move7 + Up bypass immediately in FIFO order.
+    tx.on_inflight_acked(down.is_mid_drag);
+    tx.on_inflight_acked(knob.is_mid_drag);
+    assert!(tx.send_touch_hid_report_classified("u", &[1, 80, 0, 20, 0], true, false));
+    assert!(tx.send_touch_hid_report_classified("u", &[0, 80, 0, 20, 0], true, true));
+    let mv7 = tx.pop_ready(&stop).unwrap();
+    let up = tx.pop_ready(&stop).unwrap();
+    assert_eq!(mv7.payload.hid_report_bytes(), Some(&[1, 80, 0, 20, 0][..]));
+    assert_eq!(up.payload.hid_report_bytes(), Some(&[0, 80, 0, 20, 0][..]));
+    assert!(!up.is_mid_drag);
+
+    for c in [drags.remove(2), drags.remove(1), mv6, mv7, up] {
+        tx.on_inflight_acked(c.is_mid_drag);
+    }
+}
+
+#[test]
 fn event_telemetry_formats_cadence_percentiles_and_resets_window() {
     let t0 = Instant::now();
     let mut tel = EventTelemetry::new(t0);

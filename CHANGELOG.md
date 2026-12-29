@@ -2,6 +2,17 @@
 
 All notable changes to `cprxd` are documented in this file.
 
+## [0.4.5] - 2026-12-29
+
+### Changed
+- **Bounded mid-drag touch & rotary-knob HID pacing (`cprx-rtsp`, `cprx-hid`, `cprxd`):** Added a 5-tier Reverse Event priority queue (`hid_other > hid_knob > hid_touch > control > iap2`) with 1-in-flight defaults for coalesceable mid-drag touch moves (`CPRX_TOUCH_DRAG_INFLIGHT`, clamped `1..=6`) and dedicated rotary knob turns (`EVENT_KNOB_ROTARY_MAX_INFLIGHT = 1`), lossless `[-127, +127]` signed wheel coalescing with overflow splitting and opposite-turn zero cancellation, strict spin-before-button and touch-edge FIFO unlock (including synthetic touch/knob pulses and `AcBack`), pre-enqueue `HidWorker` burst touch coalescing, and zero-allocation `hidSendReport` `bplist00` encoding.
+- **Wireless radio keepalive, Screen TCP ACK tuning & RTSP/mDNS defaults (`cprx-media`, `cprx-rtsp`, `cprxd`):** Added interactive wireless peer awake keepalive via `80 ms` input TimeSync boosts and `120 ms` active-screen cadence (`CPRX_TIMESYNC_SCREEN_MS`, relaxing to `500 ms` when Accessory owns the screen or while unacked probes back off); switched Screen TCP to a one-shot trailing `TCP_QUICKACK` flush (`1` then `0`) to avoid 40 ms delayed-ACK stalls while restoring 1:2 bulk video ACK decimation; defaulted `CPRX_EV_AC_VO` to `false` (`AC_BE 0x00`) while unconditionally preserving `SO_PRIORITY=6` (`AC_VO`) on accepted RTSP control sockets; ordered `_carplay-ctrl` addresses IPv4-first with a `75 ms` Happy-Eyeballs stagger; and eliminated IPv4-only mDNS poll spinning (`100 ms` `poll(2)` timeout and `1 s` periodic interface refresh instead of `25 ms` / `50 ms`).
+- **Pinned sidecar service hook (`scripts/cprxd-hook.env`):** Updated the immutable service-hook pin and verified SHA-256 digest for reproducible ARMv7 layer builds.
+
+### Fixed
+- **Bounded Bluetooth pager auth-failure backoff (`cprx-iap2`, `cprxd`):** Prevented infinite outbound paging storms against mismatched-LinkKey phones by tracking active/recent outbound page attempts in `BtPagerState` and ignoring self-induced `Connected=true` / `ServicesResolved=true` echoes within `SELF_CONNECTED_ECHO_WINDOW` (`5 s`), resetting pre-pairing page tracking on explicit pairing-start edges (`BtPagerState::on_pairing_started`, `BluezControl::on_pairing_started`, and `AdapterPairingTracker` `Discoverable` edges), clearing echo tracking immediately on worker spawn failure, classifying BlueZ `ConnectProfile` D-Bus errors with both `err.name()` and `err.message()`, and mapping Linux `EACCES` / `EPERM` / `EBADE` (`HCI_ERROR_PIN_OR_KEY_MISSING`) / `EKEYREJECTED` and BlueZ `Invalid exchange` / `Permission denied` / `Cannot allocate memory` errors to bounded backoff (`15-30 s` / `10-30 s`, max 6 attempts).
+- **Multi-phone `ForgetDevice` session preservation (`cprx-hap`, `cprxd`):** Preserved an unrelated peer's active CarPlay session, mDNS announcements, `_carplay-ctrl` peers, and radio priority when `ForgetDevice` removes a different paired controller, while retaining fail-closed teardown when forgetting the active peer or the last remaining controller.
+
 ## [0.4.4] - 2026-12-28
 
 ### Changed

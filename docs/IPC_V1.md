@@ -255,7 +255,7 @@ Internally tagged by `"kind"` in **`camelCase`** inside `send_hid.action`:
 ### 3.4 Events (`cprxd → client`) — Complete 14-Variant Schema
 
 1. **`hello`** — Emitted immediately on every accepted client connection.  
-   `{"v":1,"ts_ms":100,"event":{"type":"hello","rx_version":"cprxd-0.4.4","capabilities":["modes","night_mode","hid","hud","call_state","location","alt_audio","oem_icons","radio_priority","pairing_control","diag"]}}`
+   `{"v":1,"ts_ms":100,"event":{"type":"hello","rx_version":"cprxd-0.4.5","capabilities":["modes","night_mode","hid","hud","call_state","location","alt_audio","oem_icons","radio_priority","pairing_control","diag"]}}`
    - `rx_version` (`string`), `capabilities` (`string[]`).
 2. **`session_state`** — `{ "connected": bool, "device_name"?: string, "wireless": bool, "peer_ip"?: string, "bt_mac"?: string }` (`device_name`, `peer_ip`, and `bt_mac` are omitted when `None` / disconnected).  
    - Connected: `{"v":1,"ts_ms":200,"event":{"type":"session_state","connected":true,"device_name":"Test Phone","wireless":true}}`
@@ -505,7 +505,7 @@ Production ARMv7-A release builds (`./scripts/build-armhf.sh`) enforce:
   - With `--sim-auto-attach`, a simulated session attaches automatically `100 ms` after the first `control.sock` client connects.
 - **Cargo feature & installation:** Enabled by default on host builds (`default = ["sim"]`). Minimal embedded ARMv7 release builds (`./scripts/build-armhf-repro.sh`) omit `sim` via `--no-default-features` to keep the embedded binary lean under the `< 3.0 MiB` soft bloat guardrail (opt in via `CPRXD_FEATURES=bluez-dbus,arm-neon,sim` if desired).
   - **Prebuilt host binaries (recommended):** Download `cprxd-sim-macos-arm64` (Apple Silicon macOS) or `cprxd-sim-linux-x86_64` (Linux x86_64) plus `SHA256SUMS` from [GitHub Releases](https://github.com/aeharding/cprxd/releases/latest), verify the checksum, `chmod +x`, and run `--sim --run-dir /tmp/cprxd-sim --sim-auto-attach`.
-  - **Build from release tarball (any host arch):** Because `aeharding/cprxd` uses Git's SHA-256 object format, `cargo install --git https://github.com/aeharding/cprxd.git cprxd` is not yet supported by Cargo's `libgit2` backend. Instead, download a GitHub `.tar.gz` release archive (`curl -fsSL https://github.com/aeharding/cprxd/archive/refs/tags/v0.4.4.tar.gz | tar -xz && cargo install --locked --path cprxd-0.4.4/crates/cprxd`).
+  - **Build from release tarball (any host arch):** Because `aeharding/cprxd` uses Git's SHA-256 object format, `cargo install --git https://github.com/aeharding/cprxd.git cprxd` is not yet supported by Cargo's `libgit2` backend. Instead, download a GitHub `.tar.gz` release archive (`curl -fsSL https://github.com/aeharding/cprxd/archive/refs/tags/v0.4.5.tar.gz | tar -xz && cargo install --locked --path cprxd-0.4.5/crates/cprxd`).
 
 ### 10.1 Scenario Script & Interactive `stdin` Trigger DSL
 

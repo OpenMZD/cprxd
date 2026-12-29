@@ -253,13 +253,15 @@ impl ReverseEventSender {
         let now = Instant::now();
         if let Some(mask) = tip_mask
             && let Some(back) = st.hid_touch.back_mut()
+            && back.is_mid_drag
             && back.touch_tip_mask == Some(mask)
         {
-            // Coalesce stale mid-drag touch frame in-place without dropping press/release edges.
-            // Preserves edge classification if either the existing entry or the incoming report
-            // (e.g. a `pre_up_move` flush) is a non-coalesceable edge.
+            // Coalesce stale mid-drag touch frame in-place without ever overwriting an unsent
+            // press/multi-finger edge (`back.is_mid_drag == false`). If the incoming report is an
+            // explicit same-tip edge (e.g. a `pre_up_move` flush), promote `back.is_mid_drag` to
+            // `false` so it unlocks immediately ahead of the following `Up`.
             back.payload = payload;
-            back.is_mid_drag = back.is_mid_drag && is_mid_drag;
+            back.is_mid_drag = is_mid_drag;
             back.enqueued_at = now;
             self.shared.coalesced_touch.fetch_add(1, Ordering::Relaxed);
             self.shared.cv.notify_one();

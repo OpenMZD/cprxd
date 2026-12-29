@@ -90,6 +90,18 @@ impl HidBridgeSink {
     }
 }
 
+pub(super) fn send_pulse_step_to_tx(tx: &ReverseEventSender, step: &HidPulseStep) -> bool {
+    match step {
+        // Keep synthetic touchscreen pulses (`AcHomePulse`) strictly FIFO inside `hid_touch`
+        // so they never overtake a queued physical touch `Up` or gated mid-drag `Move`.
+        HidPulseStep::Report { uuid, payload } if *uuid == HID_TOUCH_UUID => {
+            tx.send_touch_hid_report_classified(uuid, payload, false, true)
+        }
+        HidPulseStep::Report { uuid, payload } => tx.send_hid_report_static(uuid, payload),
+        HidPulseStep::Siri { action } => tx.send_request_siri(*action),
+    }
+}
+
 impl HidOutputSink for HidBridgeSink {
     fn send_touch_report(&self, report: &[u8]) -> bool {
         self.dispatch_touch(report, false)
@@ -135,10 +147,7 @@ impl HidOutputSink for HidBridgeSink {
             .state
             .session_ctl
             .event_sender()
-            .is_some_and(|tx| match step {
-                HidPulseStep::Report { uuid, payload } => tx.send_hid_report_static(uuid, payload),
-                HidPulseStep::Siri { action } => tx.send_request_siri(*action),
-            });
+            .is_some_and(|tx| send_pulse_step_to_tx(&tx, step));
         if !sent {
             cprx_err!("SEND_HID_PULSE_DROP: action={label} edge={edge}");
         }

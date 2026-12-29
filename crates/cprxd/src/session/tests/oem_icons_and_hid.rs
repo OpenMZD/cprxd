@@ -5,13 +5,15 @@ use super::{make_test_state, make_test_state_with};
 use crate::ipc::{CarPlayHidAction, ContinuityCommand, ContinuityEvent, OemIconDescriptor};
 use crate::log;
 use crate::oem_icons::png_crc32;
+use crate::session::continuity_cmd::apply_host_screen_timesync_update;
 use crate::session::hid_sink::{
-    dispatch_continuity_hid, format_send_hid_detail, send_knob_with_boost, send_touch_with_boost,
+    dispatch_continuity_hid, format_send_hid_detail, send_knob_with_boost, send_pulse_step_to_tx,
+    send_touch_with_boost,
 };
 use crate::session::{DaemonRtspCallbacks, HidBridgeSink, PairingStoreBtPeerCache};
-use cprx_hid::descriptors::{HID_KNOB_UUID, HID_TOUCH_UUID};
+use cprx_hid::descriptors::{HID_KNOB_UUID, HID_MEDIA_UUID, HID_TOUCH_UUID};
 use cprx_hid::hid_bridge::HidOutputSink;
-use cprx_hid::pulse::HidPulseQueue;
+use cprx_hid::pulse::{HidPulseQueue, HidPulseStep};
 use cprx_iap2::bluez::BtPeerCache;
 use cprx_rtsp::bplist;
 use cprx_rtsp::events::ReverseEventSender;
@@ -151,6 +153,43 @@ fn hid_bridge_sink_returns_false_when_idle_and_logs_drops_and_parse_errors_rate_
     assert!(!tx.send_touch_hid_report(HID_TOUCH_UUID, &[1, 0, 0, 0, 0], true));
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn synthetic_touch_pulse_routing_and_host_screen_timesync_updates() {
+    // Synthetic touch pulses (AcHomePulse) route cleanly on open channels and fail closed when closed.
+    let tx_pulse = ReverseEventSender::new();
+    let touch_step = HidPulseStep::Report {
+        uuid: HID_TOUCH_UUID,
+        payload: vec![1, 42, 0, 184, 1],
+    };
+    let media_step = HidPulseStep::Report {
+        uuid: HID_MEDIA_UUID,
+        payload: vec![0x04],
+    };
+    assert!(send_pulse_step_to_tx(&tx_pulse, &touch_step));
+    assert!(send_pulse_step_to_tx(&tx_pulse, &media_step));
+    tx_pulse.close();
+    assert!(!send_pulse_step_to_tx(&tx_pulse, &touch_step));
+
+    // Host ChangeModes screen transfers:
+    // - Take (1) / Borrow (3) clear screen_active
+    // - Unborrow (4) triggers only a self-expiring boost (never latches screen_active=true)
+    // - Untake (2) restores screen_active=true and triggers boost
+    let boost_modes = TimeSyncBoostHandle::new();
+    boost_modes.set_screen_active(true);
+    apply_host_screen_timesync_update(Some(3), &boost_modes, Duration::from_secs(3));
+    assert!(!boost_modes.is_screen_active());
+    apply_host_screen_timesync_update(Some(4), &boost_modes, Duration::from_secs(3));
+    assert!(
+        !boost_modes.is_screen_active(),
+        "Unborrow must not latch screen_active=true (permanentEntity may be Accessory)"
+    );
+    assert!(boost_modes.is_boosted(Instant::now()));
+    apply_host_screen_timesync_update(Some(2), &boost_modes, Duration::from_secs(3));
+    assert!(boost_modes.is_screen_active());
+    apply_host_screen_timesync_update(Some(1), &boost_modes, Duration::from_secs(3));
+    assert!(!boost_modes.is_screen_active());
 }
 
 #[test]

@@ -29,9 +29,6 @@ pub const EVENT_PIPELINE_MAX_INFLIGHT: usize = 6;
 /// Default cap on simultaneously unacknowledged coalesceable mid-drag touch reports (`1` ensures
 /// stale intermediate drag samples coalesce in user space rather than queuing behind Wi-Fi jitter).
 pub const EVENT_TOUCH_DRAG_DEFAULT_INFLIGHT: usize = 1;
-/// Best-effort Linux `TCP_NOTSENT_LOWAT` byte cap on the Reverse Event TCP socket (well above a
-/// full 6-command interactive burst while bounding unsent kernel buffer bloat).
-pub const EVENT_TCP_NOTSENT_LOWAT: u32 = 4_096;
 /// Maximum HID report payload stored inline on the stack (`24` bytes covers 4-slot multi-touch).
 pub(super) const MAX_INLINE_HID_REPORT: usize = 24;
 /// Periodic `HID_EVENT_CADENCE` summary interval (emitted only when `>= 1` command ACKed).

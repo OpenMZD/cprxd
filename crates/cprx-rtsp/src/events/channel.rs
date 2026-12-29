@@ -5,14 +5,12 @@ use super::queue::ReverseEventSender;
 use super::telemetry::{EventTelemetry, InflightEntry, InflightState};
 use super::wire::encode_outbound_command_into;
 use super::{
-    EVENT_PIPELINE_MAX_INFLIGHT, EVENT_READ_TIMEOUT, EVENT_TCP_NOTSENT_LOWAT,
-    EVENT_TOUCH_DRAG_DEFAULT_INFLIGHT, EVENT_WRITE_TIMEOUT, EventCommandKind,
-    EventTelemetryCallback, EventTelemetryKind,
+    EVENT_PIPELINE_MAX_INFLIGHT, EVENT_READ_TIMEOUT, EVENT_TOUCH_DRAG_DEFAULT_INFLIGHT,
+    EVENT_WRITE_TIMEOUT, EventCommandKind, EventTelemetryCallback, EventTelemetryKind,
 };
 use crate::rtsp_wire::{
     RtspConn, SessionLiveness, SessionStopSignal, StopReason, bind_dual_stack_tcp_qos,
-    query_event_tcp_info, set_socket_qos, set_tcp_keepalive, set_tcp_notsent_lowat,
-    set_tcp_quickack,
+    query_event_tcp_info, set_socket_qos, set_tcp_keepalive, set_tcp_quickack,
 };
 use cprx_hap::HapError;
 use cprx_hap::hkdf::derive_event_keys;
@@ -86,7 +84,6 @@ fn configure_event_stream(stream: &TcpStream, ac_vo_enabled: bool) {
     let _ = stream.set_write_timeout(Some(EVENT_WRITE_TIMEOUT));
     set_tcp_keepalive(stream.as_raw_fd());
     set_tcp_quickack(stream.as_raw_fd());
-    set_tcp_notsent_lowat(stream.as_raw_fd(), EVENT_TCP_NOTSENT_LOWAT);
     if ac_vo_enabled {
         set_socket_qos(stream.as_raw_fd(), 0xC0); // WMM AC_VO (DSCP CS6)
     }

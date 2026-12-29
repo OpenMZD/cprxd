@@ -41,25 +41,45 @@ fn map_optional_entity(e: Option<Entity>) -> u8 {
     }
 }
 
+pub(super) fn apply_host_screen_timesync_update(
+    screen_transfer_type: Option<u8>,
+    boost: &cprx_rtsp::timesync::TimeSyncBoostHandle,
+    boost_dur: Duration,
+) {
+    match screen_transfer_type {
+        Some(1 | 3) => {
+            // Host taking or borrowing MainScreen -> relax active-screen keep-awake.
+            boost.set_screen_active(false);
+        }
+        Some(2) => {
+            // Host Untaking MainScreen back to Controller -> restore active-screen keep-awake
+            // and trigger an immediate radio wake burst.
+            boost.set_screen_active(true);
+            boost.boost_for(boost_dur);
+        }
+        Some(4) => {
+            // Host Unborrowing MainScreen returns it to `permanentEntity` (which may be
+            // Accessory, e.g. exiting Reverse while on native UI). Trigger only a self-expiring
+            // wake burst; if Controller owns the screen, iOS authoritatively restores
+            // `screen_active` via `modesChanged(resourceID=1)` / `SETUP type=110`.
+            boost.boost_for(boost_dur);
+        }
+        _ => {}
+    }
+}
+
 fn handle_change_modes(state: &SharedRuntimeState, request: ModeChangeRequest) {
-    let Some(tx) = state.session_ctl.event_sender() else {
+    let Some((tx, boost)) = state.session_ctl.hid_dispatch_handles() else {
         cprx_life!("CHANGE_MODES_IGNORED", "reason=no_active_session");
         return;
     };
     let summary = format_mode_change_request_summary(&request);
     let screen = request.screen.map(map_resource_transfer);
-    if matches!(screen, Some((1 | 3, _, _))) {
+    let screen_tt = screen.map(|(tt, _, _)| tt);
+    if matches!(screen_tt, Some(1 | 3)) {
         // Host taking or borrowing MainScreen (e.g. Home/Settings or Reverse camera)
         // -> expect clean Screen TCP EOF right alongside RTSP TEARDOWN streams:[110].
         state.mark_screen_expect_teardown();
-        state.session_ctl.set_timesync_screen_active(false);
-    } else if matches!(screen, Some((2 | 4, _, _))) {
-        // Host returning MainScreen to Controller (Untake/Unborrow) -> restore active-screen
-        // keep-awake cadence and trigger an immediate radio wake burst.
-        state.session_ctl.set_timesync_screen_active(true);
-        state
-            .session_ctl
-            .boost_timesync(state.cfg.timesync_cfg.boost_duration());
     }
     let audio = request.main_audio.map(map_resource_transfer);
     let tbt = request.turn_by_turn.map(map_optional_entity);
@@ -76,7 +96,15 @@ fn handle_change_modes(state: &SharedRuntimeState, request: ModeChangeRequest) {
     });
     let pl = build_change_modes_plist(screen, audio, tbt, call, speech);
     cprx_life!("CHANGE_MODES_TX", "dir=host {summary}");
-    if !tx.send_command("changeModes", pl, EventPriority::Control) {
+    if tx.send_command("changeModes", pl, EventPriority::Control) {
+        if let Some(ref b) = boost {
+            apply_host_screen_timesync_update(
+                screen_tt,
+                b,
+                state.cfg.timesync_cfg.boost_duration(),
+            );
+        }
+    } else {
         cprx_err!("CHANGE_MODES_DROP: reverse event channel closed {summary}");
     }
 }

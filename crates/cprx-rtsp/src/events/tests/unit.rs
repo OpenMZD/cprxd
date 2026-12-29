@@ -17,27 +17,123 @@ fn touch_coalesce_collapses_same_tip_drags_but_preserves_edges() {
     let tx = ReverseEventSender::new();
     let stop = SessionStopSignal::new();
 
-    // Down (tip=1), drag1 (tip=1), drag2 (tip=1), lift (tip=0)
+    // Down (tip=1), drag1 (tip=1), drag2 (tip=1), lift (tip=0):
+    // Down MUST be preserved (never overwritten by drag coords); drag2 coalesces onto drag1.
     assert!(tx.send_touch_hid_report("u", &[1, 10, 0, 20, 0], true));
     assert!(tx.send_touch_hid_report("u", &[1, 30, 0, 20, 0], true));
     assert!(tx.send_touch_hid_report("u", &[1, 50, 0, 20, 0], true));
     assert!(tx.send_touch_hid_report("u", &[0, 50, 0, 20, 0], true));
 
-    let first = tx.pop_next(&stop).unwrap();
-    let second = tx.pop_next(&stop).unwrap();
+    let down = tx.pop_next(&stop).unwrap();
+    let drag = tx.pop_next(&stop).unwrap();
+    let up = tx.pop_next(&stop).unwrap();
     assert_eq!(
-        first.payload.hid_report_bytes(),
-        Some(&[1, 50, 0, 20, 0][..])
+        down.payload.hid_report_bytes(),
+        Some(&[1, 10, 0, 20, 0][..])
     );
     assert!(
-        !first.is_mid_drag,
-        "coalescing onto Down must keep edge status"
+        !down.is_mid_drag,
+        "unsent Down edge must never be overwritten"
     );
     assert_eq!(
-        second.payload.hid_report_bytes(),
-        Some(&[0, 50, 0, 20, 0][..])
+        drag.payload.hid_report_bytes(),
+        Some(&[1, 50, 0, 20, 0][..])
     );
-    assert!(!second.is_mid_drag);
+    assert!(drag.is_mid_drag);
+    assert_eq!(up.payload.hid_report_bytes(), Some(&[0, 50, 0, 20, 0][..]));
+    assert!(!up.is_mid_drag);
+    assert_eq!(tx.take_coalesced_touch(), 1);
+}
+
+#[test]
+fn unsent_down_preserved_across_pre_up_move_and_drags() {
+    let tx = ReverseEventSender::with_touch_drag_max_inflight(1);
+    let stop = SessionStopSignal::new();
+
+    // 1) Quick swipe burst queued before writer pops Down: Down(100) -> pre_up_move(250) -> Up(250).
+    //    Must NOT collapse Down(100) into pre_up_move(250) (would turn a 150 px swipe into a 0 px tap!).
+    assert!(tx.send_touch_hid_report_classified("u", &[1, 100, 0, 240, 0], true, true));
+    assert!(tx.send_touch_hid_report_classified("u", &[1, 250, 0, 240, 0], true, true));
+    assert!(tx.send_touch_hid_report_classified("u", &[0, 250, 0, 240, 0], true, true));
+    let r1 = tx.pop_ready(&stop).unwrap();
+    let r2 = tx.pop_ready(&stop).unwrap();
+    let r3 = tx.pop_ready(&stop).unwrap();
+    assert_eq!(
+        r1.payload.hid_report_bytes(),
+        Some(&[1, 100, 0, 240, 0][..])
+    );
+    assert_eq!(
+        r2.payload.hid_report_bytes(),
+        Some(&[1, 250, 0, 240, 0][..])
+    );
+    assert_eq!(
+        r3.payload.hid_report_bytes(),
+        Some(&[0, 250, 0, 240, 0][..])
+    );
+    for c in [r1, r2, r3] {
+        tx.on_inflight_acked(c.is_mid_drag);
+    }
+
+    // 2) Swipe with drags + pre_up_move queued while Down is still unsent:
+    //    Down(100) stays intact, Move1(140) + Move2(180) + pre_up_move(250) coalesce into a
+    //    non-drag edge at (250), followed by Up(250).
+    assert!(tx.send_touch_hid_report_classified("u", &[1, 100, 0, 240, 0], true, true));
+    assert!(tx.send_touch_hid_report_classified("u", &[1, 140, 0, 240, 0], true, false));
+    assert!(tx.send_touch_hid_report_classified("u", &[1, 180, 0, 240, 0], true, false));
+    assert!(tx.send_touch_hid_report_classified("u", &[1, 250, 0, 240, 0], true, true));
+    assert!(tx.send_touch_hid_report_classified("u", &[0, 250, 0, 240, 0], true, true));
+    let d = tx.pop_ready(&stop).unwrap();
+    let pre = tx.pop_ready(&stop).unwrap();
+    let u = tx.pop_ready(&stop).unwrap();
+    assert_eq!(d.payload.hid_report_bytes(), Some(&[1, 100, 0, 240, 0][..]));
+    assert_eq!(
+        pre.payload.hid_report_bytes(),
+        Some(&[1, 250, 0, 240, 0][..])
+    );
+    assert!(
+        !pre.is_mid_drag,
+        "pre_up_move must promote coalesced drag to edge"
+    );
+    assert_eq!(u.payload.hid_report_bytes(), Some(&[0, 250, 0, 240, 0][..]));
+    assert_eq!(tx.take_coalesced_touch(), 2);
+    for c in [d, pre, u] {
+        tx.on_inflight_acked(c.is_mid_drag);
+    }
+}
+
+#[test]
+fn synthetic_touch_pulse_stays_fifo_behind_gated_drag() {
+    let tx = ReverseEventSender::with_touch_drag_max_inflight(1);
+    let stop = SessionStopSignal::new();
+
+    // Synthetic touch pulse (`AcHomePulse`, coalesce=false, force_edge=true) queued behind a
+    // gated mid-drag Move2 MUST flush Move2 FIRST in strict FIFO order (never overtake via hid_other).
+    assert!(tx.send_touch_hid_report_classified("u", &[1, 10, 0, 20, 0], true, true));
+    let s_down = tx.pop_ready(&stop).unwrap();
+    assert!(tx.send_touch_hid_report_classified("u", &[1, 20, 0, 20, 0], true, false));
+    let s_mv1 = tx.pop_ready(&stop).unwrap();
+    assert!(s_mv1.is_mid_drag);
+    assert!(tx.send_touch_hid_report_classified("u", &[1, 30, 0, 20, 0], true, false));
+    assert!(tx.send_touch_hid_report_classified("u", &[1, 42, 0, 184, 1], false, true));
+    assert!(tx.send_touch_hid_report_classified("u", &[0, 42, 0, 184, 1], false, true));
+    let s_mv2 = tx.pop_ready(&stop).unwrap();
+    let s_home_down = tx.pop_ready(&stop).unwrap();
+    let s_home_up = tx.pop_ready(&stop).unwrap();
+    assert_eq!(
+        s_mv2.payload.hid_report_bytes(),
+        Some(&[1, 30, 0, 20, 0][..])
+    );
+    assert_eq!(
+        s_home_down.payload.hid_report_bytes(),
+        Some(&[1, 42, 0, 184, 1][..])
+    );
+    assert_eq!(
+        s_home_up.payload.hid_report_bytes(),
+        Some(&[0, 42, 0, 184, 1][..])
+    );
+    for c in [s_down, s_mv1, s_mv2, s_home_down, s_home_up] {
+        tx.on_inflight_acked(c.is_mid_drag);
+    }
 }
 
 #[test]

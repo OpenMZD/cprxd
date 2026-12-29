@@ -74,6 +74,7 @@ fn write_sized_be(out: &mut Vec<u8>, val: usize, byte_size: u8) {
 /// with zero heap allocations once `out` has capacity `>= 256`, producing output byte-for-byte
 /// identical to [`bplist::encode`]. Caller guarantees `uuid.is_ascii()`.
 pub(super) fn encode_hid_report_bplist_into(uuid: &str, report: &[u8], out: &mut Vec<u8>) {
+    debug_assert!(uuid.is_ascii());
     out.clear();
     out.extend_from_slice(&HID_REPORT_BPLIST_PREFIX);
 

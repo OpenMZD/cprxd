@@ -204,8 +204,18 @@ fn event_channel_emits_slow_ack_and_teardown_cadence_with_coalesced_and_backpres
             write_ok(&mut peer_conn, &cseq);
         }
 
-        let req_touch = peer_conn.read_request().unwrap().unwrap();
-        write_ok(&mut peer_conn, req_touch.cseq());
+        let req_down = peer_conn.read_request().unwrap().unwrap();
+        assert_eq!(
+            decode_hid_req(&req_down),
+            ("touch-uuid".into(), vec![1, 10, 0, 20, 0])
+        );
+        write_ok(&mut peer_conn, req_down.cseq());
+        let req_drag = peer_conn.read_request().unwrap().unwrap();
+        assert_eq!(
+            decode_hid_req(&req_drag),
+            ("touch-uuid".into(), vec![1, 50, 0, 20, 0])
+        );
+        write_ok(&mut peer_conn, req_drag.cseq());
         thread::sleep(Duration::from_millis(30));
     });
 
@@ -213,11 +223,13 @@ fn event_channel_emits_slow_ack_and_teardown_cadence_with_coalesced_and_backpres
         assert!(tx.send_knob_hid_report("knob-uuid", &[0, 0, 0, i]));
     }
     thread::sleep(Duration::from_millis(20));
+    // Down(10) stays preserved; Move1(20) + Move2(30) + Move3(50) coalesce to Move3(50) (coalesced=2).
     assert!(tx.send_touch_hid_report("touch-uuid", &[1, 10, 0, 20, 0], true));
+    assert!(tx.send_touch_hid_report("touch-uuid", &[1, 20, 0, 20, 0], true));
     assert!(tx.send_touch_hid_report("touch-uuid", &[1, 30, 0, 20, 0], true));
     assert!(tx.send_touch_hid_report("touch-uuid", &[1, 50, 0, 20, 0], true));
 
-    let expected_acks = EVENT_PIPELINE_MAX_INFLIGHT as u32 + 1;
+    let expected_acks = EVENT_PIPELINE_MAX_INFLIGHT as u32 + 2;
     let deadline = Instant::now() + Duration::from_secs(2);
     while tx.hid_ack_count() < expected_acks && Instant::now() < deadline {
         thread::sleep(Duration::from_millis(5));
@@ -252,7 +264,7 @@ fn event_channel_emits_slow_ack_and_teardown_cadence_with_coalesced_and_backpres
         .map(|(_, d)| d.as_str())
         .expect("expected teardown HidEventCadence");
     assert!(
-        cadence.contains("touch=1 knob=6 other=0 ctrl=0 coalesced=2 max_inflight=6")
+        cadence.contains("touch=2 knob=6 other=0 ctrl=0 coalesced=2 max_inflight=6")
             && cadence.contains("backpressure=1")
             && cadence.contains("gt50="),
         "unexpected teardown HID_EVENT_CADENCE: {cadence}"
@@ -285,7 +297,6 @@ fn decode_hid_req(req: &crate::rtsp_wire::RtspRequest) -> (String, Vec<u8>) {
 }
 
 struct MidDragBarriers {
-    down_ready: FlagBarrier,
     drag_ready: FlagBarrier,
     knob_sent: FlagBarrier,
     move4_ready: FlagBarrier,
@@ -296,7 +307,6 @@ impl MidDragBarriers {
     fn new() -> Self {
         let mk = || Arc::new((Mutex::new(false), std::sync::Condvar::new()));
         Self {
-            down_ready: mk(),
             drag_ready: mk(),
             knob_sent: mk(),
             move4_ready: mk(),
@@ -306,17 +316,13 @@ impl MidDragBarriers {
 }
 
 fn run_mid_drag_peer(mut peer_conn: RtspConn, b: Arc<MidDragBarriers>) {
-    // 1) Down(10) arrives immediately; signal producer so Move1(20) is queued separately
-    //    (not coalesced onto unsent Down).
+    // 1) Down(10) + Move1(20) queued back-to-back MUST both arrive intact (Down is never overwritten).
     let r1 = peer_conn.read_request().unwrap().unwrap();
+    let r2 = peer_conn.read_request().unwrap().unwrap();
     assert_eq!(
         decode_hid_req(&r1),
         ("touch-uuid".into(), vec![1, 10, 0, 20, 0])
     );
-    signal_flag(&b.down_ready);
-
-    // Move1(20) arrives immediately while Down(10) is unacked (Down is an edge; Move1 is drag #1).
-    let r2 = peer_conn.read_request().unwrap().unwrap();
     assert_eq!(
         decode_hid_req(&r2),
         ("touch-uuid".into(), vec![1, 20, 0, 20, 0])
@@ -411,7 +417,6 @@ fn mid_drag_cap_coalesces_inflight_drags_while_edges_and_knob_bypass_fifo() {
     let peer_handle = thread::spawn(move || run_mid_drag_peer(peer_conn, bp));
 
     assert!(tx.send_touch_hid_report_classified("touch-uuid", &[1, 10, 0, 20, 0], true, true));
-    wait_flag(&b.down_ready);
     assert!(tx.send_touch_hid_report_classified("touch-uuid", &[1, 20, 0, 20, 0], true, false));
     wait_flag(&b.drag_ready);
 

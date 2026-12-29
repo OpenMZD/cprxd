@@ -48,11 +48,7 @@ fn handle_bt_iap2_event(state_bt: &Arc<SharedRuntimeState>, peer_mac: &str, even
             );
         }
         Iap2Event::WifiCredentialsSent => {
-            state_bt.clear_bt_call_active();
-            state_bt.record_bt_peer_mac(peer_mac);
-            state_bt.touch_carplay_incoming();
-            log::emit_boot_stage("iap2_wifi_sent", Some(peer_mac));
-            let _ = state_bt.begin_post_creds_handoff(Some(peer_mac.to_string()));
+            let _ = state_bt.on_bt_wifi_credentials_sent(peer_mac);
         }
         // Wi-Fi-only or failure iAP2 events are handled by the Wi-Fi iAP2 session / logged below.
         Iap2Event::AuthFailed

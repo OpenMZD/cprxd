@@ -17,12 +17,12 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
-struct FixedPairedPeerCache {
-    paired: bool,
+struct DynamicPairedPeerCache {
+    paired: Arc<AtomicBool>,
     last_bt_mac: Mutex<Option<String>>,
 }
 
-impl BtPeerCache for FixedPairedPeerCache {
+impl BtPeerCache for DynamicPairedPeerCache {
     fn last_bt_mac(&self) -> Option<String> {
         self.last_bt_mac.lock().unwrap().clone()
     }
@@ -51,7 +51,47 @@ impl BtPeerCache for FixedPairedPeerCache {
     fn clear_rfcomm_channels(&self) {}
 
     fn is_peer_hap_paired(&self, _peer_mac: &str) -> bool {
-        self.paired
+        self.paired.load(Ordering::Acquire)
+    }
+}
+
+struct FlagBootstrapPolicy {
+    bootstrap_in_flight: Arc<AtomicBool>,
+}
+
+impl BtTransportPolicy for FlagBootstrapPolicy {
+    fn is_explicit_pairing_active(&self, _now: Instant) -> bool {
+        false
+    }
+
+    fn is_paging_suppressed(&self, _now: Instant) -> bool {
+        false
+    }
+
+    fn filter_paging_candidates(&self, candidates: Vec<String>, _now: Instant) -> Vec<String> {
+        candidates
+    }
+
+    fn on_device_connected(
+        &self,
+        _peer_mac: Option<&str>,
+        _now: Instant,
+        _external_pairing_active: bool,
+    ) -> bool {
+        true
+    }
+
+    fn on_inbound_profile_connection(
+        &self,
+        _peer_mac: Option<&str>,
+        _now: Instant,
+        _external_pairing_active: bool,
+    ) -> bool {
+        true
+    }
+
+    fn is_bootstrap_handoff_in_flight(&self) -> bool {
+        self.bootstrap_in_flight.load(Ordering::Acquire)
     }
 }
 
@@ -67,8 +107,9 @@ fn read_next_link_item(sock: &mut UnixStream, parser: &mut LinkStreamParser) -> 
     }
 }
 
-fn make_test_shared(
-    paired: bool,
+fn make_test_shared_dynamic(
+    paired: Arc<AtomicBool>,
+    bootstrap_in_flight: Arc<AtomicBool>,
     on_status: Arc<dyn Fn(dbus_impl::BtStatusEvent) + Send + Sync>,
 ) -> Arc<dbus_impl::BluezShared> {
     let cfg = dbus_impl::BluezConfig {
@@ -83,8 +124,10 @@ fn make_test_shared(
         firmware_version: "0.1.0".into(),
         disconnect_acl_on_bootstrap: true,
         audio_output_ready: Arc::new(AtomicBool::new(true)),
-        policy: Arc::new(AllowAllBtPolicy),
-        peer_cache: Arc::new(FixedPairedPeerCache {
+        policy: Arc::new(FlagBootstrapPolicy {
+            bootstrap_in_flight,
+        }),
+        peer_cache: Arc::new(DynamicPairedPeerCache {
             paired,
             last_bt_mac: Mutex::new(None),
         }),
@@ -94,6 +137,17 @@ fn make_test_shared(
         vec![0xAA; 128],
     ));
     dbus_impl::BluezShared::new(cfg, mfi, Arc::new(AtomicBool::new(false)), on_status)
+}
+
+fn make_test_shared(
+    paired: bool,
+    on_status: Arc<dyn Fn(dbus_impl::BtStatusEvent) + Send + Sync>,
+) -> Arc<dbus_impl::BluezShared> {
+    make_test_shared_dynamic(
+        Arc::new(AtomicBool::new(paired)),
+        Arc::new(AtomicBool::new(false)),
+        on_status,
+    )
 }
 
 fn wait_for_flag_clear(flag: &AtomicBool, timeout: Duration) -> bool {
@@ -160,7 +214,8 @@ fn run_unpaired_peer_handshake(mut peer_sock: UnixStream) {
         session_id: 0,
         payload: Vec::new(),
     };
-    peer_sock.write_all(&final_ack.encode()).unwrap();
+    // Tolerate BrokenPipe if the worker already closed immediately (e.g. TargetMismatch cancel).
+    let _ = peer_sock.write_all(&final_ack.encode());
 
     // Keep reading until the worker closes RFCOMM on cancel.
     peer_sock
@@ -300,4 +355,171 @@ fn bluez_control_methods_bump_rfcomm_cancel_epoch_and_scope_request_disconnect()
 
     ctl.reset_for_cleared_pairings(None);
     assert!(epoch() >= 8);
+}
+
+#[test]
+fn pre_creds_target_mismatch_cancels_unpaired_hold_immediately_and_releases_active_rfcomm() {
+    let (worker_sock, peer_sock) = UnixStream::pair().unwrap();
+    peer_sock
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+    peer_sock
+        .set_write_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+
+    let (done_tx, done_rx) = mpsc::channel::<(bool, bool, RfcommCloseReason, u64)>();
+    let ctl_slot: Arc<Mutex<Option<super::super::control::BluezControl>>> =
+        Arc::new(Mutex::new(None));
+    let ctl_slot_cb = Arc::clone(&ctl_slot);
+    let phone_a = "58:E2:8F:45:90:A9";
+    let phone_b = "AA:BB:CC:DD:EE:02";
+
+    let shared = make_test_shared(
+        false,
+        Arc::new(move |ev| match ev {
+            dbus_impl::BtStatusEvent::Iap2Event {
+                event: Iap2Event::WifiCredentialsSent,
+                ..
+            } => {
+                // Model `bootstrap/bluez.rs` receiving `PostCredsHandoffOutcome::TargetMismatch`
+                // and cancelling the unpaired hold synchronously during `WifiCredentialsSent`.
+                if let Some(ref ctl) = *ctl_slot_cb.lock().unwrap() {
+                    ctl.cancel_post_creds_rfcomm_hold();
+                }
+            }
+            dbus_impl::BtStatusEvent::BtBootstrapComplete {
+                wifi_creds_sent,
+                disconnect,
+                close_reason,
+                elapsed_ms,
+                ..
+            } => {
+                let _ = done_tx.send((
+                    wifi_creds_sent,
+                    disconnect.is_some(),
+                    close_reason,
+                    elapsed_ms,
+                ));
+            }
+            _ => {}
+        }),
+    );
+    let ctl = super::super::control::BluezControl::new(Arc::clone(&shared));
+    *ctl_slot.lock().unwrap() = Some(ctl.clone());
+    let active_guard = shared
+        .try_claim_active_rfcomm()
+        .expect("fresh active_rfcomm claim");
+    dbus_impl::spawn_rfcomm_worker(
+        worker_sock.into_raw_fd(),
+        phone_a.to_string(),
+        false,
+        &shared,
+        active_guard,
+    );
+
+    // Pre-credentials `ConnectSession(Phone B)` fires while Phone A is still in iAP2 auth.
+    ctl.trigger_connect(Some(phone_b.to_string()));
+    let peer_handle = thread::spawn(move || run_unpaired_peer_handshake(peer_sock));
+
+    let (wifi_sent, had_disconnect, close_reason, elapsed_ms) = done_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("TargetMismatch must cancel unpaired hold immediately");
+    peer_handle.join().unwrap();
+    assert!(wifi_sent);
+    assert!(!had_disconnect);
+    assert_eq!(close_reason, RfcommCloseReason::Cancelled);
+    assert!(
+        elapsed_ms < 200,
+        "TargetMismatch must release immediately instead of 30 s hold, got {elapsed_ms} ms"
+    );
+    assert!(wait_for_flag_clear(
+        &shared.active_rfcomm,
+        Duration::from_millis(500)
+    ));
+    assert!(
+        shared.try_claim_active_rfcomm().is_some(),
+        "Phone B must be able to claim active_rfcomm immediately after mismatch exit"
+    );
+}
+
+#[test]
+fn peer_becoming_hap_paired_between_spawn_and_wifi_creds_uses_fast_close_and_sync_disconnect() {
+    let (worker_sock, peer_sock) = UnixStream::pair().unwrap();
+    peer_sock
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+    peer_sock
+        .set_write_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+
+    let paired = Arc::new(AtomicBool::new(false));
+    let bootstrap_in_flight = Arc::new(AtomicBool::new(false));
+    let paired_cb = Arc::clone(&paired);
+    let bootstrap_cb = Arc::clone(&bootstrap_in_flight);
+    let (done_tx, done_rx) = mpsc::channel::<(bool, bool, RfcommCloseReason, u64)>();
+    let peer_mac = "58:E2:8F:45:90:A9";
+
+    let shared = make_test_shared_dynamic(
+        Arc::clone(&paired),
+        Arc::clone(&bootstrap_in_flight),
+        Arc::new(move |ev| match ev {
+            dbus_impl::BtStatusEvent::AclConnected { .. } => {
+                // Peer completes Wi-Fi Pair-Verify between worker spawn and `WifiCredentialsSent`.
+                paired_cb.store(true, Ordering::Release);
+            }
+            dbus_impl::BtStatusEvent::Iap2Event {
+                event: Iap2Event::WifiCredentialsSent,
+                ..
+            } => {
+                // Model `begin_post_creds_handoff` arming `pending_bootstrap_gen` for the now-paired peer.
+                bootstrap_cb.store(true, Ordering::Release);
+            }
+            dbus_impl::BtStatusEvent::BtBootstrapComplete {
+                wifi_creds_sent,
+                disconnect,
+                close_reason,
+                elapsed_ms,
+                ..
+            } => {
+                let _ = done_tx.send((
+                    wifi_creds_sent,
+                    disconnect.is_some(),
+                    close_reason,
+                    elapsed_ms,
+                ));
+            }
+            _ => {}
+        }),
+    );
+    let active_guard = shared
+        .try_claim_active_rfcomm()
+        .expect("fresh active_rfcomm claim");
+    dbus_impl::spawn_rfcomm_worker(
+        worker_sock.into_raw_fd(),
+        peer_mac.to_string(),
+        false,
+        &shared,
+        active_guard,
+    );
+
+    let peer_handle = thread::spawn(move || run_unpaired_peer_handshake(peer_sock));
+
+    let (wifi_sent, had_disconnect, close_reason, elapsed_ms) = done_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("peer becoming paired mid-handshake must fast-close instead of 30 s deadlock");
+    peer_handle.join().unwrap();
+    assert!(wifi_sent);
+    assert!(
+        had_disconnect,
+        "paired handoff resolved at WifiCredentialsSent must execute sync ACL disconnect"
+    );
+    assert_eq!(close_reason, RfcommCloseReason::Acked);
+    assert!(
+        elapsed_ms < 250,
+        "expected FastClose (~15 ms acked), got {elapsed_ms} ms"
+    );
+    assert!(wait_for_flag_clear(
+        &shared.active_rfcomm,
+        Duration::from_millis(500)
+    ));
 }

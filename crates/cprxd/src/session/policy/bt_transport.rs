@@ -164,4 +164,8 @@ impl BtTransportPolicy for ConnectionPolicy {
         self.lock()
             .on_bt_inbound_profile_connection(peer_mac, now, external_pairing_active)
     }
+
+    fn is_bootstrap_handoff_in_flight(&self) -> bool {
+        self.is_bt_bootstrap_in_flight()
+    }
 }

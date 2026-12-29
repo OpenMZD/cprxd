@@ -421,11 +421,35 @@ impl SharedRuntimeState {
             }
         };
         let pause_dur = post_creds_paging_pause_duration(is_hap_paired);
+        if let Some(ref m) = norm_mac
+            && let Ok(mut g) = self.last_bt_peer_mac.lock()
+        {
+            *g = Some((m.clone(), Instant::now()));
+        }
         self.pause_bt_paging_post_creds(norm_mac.as_deref(), pause_dur);
         self.boost_mdns_discovery();
         match coex_gen {
             Some(my_gen) => PostCredsHandoffOutcome::PairedCoexGen(my_gen),
             None => PostCredsHandoffOutcome::UnpairedHold,
         }
+    }
+
+    /// Handles `Iap2Event::WifiCredentialsSent` from Bluetooth bootstrap:
+    /// on `TargetMismatch`, immediately cancels any passive unpaired RFCOMM hold without touching
+    /// `<run_dir>/carplay-incoming` so global `active_rfcomm` is released for the target phone;
+    /// otherwise prewarms `<run_dir>/carplay-incoming` and emits the `iap2_wifi_sent` boot stage.
+    #[allow(dead_code)]
+    pub fn on_bt_wifi_credentials_sent(&self, peer_mac: &str) -> PostCredsHandoffOutcome {
+        let outcome = self.begin_post_creds_handoff(Some(peer_mac.to_string()));
+        match outcome {
+            PostCredsHandoffOutcome::TargetMismatch => {
+                self.cancel_bt_post_creds_rfcomm_hold();
+            }
+            PostCredsHandoffOutcome::UnpairedHold | PostCredsHandoffOutcome::PairedCoexGen(_) => {
+                self.touch_carplay_incoming();
+                crate::log::emit_boot_stage("iap2_wifi_sent", Some(peer_mac));
+            }
+        }
+        outcome
     }
 }

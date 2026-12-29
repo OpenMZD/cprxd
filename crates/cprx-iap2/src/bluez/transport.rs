@@ -41,6 +41,13 @@ pub trait BtTransportPolicy: Send + Sync + 'static {
         now: Instant,
         external_pairing_active: bool,
     ) -> bool;
+
+    /// Returns `true` when the daemon has armed a paired sequential BT bootstrap handoff
+    /// (`pending_bootstrap_gen` in flight) and expects `cprx-iap2-bt` to fast-close RFCOMM and
+    /// complete synchronous ACL teardown rather than entering a passive unpaired hold.
+    fn is_bootstrap_handoff_in_flight(&self) -> bool {
+        false
+    }
 }
 
 /// Default permissive [`BtTransportPolicy`] for standalone `cprx-iap2` usage and unit tests.

@@ -539,10 +539,17 @@ fn direct_rtsp_unpaired_connect_cancels_hold_and_disconnects_acl_only_on_pair_ve
     );
     assert!(!st.is_bt_bootstrap_in_flight());
 
-    // Unauthenticated RTSP accept must never cancel the unpaired RFCOMM hold or drop BT ACL.
+    // Unauthenticated RTSP accept flips wifi_priority when not deferred, but must never cancel
+    // the unpaired RFCOMM hold or drop BT ACL.
     rtsp_cb.on_rtsp_accepted("198.51.100.130:51400");
+    assert!(st.policy.is_wifi_priority());
     assert_eq!(st.bt_rfcomm_hold_cancel_count.load(Ordering::Relaxed), 0);
     assert!(st.bt_acl_disconnect_calls.lock().unwrap().is_empty());
+
+    // Reset coex to balanced (modeling deferred pre-auth RTSP accept with a displaced peer) so
+    // on_pair_verify_ok's own wifi_priority false -> true edge is verified independently.
+    st.restore_bt_coex("test_reset");
+    assert!(!st.policy.is_wifi_priority());
 
     // After /pair-setup persists cid_b and Pair-Verify succeeds, on_pair_verify_ok binds
     // mac_b -> cid_b, cancels the RFCOMM hold, flips wifi_priority, and disconnects mac_b ACL.
@@ -580,6 +587,50 @@ fn direct_rtsp_unpaired_connect_cancels_hold_and_disconnects_acl_only_on_pair_ve
     assert!(st.is_bt_bootstrap_in_flight());
     rtsp_cb.on_pair_verify_ok(cid_b);
     assert!(st.bt_acl_disconnect_calls.lock().unwrap().is_empty());
+
+    stop.store(true, Ordering::SeqCst);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn bt_wifi_creds_target_mismatch_cancels_hold_and_skips_prewarm_while_target_proceeds() {
+    let mac_a = "02:AA:BB:CC:DD:01";
+    let mac_b = "02:AA:BB:CC:DD:02";
+    let (dir, st, stop) = make_test_state("bt-evt-mismatch");
+    let incoming_path = st.cfg.run_dir.join("carplay-incoming");
+
+    st.handle_continuity_command(ContinuityCommand::ConnectSession {
+        bt_mac: Some(mac_b.into()),
+    });
+
+    // Non-target unpaired Phone A finishing 0x5703 must immediately cancel its RFCOMM hold
+    // without touching carplay-incoming or polluting last_bt_peer_mac.
+    assert_eq!(
+        st.on_bt_wifi_credentials_sent(mac_a),
+        PostCredsHandoffOutcome::TargetMismatch
+    );
+    assert_eq!(st.bt_rfcomm_hold_cancel_count.load(Ordering::Relaxed), 1);
+    assert!(!incoming_path.exists());
+    assert!(st.last_bt_peer_mac.lock().unwrap().is_none());
+    assert!(!st.is_bt_bootstrap_in_flight());
+
+    // Target unpaired Phone B finishing 0x5703 keeps its hold open, touches carplay-incoming,
+    // and records last_bt_peer_mac for subsequent Pair-Verify association.
+    assert_eq!(
+        st.on_bt_wifi_credentials_sent(mac_b),
+        PostCredsHandoffOutcome::UnpairedHold
+    );
+    assert_eq!(st.bt_rfcomm_hold_cancel_count.load(Ordering::Relaxed), 1);
+    assert!(incoming_path.exists());
+    assert_eq!(
+        st.last_bt_peer_mac
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|(m, _)| m.as_str()),
+        Some(mac_b)
+    );
+    assert!(!st.is_bt_bootstrap_in_flight());
 
     stop.store(true, Ordering::SeqCst);
     let _ = std::fs::remove_dir_all(&dir);

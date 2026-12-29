@@ -31,18 +31,22 @@ enum StepAction {
 }
 
 /// Options configuring readiness gating and post-`WifiCredentialsSent` RFCOMM close behavior.
-pub struct RfcommSessionOptions<C> {
+pub struct RfcommSessionOptions<P, C> {
     pub audio_output_ready: Arc<AtomicBool>,
-    pub post_wifi_close_policy: PostWifiClosePolicy,
+    /// Evaluated synchronously on `Iap2Event::WifiCredentialsSent` (strictly after `on_event`
+    /// runs) so the close policy reflects the live handoff decision rather than a stale
+    /// worker-spawn snapshot.
+    pub resolve_post_wifi_policy: P,
     pub should_cancel_hold: C,
 }
 
-struct RfcommRunner<F, C> {
+struct RfcommRunner<F, P, C> {
     fd: RawFd,
     mfi: Arc<dyn MfiProvider>,
     stop: Arc<AtomicBool>,
     audio_output_ready: Arc<AtomicBool>,
     close_policy: PostWifiClosePolicy,
+    resolve_post_wifi_policy: P,
     should_cancel_hold: C,
     on_event: F,
     link: Iap2Link,
@@ -54,7 +58,9 @@ struct RfcommRunner<F, C> {
     wifi_sent_at: Option<Instant>,
 }
 
-impl<F: FnMut(Iap2Event), C: FnMut() -> bool> RfcommRunner<F, C> {
+impl<F: FnMut(Iap2Event), P: FnMut() -> PostWifiClosePolicy, C: FnMut() -> bool>
+    RfcommRunner<F, P, C>
+{
     fn make_outcome(&self, reason: RfcommCloseReason) -> RfcommSessionOutcome {
         RfcommSessionOutcome {
             close_reason: reason,
@@ -69,6 +75,20 @@ impl<F: FnMut(Iap2Event), C: FnMut() -> bool> RfcommRunner<F, C> {
         (self.make_outcome(RfcommCloseReason::Error), msg)
     }
 
+    fn post_creds_disconnect_reason(&mut self) -> RfcommCloseReason {
+        if self.wifi_sent_at.is_some()
+            && matches!(
+                self.close_policy,
+                PostWifiClosePolicy::HoldUntilPeerOrCancel { .. }
+            )
+            && (self.should_cancel_hold)()
+        {
+            RfcommCloseReason::Cancelled
+        } else {
+            RfcommCloseReason::PeerEof
+        }
+    }
+
     fn dispatch_csm(
         &mut self,
         replies: Vec<Vec<u8>>,
@@ -81,7 +101,8 @@ impl<F: FnMut(Iap2Event), C: FnMut() -> bool> RfcommRunner<F, C> {
             }
         }
         for ev in events {
-            if ev == Iap2Event::WifiCredentialsSent {
+            let is_wifi_sent = ev == Iap2Event::WifiCredentialsSent;
+            if is_wifi_sent {
                 self.wifi_sent_at.get_or_insert_with(Instant::now);
             }
             let fatal = matches!(
@@ -89,6 +110,9 @@ impl<F: FnMut(Iap2Event), C: FnMut() -> bool> RfcommRunner<F, C> {
                 Iap2Event::AuthFailed | Iap2Event::IdentificationRejected
             );
             (self.on_event)(ev);
+            if is_wifi_sent {
+                self.close_policy = (self.resolve_post_wifi_policy)();
+            }
             if fatal {
                 return Err(self.err_outcome("iAP2 auth/identification rejected by peer".into()));
             }
@@ -106,14 +130,25 @@ impl<F: FnMut(Iap2Event), C: FnMut() -> bool> RfcommRunner<F, C> {
             )
         };
         if n == 0 {
-            return Ok(StepAction::Close(RfcommCloseReason::PeerEof));
+            return Ok(StepAction::Close(self.post_creds_disconnect_reason()));
         }
         if n < 0 {
             let err = io::Error::last_os_error();
-            if err.kind() != io::ErrorKind::WouldBlock && err.kind() != io::ErrorKind::Interrupted {
-                return Err(self.err_outcome(format!("RFCOMM read: {err}")));
+            if err.kind() == io::ErrorKind::WouldBlock || err.kind() == io::ErrorKind::Interrupted {
+                return Ok(StepAction::Continue);
             }
-            return Ok(StepAction::Continue);
+            if self.wifi_sent_at.is_some()
+                && matches!(
+                    err.kind(),
+                    io::ErrorKind::ConnectionReset
+                        | io::ErrorKind::ConnectionAborted
+                        | io::ErrorKind::NotConnected
+                        | io::ErrorKind::BrokenPipe
+                )
+            {
+                return Ok(StepAction::Close(self.post_creds_disconnect_reason()));
+            }
+            return Err(self.err_outcome(format!("RFCOMM read: {err}")));
         }
 
         self.parser.push(&self.buf[..n as usize]);
@@ -249,7 +284,7 @@ impl<F: FnMut(Iap2Event), C: FnMut() -> bool> RfcommRunner<F, C> {
                 if (pfd.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL)) != 0
                     && (pfd.revents & libc::POLLIN) == 0
                 {
-                    close_reason = RfcommCloseReason::PeerEof;
+                    close_reason = self.post_creds_disconnect_reason();
                     break;
                 }
                 if (pfd.revents & libc::POLLIN) != 0
@@ -313,7 +348,7 @@ where
         stop,
         RfcommSessionOptions {
             audio_output_ready,
-            post_wifi_close_policy: PostWifiClosePolicy::FastClose,
+            resolve_post_wifi_policy: || PostWifiClosePolicy::FastClose,
             should_cancel_hold: || false,
         },
         on_event,
@@ -322,16 +357,17 @@ where
 
 /// Runs a complete Bluetooth RFCOMM iAP2 bootstrap session on `fd` (takes ownership and closes
 /// `fd` on return) with explicit readiness gating and post-`WifiCredentialsSent` close policy.
-pub fn run_rfcomm_session_with_options<F, C>(
+pub fn run_rfcomm_session_with_options<F, P, C>(
     fd: RawFd,
     cfg: Iap2SessionConfig,
     mfi: Arc<dyn MfiProvider>,
     stop: Arc<AtomicBool>,
-    opts: RfcommSessionOptions<C>,
+    opts: RfcommSessionOptions<P, C>,
     on_event: F,
 ) -> Result<RfcommSessionOutcome, (RfcommSessionOutcome, String)>
 where
     F: FnMut(Iap2Event),
+    P: FnMut() -> PostWifiClosePolicy,
     C: FnMut() -> bool,
 {
     let _guard = FdGuard(fd);
@@ -351,7 +387,8 @@ where
         mfi,
         stop,
         audio_output_ready: opts.audio_output_ready,
-        close_policy: opts.post_wifi_close_policy,
+        close_policy: PostWifiClosePolicy::FastClose,
+        resolve_post_wifi_policy: opts.resolve_post_wifi_policy,
         should_cancel_hold: opts.should_cancel_hold,
         on_event,
         link: Iap2Link::new(0x01),

@@ -13,7 +13,7 @@ use crate::rfcomm_runner::{
 };
 use std::os::unix::io::RawFd;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -61,27 +61,26 @@ fn run_rfcomm_worker(
     fd: RawFd,
     peer_mac: String,
     sess_cfg: Iap2SessionConfig,
-    is_hap_paired: bool,
     shared_t: Arc<BluezShared>,
     active_guard: ActiveRfcommGuard,
 ) {
     let _active_guard = active_guard;
-    let post_wifi_close_policy = if is_hap_paired {
-        PostWifiClosePolicy::FastClose
-    } else {
-        PostWifiClosePolicy::HoldUntilPeerOrCancel {
-            max_hold: UNPAIRED_RFCOMM_MAX_HOLD,
-        }
-    };
     let mut wifi_creds_sent = false;
     // Latched on the first `WifiCredentialsSent` strictly before `shared_t.emit(...)` so a
     // pre-credentials retry or delayed `Discoverable=true` edge cannot cancel `0x5703` at 0 ms,
-    // while any Wi-Fi arrival or control preemption during/after `WifiCredentialsSent` releases
-    // the unpaired hold within `<= 50 ms`.
+    // while synchronous `TargetMismatch` cancellation or Wi-Fi arrival / control preemption
+    // during/after `WifiCredentialsSent` releases the unpaired hold promptly.
     let hold_cancel_epoch = Arc::new(AtomicU32::new(
         shared_t.rfcomm_cancel_epoch.load(Ordering::Acquire),
     ));
     let hold_cancel_epoch_ev = Arc::clone(&hold_cancel_epoch);
+    // Resolved strictly on `WifiCredentialsSent` (immediately after `shared_t.emit(...)` updates
+    // `ConnectionPolicy`) so RFCOMM close policy and post-close sync ACL teardown stay 1:1 with
+    // `begin_post_creds_handoff` even if the peer paired over Wi-Fi mid-handshake.
+    let paired_handoff_at_creds = Arc::new(AtomicBool::new(false));
+    let paired_handoff_policy = Arc::clone(&paired_handoff_at_creds);
+    let shared_policy = Arc::clone(&shared_t);
+    let peer_mac_policy = peer_mac.clone();
     let shared_cancel = Arc::clone(&shared_t);
     let res = run_rfcomm_session_with_options(
         fd,
@@ -90,7 +89,21 @@ fn run_rfcomm_worker(
         Arc::clone(&shared_t.stop),
         RfcommSessionOptions {
             audio_output_ready: Arc::clone(&shared_t.cfg.audio_output_ready),
-            post_wifi_close_policy,
+            resolve_post_wifi_policy: move || {
+                let paired_now = shared_policy.cfg.policy.is_bootstrap_handoff_in_flight()
+                    || shared_policy
+                        .cfg
+                        .peer_cache
+                        .is_peer_hap_paired(&peer_mac_policy);
+                paired_handoff_policy.store(paired_now, Ordering::Release);
+                if paired_now {
+                    PostWifiClosePolicy::FastClose
+                } else {
+                    PostWifiClosePolicy::HoldUntilPeerOrCancel {
+                        max_hold: UNPAIRED_RFCOMM_MAX_HOLD,
+                    }
+                }
+            },
             should_cancel_hold: move || {
                 shared_cancel.rfcomm_cancel_epoch.load(Ordering::Acquire)
                     != hold_cancel_epoch.load(Ordering::Acquire)
@@ -131,7 +144,7 @@ fn run_rfcomm_worker(
     // First-time unpaired peers skip immediate ACL teardown here so iOS's "Use CarPlay?"
     // consent prompts complete without disconnection; Wi-Fi arrival handles ACL teardown.
     let disconnect = if wifi_creds_sent
-        && is_hap_paired
+        && paired_handoff_at_creds.load(Ordering::Acquire)
         && shared_t.cfg.disconnect_acl_on_bootstrap
         && !shared_t.stop.load(Ordering::Relaxed)
         && !shared_t.wifi_carplay_active.load(Ordering::Relaxed)
@@ -167,7 +180,6 @@ pub(super) fn spawn_rfcomm_worker(
 ) {
     let sess_cfg = build_iap2_session_config(shared);
     let peer_mac_post_spawn = peer_mac.clone();
-    let is_hap_paired = shared.cfg.peer_cache.is_peer_hap_paired(&peer_mac);
     let shared_t = Arc::clone(shared);
 
     // Spawn `cprx-iap2-bt` BEFORE `on_status(AclConnected)` and any persistent `bt-last.txt`
@@ -176,14 +188,7 @@ pub(super) fn spawn_rfcomm_worker(
     if let Err(e) = thread::Builder::new()
         .name("cprx-iap2-bt".into())
         .spawn(move || {
-            run_rfcomm_worker(
-                fd,
-                peer_mac,
-                sess_cfg,
-                is_hap_paired,
-                shared_t,
-                active_guard,
-            );
+            run_rfcomm_worker(fd, peer_mac, sess_cfg, shared_t, active_guard);
         })
     {
         // SAFETY: `fd` is an open, exclusively owned RFCOMM descriptor that was not transferred

@@ -529,7 +529,9 @@ fn drive_unpaired_hold_case(mode: UnpairedHoldExitMode) -> (RfcommSessionOutcome
         Arc::new(AtomicBool::new(false)),
         RfcommSessionOptions {
             audio_output_ready: Arc::new(AtomicBool::new(true)),
-            post_wifi_close_policy: PostWifiClosePolicy::HoldUntilPeerOrCancel { max_hold },
+            resolve_post_wifi_policy: move || PostWifiClosePolicy::HoldUntilPeerOrCancel {
+                max_hold,
+            },
             should_cancel_hold: move || cancel_runner.load(Ordering::Acquire),
         },
         |ev| {
@@ -634,4 +636,68 @@ fn unpaired_hold_stays_open_past_fast_close_and_exits_on_cancel_peer_eof_or_time
         "expected bounded 120 ms timeout without extension, got {} ms",
         timed_out.elapsed_ms
     );
+}
+
+#[test]
+fn post_creds_peer_drop_after_cancel_reports_cancelled_without_error() {
+    let (worker_sock, mut peer_sock) = UnixStream::pair().unwrap();
+    peer_sock
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+    peer_sock
+        .set_write_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+    let cancel = Arc::new(AtomicBool::new(false));
+    let cancel_peer = Arc::clone(&cancel);
+    let cancel_runner = Arc::clone(&cancel);
+
+    let peer_handle = thread::spawn(move || {
+        let mut parser = LinkStreamParser::default();
+        let (mut peer_seq, last_acc_seq) = peer_handshake_open(&mut peer_sock, &mut parser);
+        peer_send_csm(
+            &mut peer_sock,
+            &mut peer_seq,
+            last_acc_seq,
+            CsmMessage::new(MSG_REQUEST_WIFI_CONFIG).encode(),
+        );
+        let mut wifi_seq = None;
+        for _ in 0..4 {
+            if let ParsedLinkItem::Packet(p) = read_next_link_item(&mut peer_sock, &mut parser)
+                && !p.payload.is_empty()
+            {
+                wifi_seq = Some(p.seq);
+                break;
+            }
+        }
+        let ack = LinkPacket {
+            control: CTRL_ACK,
+            seq: peer_seq,
+            ack: wifi_seq.expect("expected 0x5703 packet"),
+            session_id: 0,
+            payload: Vec::new(),
+        };
+        peer_sock.write_all(&ack.encode()).unwrap();
+        // Cancel and immediately drop the socket (modeling MGMT_OP_DISCONNECT racing the 50 ms poll).
+        cancel_peer.store(true, Ordering::Release);
+        drop(peer_sock);
+    });
+
+    let mfi: Arc<dyn MfiProvider> = Arc::new(MockMfiProvider::new(vec![0x30; 64], vec![0xAA; 64]));
+    let outcome = run_rfcomm_session_with_options(
+        worker_sock.into_raw_fd(),
+        make_test_cfg(false),
+        mfi,
+        Arc::new(AtomicBool::new(false)),
+        RfcommSessionOptions {
+            audio_output_ready: Arc::new(AtomicBool::new(true)),
+            resolve_post_wifi_policy: || PostWifiClosePolicy::HoldUntilPeerOrCancel {
+                max_hold: UNPAIRED_RFCOMM_MAX_HOLD,
+            },
+            should_cancel_hold: move || cancel_runner.load(Ordering::Acquire),
+        },
+        |_| {},
+    )
+    .expect("post-creds socket tear-down after cancel must not return Err");
+    peer_handle.join().unwrap();
+    assert_eq!(outcome.close_reason, RfcommCloseReason::Cancelled);
 }

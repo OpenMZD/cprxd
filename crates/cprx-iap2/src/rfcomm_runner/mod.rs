@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Blocking poll-driven iAP2 RFCOMM session runner (zero busy-spin).
 
+#[cfg(test)]
+mod causal_ack_tests;
 mod session;
 #[cfg(test)]
 mod tests;

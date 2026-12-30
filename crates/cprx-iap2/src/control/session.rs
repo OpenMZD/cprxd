@@ -16,7 +16,7 @@ use super::{
     MSG_STOP_LOCATION, MSG_STOP_ROUTE_GUIDANCE, MSG_WIFI_CONFIG_INFO, ROUTE_GUIDANCE_COMPONENT_ID,
 };
 use cprx_mfi::MfiProvider;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 /// Stateful iAP2 Control Session handler for both BT bootstrap and Wi-Fi CarPlay sessions.
 pub struct Iap2ControlSession {
@@ -103,22 +103,38 @@ impl Iap2ControlSession {
         (out, events)
     }
 
-    /// Processes an incoming Control Session payload assuming audio output is ready (`0 ms` fast path).
+    /// Processes an incoming Control Session payload assuming audio output is ready (`0 ms` fast path)
+    /// and no previous `0x5703` frame is unacknowledged in flight at the iAP2 link layer.
     pub fn handle_message(
         &mut self,
         csm_bytes: &[u8],
         mfi: &dyn MfiProvider,
     ) -> Result<(Vec<Vec<u8>>, Vec<Iap2Event>), String> {
-        self.handle_message_with_readiness(csm_bytes, mfi, true, Instant::now())
+        self.handle_message_with_link_state(csm_bytes, mfi, true, false, 0, Instant::now())
     }
 
     /// Processes an incoming Control Session payload with explicit host `audio_output_ready`
-    /// state and monotonic clock `now`, returning `(outbound_csm_frames, events)`.
+    /// state and monotonic clock `now`, assuming no prior `0x5703` frame is unacknowledged.
     pub fn handle_message_with_readiness(
         &mut self,
         csm_bytes: &[u8],
         mfi: &dyn MfiProvider,
         audio_output_ready: bool,
+        now: Instant,
+    ) -> Result<(Vec<Vec<u8>>, Vec<Iap2Event>), String> {
+        self.handle_message_with_link_state(csm_bytes, mfi, audio_output_ready, false, 0, now)
+    }
+
+    /// Processes an incoming Control Session payload with explicit host `audio_output_ready`
+    /// state, causal iAP2 link-layer ACK state (`wifi_creds_in_flight`, `link_unacked_count`),
+    /// and monotonic clock `now`, returning `(outbound_csm_frames, events)`.
+    pub fn handle_message_with_link_state(
+        &mut self,
+        csm_bytes: &[u8],
+        mfi: &dyn MfiProvider,
+        audio_output_ready: bool,
+        wifi_creds_in_flight: bool,
+        link_unacked_count: usize,
         now: Instant,
     ) -> Result<(Vec<Vec<u8>>, Vec<Iap2Event>), String> {
         let msg = CsmMessage::decode(csm_bytes).ok_or_else(|| "malformed iAP2 CSM".to_string())?;
@@ -150,7 +166,14 @@ impl Iap2ControlSession {
             }
             MSG_IDENTIFICATION_REJECTED => events.push(Iap2Event::IdentificationRejected),
             MSG_REQUEST_WIFI_CONFIG => {
-                self.handle_request_wifi_config(audio_output_ready, now, &mut out, &mut events);
+                self.handle_request_wifi_config(
+                    audio_output_ready,
+                    wifi_creds_in_flight,
+                    link_unacked_count,
+                    now,
+                    &mut out,
+                    &mut events,
+                );
             }
             MSG_START_LOCATION => events.push(parse_start_location(&msg)),
             MSG_STOP_LOCATION => events.push(Iap2Event::LocationControl {
@@ -200,16 +223,26 @@ impl Iap2ControlSession {
     fn handle_request_wifi_config(
         &mut self,
         audio_output_ready: bool,
+        wifi_creds_in_flight: bool,
+        link_unacked_count: usize,
         now: Instant,
         out: &mut Vec<Vec<u8>>,
         events: &mut Vec<Iap2Event>,
     ) {
-        // Debounce duplicate 0x5702 requests within 5 s so we never send a second 0x5703
-        // mid-scan (which triggers iOS WiFiDeviceAbortScan / -3925 AssociationFailure).
-        let recently_sent = self
-            .last_wifi_creds_sent
-            .is_some_and(|t| now.saturating_duration_since(t) < Duration::from_secs(5));
-        if recently_sent {
+        // Suppress back-to-back duplicate 0x5702 bursts strictly while our previous 0x5703 link
+        // frame is still unacknowledged in flight (`ack < wifi_creds_tx_seq`). Once the peer
+        // explicitly link-ACKs 0x5703, any subsequent 0x5702 (for example after user consent on
+        // first-time setup) is causally post-delivery and answered immediately with zero debounce.
+        if wifi_creds_in_flight {
+            let elapsed_ms = self.last_wifi_creds_sent.map_or(0, |last| {
+                now.saturating_duration_since(last)
+                    .as_millis()
+                    .min(u128::from(u64::MAX)) as u64
+            });
+            events.push(Iap2Event::WifiConfigRequestSuppressedInFlight {
+                elapsed_ms,
+                unacked_count: link_unacked_count,
+            });
             return;
         }
         if audio_output_ready

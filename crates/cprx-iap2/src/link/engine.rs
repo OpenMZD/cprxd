@@ -64,6 +64,16 @@ impl Iap2Link {
         self.unacked.len()
     }
 
+    /// Sequence number of the most recently transmitted link packet.
+    pub fn last_tx_seq(&self) -> u8 {
+        self.tx_seq
+    }
+
+    /// Returns `true` iff outbound link sequence `seq` is still unacknowledged in flight.
+    pub fn is_seq_unacked(&self, seq: u8) -> bool {
+        self.unacked.iter().any(|tx| tx.seq == seq)
+    }
+
     /// Negotiated maximum number of unacknowledged outbound link packets.
     pub fn max_outstanding(&self) -> u8 {
         self.max_outstanding

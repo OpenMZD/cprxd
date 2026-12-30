@@ -15,11 +15,11 @@ use cprx_rtsp::bplist::Plist;
 use cprx_rtsp::info::{AccessoryInfoConfig, InitialMainAudioPolicy};
 use cprx_rtsp::rtsp_wire::{RtspConn, RtspResponse};
 use cprx_rtsp::server::{
-    ActiveSessionControl, AudioReadyWireAction, AudioStreamPorts, AudioStreamSetup, RtspCallbacks,
-    ScreenStreamSetup, WireModesState, spawn_rtsp_server,
+    ActiveSessionControl, AudioReadyWireAction, AudioStreamPorts, AudioStreamSetup,
+    DisableBluetoothAction, RtspCallbacks, ScreenStreamSetup, WireModesState, spawn_rtsp_server,
 };
 use std::io;
-use std::net::{TcpStream, UdpSocket};
+use std::net::{IpAddr, TcpStream, UdpSocket};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -54,13 +54,14 @@ impl RtspCallbacks for AudioReadyAwareCallbacks {
     }
     fn on_session_live(
         &self,
+        session_id: u64,
         device_name: Option<String>,
         tx: cprx_rtsp::events::ReverseEventSender,
     ) {
-        self.inner.on_session_live(device_name, tx);
+        self.inner.on_session_live(session_id, device_name, tx);
     }
-    fn on_session_ended(&self, reason: &str) {
-        self.inner.on_session_ended(reason);
+    fn on_session_ended(&self, session_id: u64, reason: &str) {
+        self.inner.on_session_ended(session_id, reason);
     }
     fn on_setup_screen(&self, setup: ScreenStreamSetup) -> io::Result<u16> {
         self.inner.on_setup_screen(setup)
@@ -92,8 +93,15 @@ impl RtspCallbacks for AudioReadyAwareCallbacks {
     fn on_hid_set_input_mode(&self, uuid: &str, mode: u8) {
         self.inner.on_hid_set_input_mode(uuid, mode);
     }
-    fn on_disable_bluetooth(&self, device_id: &str) {
-        self.inner.on_disable_bluetooth(device_id);
+    fn on_disable_bluetooth(
+        &self,
+        session_id: u64,
+        controller_id: Option<&str>,
+        peer_ip: IpAddr,
+        device_id: &str,
+    ) -> DisableBluetoothAction {
+        self.inner
+            .on_disable_bluetooth(session_id, controller_id, peer_ip, device_id)
     }
     fn on_wifi_iap2_event(&self, event: Iap2Event) {
         self.inner.on_wifi_iap2_event(event);

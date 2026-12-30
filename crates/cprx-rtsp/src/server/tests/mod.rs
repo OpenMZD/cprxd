@@ -5,12 +5,15 @@ mod main_audio_hold;
 mod modes_and_phase;
 mod setup_and_command;
 
-use super::callbacks::{AudioStreamPorts, AudioStreamSetup, RtspCallbacks, ScreenStreamSetup};
+use super::callbacks::{
+    AudioStreamPorts, AudioStreamSetup, DisableBluetoothAction, RtspCallbacks, ScreenStreamSetup,
+};
 use super::modes::WireModesState;
 use crate::events::ReverseEventSender;
 use crate::info::AccessoryInfoConfig;
 use cprx_iap2::control::{Iap2Event, Iap2SessionConfig};
 use std::io;
+use std::net::IpAddr;
 use std::sync::Mutex;
 
 pub(super) struct MockRtspCallbacks {
@@ -54,8 +57,14 @@ impl RtspCallbacks for MockRtspCallbacks {
     }
     fn on_pair_verify_failed(&self, _reason: &str) {}
     fn on_rtsp_setup_start(&self, _device_name: Option<&str>) {}
-    fn on_session_live(&self, _device_name: Option<String>, _tx: ReverseEventSender) {}
-    fn on_session_ended(&self, _reason: &str) {}
+    fn on_session_live(
+        &self,
+        _session_id: u64,
+        _device_name: Option<String>,
+        _tx: ReverseEventSender,
+    ) {
+    }
+    fn on_session_ended(&self, _session_id: u64, _reason: &str) {}
     fn on_setup_screen(&self, setup: ScreenStreamSetup) -> io::Result<u16> {
         if self.fail_setup {
             return Err(io::Error::other("vpu busy"));
@@ -87,7 +96,15 @@ impl RtspCallbacks for MockRtspCallbacks {
     }
     fn on_oem_return_icon(&self, _m: &WireModesState) {}
     fn on_hid_set_input_mode(&self, _uuid: &str, _mode: u8) {}
-    fn on_disable_bluetooth(&self, _id: &str) {}
+    fn on_disable_bluetooth(
+        &self,
+        _session_id: u64,
+        _controller_id: Option<&str>,
+        _peer_ip: IpAddr,
+        _id: &str,
+    ) -> DisableBluetoothAction {
+        DisableBluetoothAction::Continue
+    }
     fn on_wifi_iap2_event(&self, _ev: Iap2Event) {}
     fn on_log_info(&self, msg: &str) {
         self.infos.lock().unwrap().push(msg.to_string());

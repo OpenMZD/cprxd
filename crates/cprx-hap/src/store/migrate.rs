@@ -3,7 +3,9 @@
 //! (`bt-controller-map.txt`, `bt-last.txt`, `bt-rfcomm-channels.txt`) into unified `PairingStore`.
 
 use super::format::normalize_bt_mac;
-use super::{MAX_RFCOMM_CHANNEL, MIN_RFCOMM_CHANNEL, PairingStore, StoreFormat};
+use super::{
+    BindControllerMacOutcome, MAX_RFCOMM_CHANNEL, MIN_RFCOMM_CHANNEL, PairingStore, StoreFormat,
+};
 use std::fs::{self, OpenOptions};
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
@@ -123,9 +125,8 @@ impl PairingStore {
                     else {
                         continue;
                     };
-                    if self.controller_for_mac(mac).is_none()
-                        && self.mac_for_controller(cid).is_none()
-                        && self.associate_controller_mac_in_mem(mac, cid)
+                    if self.bind_unmapped_controller_mac_in_mem(mac, cid)
+                        == BindControllerMacOutcome::Bound
                     {
                         report.imported_controller_mappings += 1;
                     }

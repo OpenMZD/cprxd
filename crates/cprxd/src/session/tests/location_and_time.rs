@@ -48,7 +48,7 @@ fn phone_time_tracks_sources_independently_replays_when_live_and_invalidates_on_
     };
 
     // 1) Teardown with no prior time observations emits NO spurious valid=false TimeObservation
-    rtsp_cb.on_session_ended("idle_test");
+    rtsp_cb.on_session_ended(1, "idle_test");
     let idle_evs = st.continuity_out.drain_all();
     assert!(
         !idle_evs
@@ -125,7 +125,7 @@ fn phone_time_tracks_sources_independently_replays_when_live_and_invalidates_on_
     assert_eq!(init2[2], iap2_sample.to_event());
 
     // 5) Session teardown emits valid=false BEFORE SessionState(false) and clears cache
-    rtsp_cb.on_session_ended("teardown");
+    rtsp_cb.on_session_ended(1, "teardown");
     let end_evs = st.continuity_out.drain_all();
     let inv_pos = end_evs
         .iter()
@@ -301,7 +301,7 @@ fn gps_sock_and_send_location_end_to_end_normalizes_filters_rate_limits_and_repl
     );
 
     // 6) Session teardown clears location_active and broadcasts LocationControl(false)
-    rtsp_cb.on_session_ended("test_teardown");
+    rtsp_cb.on_session_ended(1, "test_teardown");
     assert!(!st.location.is_active());
     let collected = read_until_contains(
         &mut ctrl_client,

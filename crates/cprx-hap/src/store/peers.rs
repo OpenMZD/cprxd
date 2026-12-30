@@ -9,12 +9,53 @@ use super::{
 use crate::HapError;
 use serde::{Deserialize, Serialize};
 
+fn is_false(v: &bool) -> bool {
+    !*v
+}
+
+/// Cryptographically or protocol-authoritative provenance for a `controller_id <-> bt_mac`
+/// binding (never constructed from ambient Bluetooth recency heuristics).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AuthoritativeBtProof {
+    /// Peer's own `POST /command disableBluetooth { deviceID: "<bt_mac>" }` inside an active
+    /// HAP-encrypted RTSP session authenticated as `controller_id`.
+    VerifiedSessionDisableBluetooth,
+}
+
+/// Outcome of [`PairingStore::bind_unmapped_controller_mac`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BindControllerMacOutcome {
+    /// New unverified `bt_mac <-> controller_id` mapping was written and persisted.
+    Bound,
+    /// Mapping already existed with the exact same `(bt_mac, controller_id)` pair.
+    Unchanged,
+    /// Refused without mutating the store because either `bt_mac` or `controller_id` is already
+    /// bound to a different peer.
+    Conflict {
+        existing_controller_for_mac: bool,
+        existing_mac_for_controller: bool,
+    },
+    /// Rejected because `bt_mac` is malformed, `controller_id` is invalid, or `controller_id` is
+    /// not currently paired in the store.
+    Invalid,
+}
+
+/// Outcome of [`PairingStore::reconcile_authoritative_controller_mac`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ReconcileControllerMacOutcome {
+    pub changed: bool,
+    pub healed_prev_mac_for_controller: Option<String>,
+    pub displaced_controller_from_mac: Option<String>,
+}
+
 /// Unified per-peer Bluetooth metadata persisted atomically alongside HAP pairings.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BtPeerRecord {
     pub bt_mac: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub controller_id: Option<String>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub bt_mac_verified: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rfcomm_channel: Option<u8>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -57,6 +98,37 @@ impl PairingStore {
             .map(|p| p.bt_mac.as_str())
     }
 
+    pub fn is_controller_mac_verified(&self, controller_id: &str) -> bool {
+        self.bt_peers.iter().any(|p| {
+            p.bt_mac_verified
+                && p.controller_id
+                    .as_deref()
+                    .is_some_and(|cid| cid.eq_ignore_ascii_case(controller_id))
+        })
+    }
+
+    pub(super) fn clear_peer_controller_binding(&mut self, id: &str) {
+        for peer in &mut self.bt_peers {
+            if peer
+                .controller_id
+                .as_deref()
+                .is_some_and(|cid| cid.eq_ignore_ascii_case(id))
+            {
+                peer.controller_id = None;
+                peer.bt_mac_verified = false;
+            }
+        }
+        self.prune_empty_peers();
+    }
+
+    pub(super) fn clear_all_peer_controller_bindings(&mut self) {
+        for peer in &mut self.bt_peers {
+            peer.controller_id = None;
+            peer.bt_mac_verified = false;
+        }
+        self.prune_empty_peers();
+    }
+
     pub(super) fn next_last_used_seq(&self) -> u64 {
         self.bt_peers
             .iter()
@@ -90,6 +162,7 @@ impl PairingStore {
         self.bt_peers.push(BtPeerRecord {
             bt_mac: norm_mac.to_string(),
             controller_id: None,
+            bt_mac_verified: false,
             rfcomm_channel: None,
             last_used_seq: None,
         });
@@ -109,41 +182,34 @@ impl PairingStore {
         self.bt_peers.sort_by(|a, b| a.bt_mac.cmp(&b.bt_mac));
     }
 
-    pub(super) fn associate_controller_mac_in_mem(
+    pub(super) fn bind_unmapped_controller_mac_in_mem(
         &mut self,
         bt_mac: &str,
         controller_id: &str,
-    ) -> bool {
+    ) -> BindControllerMacOutcome {
         let Some(norm_mac) = normalize_bt_mac(bt_mac) else {
-            return false;
+            return BindControllerMacOutcome::Invalid;
         };
         let cid = controller_id.trim();
-        if !is_valid_controller_id(cid) {
-            return false;
+        if !is_valid_controller_id(cid) || self.find_controller(cid).is_none() {
+            return BindControllerMacOutcome::Invalid;
         }
-        if self.bt_peers.iter().any(|p| {
-            p.bt_mac == norm_mac
-                && p.controller_id
-                    .as_deref()
-                    .is_some_and(|existing| existing.eq_ignore_ascii_case(cid))
-        }) {
-            return false;
+        let existing_cid_for_mac = self.controller_for_mac(&norm_mac);
+        if existing_cid_for_mac.is_some_and(|existing| existing.eq_ignore_ascii_case(cid)) {
+            return BindControllerMacOutcome::Unchanged;
         }
-        // Enforce 1:1 `bt_mac <-> controller_id` uniqueness across peers.
-        for peer in &mut self.bt_peers {
-            if peer.bt_mac != norm_mac
-                && peer
-                    .controller_id
-                    .as_deref()
-                    .is_some_and(|existing| existing.eq_ignore_ascii_case(cid))
-            {
-                peer.controller_id = None;
-            }
+        let existing_mac_for_cid = self.mac_for_controller(cid);
+        if existing_cid_for_mac.is_some() || existing_mac_for_cid.is_some() {
+            return BindControllerMacOutcome::Conflict {
+                existing_controller_for_mac: existing_cid_for_mac.is_some(),
+                existing_mac_for_controller: existing_mac_for_cid.is_some(),
+            };
         }
         let slot = self.ensure_peer_slot(&norm_mac);
         slot.controller_id = Some(cid.to_string());
+        slot.bt_mac_verified = false;
         self.prune_empty_peers();
-        true
+        BindControllerMacOutcome::Bound
     }
 
     pub(super) fn set_rfcomm_channel_in_mem(&mut self, bt_mac: &str, channel: u8) -> bool {
@@ -259,18 +325,90 @@ impl PairingStore {
         Ok(true)
     }
 
-    /// Associates a paired Bluetooth MAC with its HAP controller ID (1:1 uniqueness).
-    /// Skips touching disk completely (returning `Ok(false)`) when already identical.
-    pub fn associate_controller_mac(
+    /// Binds a paired `controller_id` to `bt_mac` ONLY when neither side already has a different
+    /// mapping (strict 1:1 non-overwriting bind). Never steals or overwrites an existing mapping.
+    pub fn bind_unmapped_controller_mac(
         &mut self,
         bt_mac: &str,
         controller_id: &str,
-    ) -> Result<bool, HapError> {
-        if !self.associate_controller_mac_in_mem(bt_mac, controller_id) {
-            return Ok(false);
+    ) -> Result<BindControllerMacOutcome, HapError> {
+        let outcome = self.bind_unmapped_controller_mac_in_mem(bt_mac, controller_id);
+        if outcome != BindControllerMacOutcome::Bound {
+            return Ok(outcome);
         }
         self.format = StoreFormat::Json;
         self.save_and_finalize()?;
-        Ok(true)
+        Ok(outcome)
+    }
+
+    /// Authoritatively reconciles `bt_mac <-> controller_id` using cryptographic/protocol proof
+    /// (such as `POST /command disableBluetooth { deviceID }` inside an active HAP-encrypted
+    /// session), maintaining strict 1:1 bijection, marking `bt_mac_verified = true`, and
+    /// automatically self-healing any previously misattributed mapping.
+    ///
+    /// Skips touching disk completely (`changed = false`) when already identically verified.
+    pub fn reconcile_authoritative_controller_mac(
+        &mut self,
+        bt_mac: &str,
+        controller_id: &str,
+        _proof: AuthoritativeBtProof,
+    ) -> Result<ReconcileControllerMacOutcome, HapError> {
+        let Some(norm_mac) = normalize_bt_mac(bt_mac) else {
+            return Ok(ReconcileControllerMacOutcome::default());
+        };
+        let cid = controller_id.trim();
+        if !is_valid_controller_id(cid) || self.find_controller(cid).is_none() {
+            return Ok(ReconcileControllerMacOutcome::default());
+        }
+        let already_verified = self.bt_peers.iter().any(|p| {
+            p.bt_mac == norm_mac
+                && p.bt_mac_verified
+                && p.controller_id
+                    .as_deref()
+                    .is_some_and(|existing| existing.eq_ignore_ascii_case(cid))
+        }) && !self.bt_peers.iter().any(|p| {
+            p.bt_mac != norm_mac
+                && p.controller_id
+                    .as_deref()
+                    .is_some_and(|existing| existing.eq_ignore_ascii_case(cid))
+        });
+        if already_verified {
+            return Ok(ReconcileControllerMacOutcome::default());
+        }
+
+        let mut healed_prev_mac_for_controller = None;
+        for peer in &mut self.bt_peers {
+            if peer.bt_mac != norm_mac
+                && peer
+                    .controller_id
+                    .as_deref()
+                    .is_some_and(|existing| existing.eq_ignore_ascii_case(cid))
+            {
+                if healed_prev_mac_for_controller.is_none() {
+                    healed_prev_mac_for_controller = Some(peer.bt_mac.clone());
+                }
+                peer.controller_id = None;
+                peer.bt_mac_verified = false;
+            }
+        }
+        let displaced_controller_from_mac = self
+            .bt_peers
+            .iter()
+            .find(|p| p.bt_mac == norm_mac)
+            .and_then(|p| p.controller_id.as_deref())
+            .filter(|existing| !existing.eq_ignore_ascii_case(cid))
+            .map(ToOwned::to_owned);
+
+        let slot = self.ensure_peer_slot(&norm_mac);
+        slot.controller_id = Some(cid.to_string());
+        slot.bt_mac_verified = true;
+        self.prune_empty_peers();
+        self.format = StoreFormat::Json;
+        self.save_and_finalize()?;
+        Ok(ReconcileControllerMacOutcome {
+            changed: true,
+            healed_prev_mac_for_controller,
+            displaced_controller_from_mac,
+        })
     }
 }

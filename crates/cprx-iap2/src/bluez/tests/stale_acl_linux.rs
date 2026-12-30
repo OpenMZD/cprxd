@@ -215,6 +215,7 @@ fn unpaired_rfcomm_hold_timeout_executes_sync_acl_disconnect_and_defers_retry() 
     dbus_impl::spawn_rfcomm_worker_with_hold(
         worker_sock.into_raw_fd(),
         peer_mac.to_string(),
+        dbus_impl::RfcommConnectionSource::Client,
         false,
         &shared,
         active_guard,
@@ -270,6 +271,7 @@ fn unpaired_rfcomm_peer_eof_skips_sync_acl_disconnect() {
     dbus_impl::spawn_rfcomm_worker_with_hold(
         worker_sock.into_raw_fd(),
         peer_mac.to_string(),
+        dbus_impl::RfcommConnectionSource::Server,
         false,
         &shared,
         active_guard,

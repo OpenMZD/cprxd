@@ -8,7 +8,7 @@ use crate::session::{DaemonRtspCallbacks, SharedRuntimeState};
 use cprx_hap::store::PairingStore;
 use cprx_rtsp::carplay_ctrl::CarPlayCtrlInviter;
 use cprx_rtsp::mdns::CarPlayCtrlPeer;
-use cprx_rtsp::server::RtspCallbacks;
+use cprx_rtsp::server::{DisableBluetoothAction, RtspCallbacks};
 use std::io::{Read, Write};
 use std::net::{IpAddr, Ipv4Addr, TcpListener, TcpStream};
 use std::sync::Arc;
@@ -285,10 +285,20 @@ fn assert_pair_verify_mapping_and_multi_phone_forget(
     let rtsp_cb = DaemonRtspCallbacks {
         state: Arc::clone(st),
     };
-    st.record_bt_peer_mac(mac_a);
-    rtsp_cb.on_pair_verify_ok(cid_a);
-    st.record_bt_peer_mac(mac_b);
-    rtsp_cb.on_pair_verify_ok(cid_b);
+    let ip_a: IpAddr = "198.51.100.10".parse().unwrap();
+    let ip_b: IpAddr = "198.51.100.20".parse().unwrap();
+    rtsp_cb.on_verified_session_peer(1, cid_a, ip_a);
+    rtsp_cb.on_pair_verify_ok(1, cid_a, ip_a);
+    assert_eq!(
+        rtsp_cb.on_disable_bluetooth(1, Some(cid_a), ip_a, mac_a),
+        DisableBluetoothAction::Continue
+    );
+    rtsp_cb.on_verified_session_peer(2, cid_b, ip_b);
+    rtsp_cb.on_pair_verify_ok(2, cid_b, ip_b);
+    assert_eq!(
+        rtsp_cb.on_disable_bluetooth(2, Some(cid_b), ip_b, mac_b),
+        DisableBluetoothAction::Continue
+    );
     assert!(
         !homekit_path
             .parent()
@@ -302,8 +312,8 @@ fn assert_pair_verify_mapping_and_multi_phone_forget(
 
     // Direct Wi-Fi reconnect from Phone A without fresh BT ACL must NOT overwrite Phone B's mapping!
     st.store.lock().unwrap().set_last_bt_mac(mac_b).unwrap();
-    *st.last_bt_peer_mac.lock().unwrap() = None;
-    rtsp_cb.on_pair_verify_ok(cid_a);
+    rtsp_cb.on_verified_session_peer(3, cid_a, ip_a);
+    rtsp_cb.on_pair_verify_ok(3, cid_a, ip_a);
     let reloaded_2 = PairingStore::load_existing(homekit_path).unwrap();
     assert_eq!(reloaded_2.controller_for_mac(mac_a), Some(cid_a));
     assert_eq!(reloaded_2.controller_for_mac(mac_b), Some(cid_b));
@@ -394,13 +404,17 @@ fn forget_device_prunes_hap_controller_via_unified_store_and_single_controller_f
     );
 
     // ClearPairings wipes controllers, BT peer mappings, and last_bt_mac atomically.
+    let ip_a: IpAddr = "198.51.100.10".parse().unwrap();
     st.store
         .lock()
         .unwrap()
         .upsert_controller(cid_a.into(), pk_a_saved)
         .unwrap();
-    st.record_bt_peer_mac(mac_a);
-    rtsp_cb.on_pair_verify_ok(cid_a);
+    rtsp_cb.on_verified_session_peer(4, cid_a, ip_a);
+    assert_eq!(
+        rtsp_cb.on_disable_bluetooth(4, Some(cid_a), ip_a, mac_a),
+        DisableBluetoothAction::Continue
+    );
     st.handle_continuity_command(ContinuityCommand::ClearPairings);
     assert_eq!(st.lookup_controller_for_mac(mac_a), None);
     assert_eq!(st.lookup_mac_for_controller(cid_a), None);
@@ -448,9 +462,16 @@ fn unified_store_migrates_legacy_files_serves_lookups_in_memory_and_syncs_mutati
     assert_eq!(st.lookup_controller_for_mac(mac_b), None);
     std::fs::write(&homekit_path, &backup).unwrap();
 
-    // 2) associate_verified_controller updates BOTH in-memory store and disk atomically.
-    st.record_bt_peer_mac(mac_b);
-    st.associate_verified_controller(cid_b);
+    // 2) Authoritative disableBluetooth updates BOTH in-memory store and disk atomically.
+    let ip_b: IpAddr = "198.51.100.20".parse().unwrap();
+    let rtsp_cb = DaemonRtspCallbacks {
+        state: Arc::clone(&st),
+    };
+    rtsp_cb.on_verified_session_peer(1, cid_b, ip_b);
+    assert_eq!(
+        rtsp_cb.on_disable_bluetooth(1, Some(cid_b), ip_b, mac_b),
+        DisableBluetoothAction::Continue
+    );
     assert_eq!(st.lookup_controller_for_mac(mac_a).as_deref(), Some(cid_a));
     assert_eq!(st.lookup_controller_for_mac(mac_b).as_deref(), Some(cid_b));
     let persisted = PairingStore::load_existing(&homekit_path).unwrap();

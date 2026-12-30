@@ -15,8 +15,8 @@ fn forget_other_phone_preserves_primary_last_bt_mac_and_peer_cache_uses_atomic_w
         let mut s = st.store.lock().unwrap();
         s.upsert_controller(cid_a.into(), [0x11; 32]).unwrap();
         s.upsert_controller(cid_b.into(), [0x22; 32]).unwrap();
-        s.associate_controller_mac(mac_a, cid_a).unwrap();
-        s.associate_controller_mac(mac_b, cid_b).unwrap();
+        s.bind_unmapped_controller_mac(mac_a, cid_a).unwrap();
+        s.bind_unmapped_controller_mac(mac_b, cid_b).unwrap();
         s.set_rfcomm_channel(mac_a, 1).unwrap();
         s.set_rfcomm_channel(mac_b, 5).unwrap();
         s.set_last_bt_mac(mac_a).unwrap();
@@ -158,9 +158,9 @@ fn disconnect_session_targeting_other_phone_never_fuses_active_session_identity(
         let mut s = st.store.lock().unwrap();
         s.upsert_controller(cid_a.into(), [0x11; 32]).unwrap();
         s.upsert_controller(cid_b.into(), [0x22; 32]).unwrap();
-        s.associate_controller_mac(mac_a, cid_a).unwrap();
+        s.bind_unmapped_controller_mac(mac_a, cid_a).unwrap();
     }
-    st.record_active_session_peer(cid_a, ip_a);
+    st.record_verified_session_peer(1, cid_a, ip_a);
 
     // DisconnectSession targeting unmapped MAC_B while Phone A is active must NOT blend
     // CID_A / IP_A onto MAC_B's SuppressedPeer entry.
@@ -194,9 +194,9 @@ fn disconnect_session_targeting_other_phone_never_fuses_active_session_identity(
     st.store
         .lock()
         .unwrap()
-        .associate_controller_mac(mac_b, cid_b)
+        .bind_unmapped_controller_mac(mac_b, cid_b)
         .unwrap();
-    st.record_active_session_peer(cid_a, ip_a);
+    st.record_verified_session_peer(2, cid_a, ip_a);
     st.handle_continuity_command(ContinuityCommand::DisconnectSession {
         clear_bt_last: false,
         bt_mac: Some(mac_b.into()),
@@ -245,21 +245,20 @@ fn forget_device_on_readonly_store_preserves_outcome_suppression_and_cache_inval
         s.upsert_controller(cid_a.into(), [0x11; 32]).unwrap();
         s.upsert_controller(cid_b.into(), [0x22; 32]).unwrap();
         s.upsert_controller(cid_c.into(), [0x33; 32]).unwrap();
-        s.associate_controller_mac(mac_a, cid_a).unwrap();
-        s.associate_controller_mac(mac_b, cid_b).unwrap();
-        s.associate_controller_mac(mac_c, cid_c).unwrap();
+        s.bind_unmapped_controller_mac(mac_a, cid_a).unwrap();
+        s.bind_unmapped_controller_mac(mac_b, cid_b).unwrap();
+        s.bind_unmapped_controller_mac(mac_c, cid_c).unwrap();
         s.set_last_bt_mac(mac_c).unwrap();
     }
-    st.record_active_session_peer(cid_a, ip_a);
+    st.record_verified_session_peer(1, cid_a, ip_a);
     let _ = st.cached_info_bplist_bytes();
     assert!(st.info.has_cached_bplist());
-    *st.last_bt_peer_mac.lock().unwrap() = Some((mac_c.into(), Instant::now()));
 
     // Make storage read-only so save fails during ForgetDevice.
     std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o500)).unwrap();
 
     // 1) Forget live Phone A by bt_mac under RO: must still clear info_cache, suppress
-    //    Phone A's live IP & controller_id, and preserve Phone C's last_bt_mac / last_bt_peer_mac.
+    //    Phone A's live IP & controller_id, and preserve Phone C's last_bt_mac.
     st.handle_continuity_command(ContinuityCommand::ForgetDevice {
         bt_mac: Some(mac_a.into()),
         controller_id: None,
@@ -273,17 +272,9 @@ fn forget_device_on_readonly_store_preserves_outcome_suppression_and_cache_inval
             .is_err()
     );
     assert_eq!(st.store.lock().unwrap().last_bt_mac(), Some(mac_c));
-    assert_eq!(
-        st.last_bt_peer_mac
-            .lock()
-            .unwrap()
-            .as_ref()
-            .map(|(m, _)| m.as_str()),
-        Some(mac_c)
-    );
 
     // 2) Forget Phone B by controller_id ONLY under RO: must resolve MAC_B for BT suppression
-    //    while preserving Phone C's last_bt_mac and last_bt_peer_mac!
+    //    while preserving Phone C's last_bt_mac!
     st.handle_continuity_command(ContinuityCommand::ForgetDevice {
         bt_mac: None,
         controller_id: Some(cid_b.into()),
@@ -293,14 +284,6 @@ fn forget_device_on_readonly_store_preserves_outcome_suppression_and_cache_inval
             .on_device_connected(Some(mac_b), Instant::now(), false)
     );
     assert_eq!(st.store.lock().unwrap().last_bt_mac(), Some(mac_c));
-    assert_eq!(
-        st.last_bt_peer_mac
-            .lock()
-            .unwrap()
-            .as_ref()
-            .map(|(m, _)| m.as_str()),
-        Some(mac_c)
-    );
 
     // Restore RW -> deferred flush persists both forgets cleanly.
     std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
@@ -332,7 +315,7 @@ fn is_peer_hap_paired_requires_both_bt_mapping_and_live_controller_key() {
 
     {
         let mut s = st.store.lock().unwrap();
-        s.associate_controller_mac(mac_a, cid_a).unwrap();
+        s.bind_unmapped_controller_mac(mac_a, cid_a).unwrap();
     }
     assert!(cache.is_peer_hap_paired(mac_a));
     assert!(cache.is_peer_hap_paired("aa:bb:cc:dd:ee:01"));

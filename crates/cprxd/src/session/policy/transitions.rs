@@ -3,6 +3,7 @@
 //! [`ConnectionPolicy`].
 
 use super::super::{BT_HANDOFF_AUTH_WINDOW, CONNECT_TARGET_WINDOW};
+use super::first_pair::SessionLivePolicyOutcome;
 use super::{ConnectionPolicy, ConnectionPolicyInner, DisplacedPeer, HoldMode, SuppressionKind};
 use cprx_iap2::bt_cache::normalize_mac;
 use std::net::IpAddr;
@@ -23,6 +24,13 @@ pub enum ForgetSessionRelation {
 pub struct ForgetPolicyOutcome {
     pub teardown_session: bool,
     pub teardown_transport: bool,
+}
+
+/// Outcome of [`ConnectionPolicy::begin_connect`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BeginConnectOutcome {
+    pub wifi_priority_transition: Option<bool>,
+    pub exited_pairing: bool,
 }
 
 fn target_matches_forget(
@@ -68,11 +76,6 @@ fn apply_forget_hold(
 }
 
 impl ConnectionPolicy {
-    pub fn take_disconnect_cmd_active(&self) -> bool {
-        let mut st = self.lock();
-        std::mem::replace(&mut st.disconnect_cmd_active, false)
-    }
-
     pub fn enter_pairing_mode(
         &self,
         now: Instant,
@@ -97,7 +100,7 @@ impl ConnectionPolicy {
             _ => next_until,
         };
         st.explicit_pairing_until = Some(until);
-        st.bt_handoff_auth_until = None;
+        st.clear_pending_first_pair();
         st.bt_call_active = false;
         if session_active {
             st.disconnect_cmd_active = true;
@@ -131,7 +134,7 @@ impl ConnectionPolicy {
         } = st.hold
         {
             st.suppressed_peers.retain(|p| match p.kind {
-                SuppressionKind::Forgotten => true,
+                SuppressionKind::Forgotten | SuppressionKind::Cleared => true,
                 SuppressionKind::Displaced {
                     persist_after_pairing_exit,
                     ..
@@ -157,7 +160,7 @@ impl ConnectionPolicy {
         let mut st = self.lock();
         st.prune_expired(now);
         let in_pairing = st.is_bt_pairing(now);
-        st.bt_handoff_auth_until = None;
+        st.clear_pending_first_pair();
         st.bt_call_active = false;
         if session_active {
             st.disconnect_cmd_active = true;
@@ -225,7 +228,29 @@ impl ConnectionPolicy {
             && matches!(st.hold, HoldMode::TargetedConnect { .. })
             && !matches_target;
 
+        let forgot_cid = controller_id.clone();
         st.record_suppressed(norm_mac, controller_id, peer_ip, SuppressionKind::Forgotten);
+        let clear_pending_after_forget = |st: &mut ConnectionPolicyInner| {
+            let forgotten_matches_pending = remaining_controllers == 0
+                || st.pending_first_pair.as_ref().is_some_and(|p| {
+                    p.provisional_cid.as_deref().is_some_and(|pc| {
+                        forgot_cid
+                            .as_deref()
+                            .is_some_and(|fc| fc.eq_ignore_ascii_case(pc))
+                    })
+                });
+            if forgotten_matches_pending {
+                st.pending_first_pair = None;
+            } else {
+                st.clear_pending_first_pair();
+            }
+            if remaining_controllers == 0 {
+                st.revoked_provisional_cids.clear();
+            } else if let Some(ref fc) = forgot_cid {
+                st.revoked_provisional_cids
+                    .retain(|item| !item.controller_id.eq_ignore_ascii_case(fc));
+            }
+        };
 
         match session_relation {
             ForgetSessionRelation::UnrelatedActive => {
@@ -233,7 +258,7 @@ impl ConnectionPolicy {
                     st.hold = HoldMode::Open;
                 }
                 if !preserving_unrelated_target {
-                    st.bt_handoff_auth_until = None;
+                    clear_pending_after_forget(&mut st);
                 }
                 ForgetPolicyOutcome {
                     teardown_session: false,
@@ -241,7 +266,7 @@ impl ConnectionPolicy {
                 }
             }
             ForgetSessionRelation::MatchesActive => {
-                st.bt_handoff_auth_until = None;
+                clear_pending_after_forget(&mut st);
                 st.bt_call_active = false;
                 st.disconnect_cmd_active = true;
                 apply_forget_hold(&mut st, now, has_mac, remaining_controllers);
@@ -257,7 +282,7 @@ impl ConnectionPolicy {
                         teardown_transport: false,
                     };
                 }
-                st.bt_handoff_auth_until = None;
+                clear_pending_after_forget(&mut st);
                 st.bt_call_active = false;
                 apply_forget_hold(&mut st, now, has_mac, remaining_controllers);
                 ForgetPolicyOutcome {
@@ -268,12 +293,24 @@ impl ConnectionPolicy {
         }
     }
 
-    pub fn on_clear_pairings(&self, session_active: bool) {
+    pub fn on_clear_pairings(&self, session_active: bool, cleared_peers: Vec<DisplacedPeer>) {
         let mut st = self.lock();
         st.hold = HoldMode::Open;
         st.explicit_pairing_until = None;
-        st.bt_handoff_auth_until = None;
-        st.suppressed_peers.clear();
+        st.pending_first_pair = None;
+        st.revoked_provisional_cids.clear();
+        st.active_session_id = None;
+        for peer in &mut st.suppressed_peers {
+            peer.kind = SuppressionKind::Cleared;
+        }
+        for peer in cleared_peers {
+            st.record_suppressed(
+                peer.bt_mac,
+                peer.controller_id,
+                peer.peer_ip,
+                SuppressionKind::Cleared,
+            );
+        }
         st.bt_call_active = false;
         if session_active {
             st.disconnect_cmd_active = true;
@@ -286,12 +323,21 @@ impl ConnectionPolicy {
         target_mac: Option<&str>,
         mapped_cid: Option<&str>,
         stop: &AtomicBool,
-    ) -> Option<bool> {
+    ) -> BeginConnectOutcome {
         let mut st = self.lock();
         st.prune_expired(now);
+        let exited_pairing = st.is_bt_pairing(now);
         st.explicit_pairing_until = None;
         st.disconnect_cmd_active = false;
+        st.active_session_id = None;
         if let Some(norm) = target_mac.and_then(normalize_mac) {
+            if st
+                .pending_first_pair
+                .as_ref()
+                .is_some_and(|p| p.expected_bt_mac != norm)
+            {
+                st.clear_pending_first_pair();
+            }
             st.release_peer(Some(&norm), mapped_cid);
             st.pin_displaced_peers_indefinitely();
             st.hold = HoldMode::TargetedConnect {
@@ -300,11 +346,16 @@ impl ConnectionPolicy {
                 wifi_creds_sent: false,
             };
         } else {
+            st.clear_pending_first_pair();
             st.suppressed_peers.clear();
             st.hold = HoldMode::Open;
         }
         let pairing_active = st.is_bt_pairing(now);
-        st.coex.on_pairing_changed(pairing_active, false, stop)
+        let wifi_priority_transition = st.coex.on_pairing_changed(pairing_active, false, stop);
+        BeginConnectOutcome {
+            wifi_priority_transition,
+            exited_pairing,
+        }
     }
 
     pub fn on_bt_acl_connected(
@@ -315,14 +366,12 @@ impl ConnectionPolicy {
     ) -> Result<(), String> {
         let mut st = self.lock();
         st.prune_expired(now);
-        if !st.is_bt_pairing(now)
-            && let Some((target_mac, _)) = st.active_connect_target(now)
+        if let Some((target_mac, _)) = st.active_connect_target(now)
             && target_mac != norm_mac
         {
             return Err(target_mac.to_string());
         }
         st.release_peer(Some(norm_mac), mapped_cid);
-        st.bt_handoff_auth_until = Some(now + BT_HANDOFF_AUTH_WINDOW);
         if let HoldMode::TargetedConnect {
             ref target_mac,
             ref mut inbound_guard_until,
@@ -355,8 +404,18 @@ impl ConnectionPolicy {
         st.adapter_pairing = false;
         st.disconnect_cmd_active = false;
         st.bt_call_active = false;
-        st.bt_handoff_auth_until = Some(now + BT_HANDOFF_AUTH_WINDOW);
+        let same_provisional_peer = norm_mac.is_some_and(|m| {
+            st.pending_first_pair
+                .as_ref()
+                .is_some_and(|p| p.expected_bt_mac == m && p.provisional_session_id.is_some())
+        });
+        if !same_provisional_peer {
+            // Detach any lagging prior session ID so its late `on_session_ended` cannot tear down
+            // this new peer's `pending_bootstrap_gen` or `carplay-incoming` prewarm.
+            st.active_session_id = None;
+        }
         if let Some(m) = norm_mac {
+            st.arm_pending_first_pair(m.to_string(), now, BT_HANDOFF_AUTH_WINDOW);
             st.release_peer(Some(m), mapped_cid);
             st.pin_displaced_peers_indefinitely();
             let prev_deadline = match &st.hold {
@@ -384,17 +443,42 @@ impl ConnectionPolicy {
         }
     }
 
-    pub fn on_session_live(&self, stop: &AtomicBool) -> bool {
+    pub fn on_session_live(&self, session_id: u64, stop: &AtomicBool) -> SessionLivePolicyOutcome {
         let now = Instant::now();
         let mut st = self.lock();
-        st.bt_handoff_auth_until = None;
+        st.prune_expired(now);
+        if session_id != 0 && session_id < st.latest_session_id {
+            return SessionLivePolicyOutcome {
+                entered_live_coex: false,
+                awaiting_provisional_disable_bt: false,
+            };
+        }
+        if session_id != 0 {
+            st.latest_session_id = session_id;
+        }
+        let awaiting_provisional = st
+            .pending_first_pair
+            .as_ref()
+            .is_some_and(|p| p.provisional_session_id == Some(session_id));
+        st.active_session_id = Some(session_id);
         st.explicit_pairing_until = None;
-        st.hold = HoldMode::Open;
         st.bt_call_active = false;
         st.disconnect_cmd_active = false;
-        st.suppressed_peers
-            .retain(|p| matches!(p.kind, SuppressionKind::Forgotten));
+        if !awaiting_provisional {
+            st.clear_pending_first_pair();
+            st.hold = HoldMode::Open;
+            st.suppressed_peers.retain(|p| {
+                matches!(
+                    p.kind,
+                    SuppressionKind::Forgotten | SuppressionKind::Cleared
+                )
+            });
+        }
         let pairing_active = st.is_bt_pairing(now);
-        st.coex.enter_session_live(pairing_active, stop)
+        let entered_live_coex = st.coex.enter_session_live(pairing_active, stop);
+        SessionLivePolicyOutcome {
+            entered_live_coex,
+            awaiting_provisional_disable_bt: awaiting_provisional,
+        }
     }
 }

@@ -27,9 +27,9 @@ fn make_multi_peer_state(tag: &str) -> (PathBuf, Arc<SharedRuntimeState>, Arc<At
                 .public_key_bytes();
             store.upsert_controller((*cid).into(), pk).unwrap();
         }
-        store.associate_controller_mac(MAC_A, CID_A).unwrap();
-        store.associate_controller_mac(MAC_B, CID_B).unwrap();
-        store.associate_controller_mac(MAC_C, CID_C).unwrap();
+        store.bind_unmapped_controller_mac(MAC_A, CID_A).unwrap();
+        store.bind_unmapped_controller_mac(MAC_B, CID_B).unwrap();
+        store.bind_unmapped_controller_mac(MAC_C, CID_C).unwrap();
         store.set_rfcomm_channel(MAC_A, 7).unwrap();
         store.set_rfcomm_channel(MAC_B, 9).unwrap();
         store.set_last_bt_mac(MAC_A).unwrap();
@@ -38,9 +38,8 @@ fn make_multi_peer_state(tag: &str) -> (PathBuf, Arc<SharedRuntimeState>, Arc<At
 
 fn activate_peer_a(st: &SharedRuntimeState, stop: &AtomicBool, ip_a: IpAddr) {
     st.mock_session_active.store(true, Ordering::Release);
-    st.record_active_session_peer(CID_A, ip_a);
-    st.record_bt_peer_mac(MAC_A);
-    assert!(st.policy.on_session_live(stop));
+    st.record_verified_session_peer(1, CID_A, ip_a);
+    assert!(st.policy.on_session_live(1, stop).entered_live_coex);
     assert!(st.policy.is_wifi_priority());
     st.touch_carplay_incoming();
     assert!(st.cfg.run_dir.join("carplay-incoming").exists());
@@ -58,11 +57,7 @@ fn assert_peer_a_uninterrupted(st: &SharedRuntimeState, ip_a: IpAddr) {
     assert!(st.cfg.run_dir.join("carplay-incoming").exists());
     assert!(!st.is_peer_ip_suppressed(ip_a));
     assert_eq!(
-        st.last_bt_peer_mac
-            .lock()
-            .unwrap()
-            .as_ref()
-            .map(|(m, _)| m.as_str()),
+        st.active_session_peer().and_then(|p| p.bt_mac).as_deref(),
         Some(MAC_A)
     );
     let s = st.store.lock().unwrap();
@@ -118,7 +113,7 @@ fn forget_unpaired_bt_mac_and_malformed_mac_preserve_sole_active_session() {
             .unwrap()
             .public_key_bytes();
         store.upsert_controller(CID_A.into(), pk_a).unwrap();
-        store.associate_controller_mac(MAC_A, CID_A).unwrap();
+        store.bind_unmapped_controller_mac(MAC_A, CID_A).unwrap();
         store.set_rfcomm_channel(MAC_A, 7).unwrap();
         store.set_last_bt_mac(MAC_A).unwrap();
     });
@@ -154,8 +149,8 @@ fn forget_active_peer_disconnects_and_preserves_remaining_peers() {
             .public_key_bytes();
         store.upsert_controller(CID_A.into(), pk_a).unwrap();
         store.upsert_controller(CID_B.into(), pk_b).unwrap();
-        store.associate_controller_mac(MAC_A, CID_A).unwrap();
-        store.associate_controller_mac(MAC_B, CID_B).unwrap();
+        store.bind_unmapped_controller_mac(MAC_A, CID_A).unwrap();
+        store.bind_unmapped_controller_mac(MAC_B, CID_B).unwrap();
     });
     activate_peer_a(&st, &stop, ip_a);
 
@@ -187,7 +182,7 @@ fn forget_last_active_peer_by_case_insensitive_cid_pauses_inviter_and_opens_hold
             .unwrap()
             .public_key_bytes();
         store.upsert_controller(CID_A.into(), pk_a).unwrap();
-        store.associate_controller_mac(MAC_A, CID_A).unwrap();
+        store.bind_unmapped_controller_mac(MAC_A, CID_A).unwrap();
     });
     activate_peer_a(&st, &stop, ip_a);
 
@@ -238,7 +233,8 @@ fn forget_idle_targeted_connect_preserves_unrelated_target_and_cancels_self() {
     let incoming_path = st.cfg.run_dir.join("carplay-incoming");
 
     st.begin_targeted_connect(MAC_A, Some(CID_A));
-    st.record_bt_peer_mac(MAC_A);
+    assert!(st.begin_post_creds_handoff(Some(MAC_A.into())).is_paired());
+    st.on_bt_bootstrap_complete(false);
     st.touch_carplay_incoming();
     st.enter_wifi_coex_off("targeted_connect_test");
     assert!(st.policy.is_wifi_priority());

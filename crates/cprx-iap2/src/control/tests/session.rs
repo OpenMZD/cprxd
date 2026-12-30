@@ -105,12 +105,48 @@ fn full_bt_bootstrap_auth_identify_and_wifi_handoff() {
     assert_eq!(wifi.find_u8(0x0003), Some(0x02));
     assert_eq!(wifi.find_u8(0x0004), Some(6));
 
-    // 5. Duplicate 0x5702 within 5 s must be debounced
+    // 5. Duplicate 0x5702 while 0x5703 is still unacknowledged in flight is suppressed with causal
+    //    telemetry; the instant the link layer ACKs 0x5703 (`wifi_creds_in_flight=false`), a
+    //    subsequent 0x5702 is answered immediately with zero arbitrary wall-clock debounce.
+    let t_now = std::time::Instant::now();
     let (out2, evs2) = sess
-        .handle_message(&CsmMessage::new(MSG_REQUEST_WIFI_CONFIG).encode(), &mfi)
+        .handle_message_with_link_state(
+            &CsmMessage::new(MSG_REQUEST_WIFI_CONFIG).encode(),
+            &mfi,
+            true,
+            true,
+            1,
+            t_now,
+        )
         .unwrap();
     assert!(out2.is_empty());
-    assert!(evs2.is_empty());
+    assert!(
+        matches!(
+            evs2.as_slice(),
+            [Iap2Event::WifiConfigRequestSuppressedInFlight {
+                unacked_count: 1,
+                ..
+            }]
+        ),
+        "expected WifiConfigRequestSuppressedInFlight telemetry, got {evs2:?}"
+    );
+
+    let (out3, evs3) = sess
+        .handle_message_with_link_state(
+            &CsmMessage::new(MSG_REQUEST_WIFI_CONFIG).encode(),
+            &mfi,
+            true,
+            false,
+            0,
+            t_now + std::time::Duration::from_millis(1),
+        )
+        .unwrap();
+    assert_eq!(out3.len(), 1);
+    assert_eq!(
+        CsmMessage::decode(&out3[0]).unwrap().msg_id,
+        MSG_WIFI_CONFIG_INFO
+    );
+    assert_eq!(evs3, vec![Iap2Event::WifiCredentialsSent]);
 }
 
 #[test]

@@ -20,14 +20,15 @@ use cprx_rtsp::events::{EventTelemetryKind, ReverseEventSender};
 use cprx_rtsp::info::AccessoryInfoConfig;
 use cprx_rtsp::rtsp_wire::SessionLivenessSnapshot;
 use cprx_rtsp::server::{
-    AudioStreamPorts, AudioStreamSetup, RtspCallbacks, ScreenStreamSetup, WireModesState,
+    AudioStreamPorts, AudioStreamSetup, DisableBluetoothAction, RtspCallbacks, ScreenStreamSetup,
+    WireModesState,
 };
 use cprx_rtsp::timesync::TimeSyncConfig;
 use std::io;
 use std::net::IpAddr;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Bridges `cprx-rtsp` server callbacks into `SharedRuntimeState`.
 pub struct DaemonRtspCallbacks {
@@ -80,7 +81,25 @@ impl RtspCallbacks for DaemonRtspCallbacks {
     }
 
     fn allow_pair_setup(&self) -> bool {
+        self.state
+            .drain_revoked_provisional_controllers("pair_setup_check");
         self.state.is_pair_setup_allowed()
+    }
+
+    fn on_pair_setup_authorize(
+        &self,
+        controller_id: &str,
+        existing_mapped_mac: Option<&str>,
+        previous_ltpk: Option<[u8; 32]>,
+        peer_ip: IpAddr,
+    ) -> bool {
+        self.state
+            .authorize_pair_setup(controller_id, existing_mapped_mac, previous_ltpk, peer_ip)
+    }
+
+    fn on_pair_setup_aborted(&self, controller_id: &str, previous_ltpk: Option<[u8; 32]>) {
+        self.state
+            .handle_pair_setup_aborted(controller_id, previous_ltpk);
     }
 
     fn on_pair_setup_denied(&self, peer: &str) {
@@ -104,9 +123,9 @@ impl RtspCallbacks for DaemonRtspCallbacks {
             .should_allow_verified_controller(controller_id, peer_ip)
     }
 
-    fn on_verified_session_peer(&self, controller_id: &str, peer_ip: IpAddr) {
+    fn on_verified_session_peer(&self, session_id: u64, controller_id: &str, peer_ip: IpAddr) {
         self.state
-            .record_active_session_peer(controller_id, peer_ip);
+            .record_verified_session_peer(session_id, controller_id, peer_ip);
     }
 
     fn on_rtsp_suppressed(&self, peer: &str) {
@@ -122,7 +141,8 @@ impl RtspCallbacks for DaemonRtspCallbacks {
         // (even when `should_defer_preauth_rtsp_radio_switch()` defers BT coex/paging changes);
         // `on_rtsp_closed(false)` immediately clears the pause if a pre-auth probe closes.
         self.state.pause_ctrl_inviter(Duration::from_secs(4));
-        if (self.state.has_eligible_paired_controllers() || self.state.is_pair_setup_allowed())
+        if (self.state.has_eligible_paired_controllers()
+            || self.state.policy.has_active_first_pair_window())
             && !self.state.should_defer_preauth_rtsp_radio_switch()
         {
             self.state.pause_bt_paging(Duration::from_secs(12));
@@ -131,6 +151,8 @@ impl RtspCallbacks for DaemonRtspCallbacks {
     }
 
     fn on_rtsp_closed(&self, session_installed: bool) {
+        self.state
+            .drain_revoked_provisional_controllers("rtsp_closed");
         // Release any temporary handshake invite pause immediately when a pre-auth probe
         // (e.g. GET /info txtAirPlay) closes so CarPlayCtrlInviter never stalls for 4 s!
         if !session_installed && !self.state.is_mdns_autoconnect_suppressed() {
@@ -138,15 +160,28 @@ impl RtspCallbacks for DaemonRtspCallbacks {
         }
     }
 
-    fn on_pair_verify_ok(&self, controller_id: &str) {
+    fn on_pair_verify_ok(&self, session_id: u64, controller_id: &str, _peer_ip: IpAddr) {
+        if self.state.is_stale_session(session_id) {
+            cprx_life!(
+                "PAIR_VERIFY_OK_STALE",
+                "session_id={session_id} controller_id={controller_id}"
+            );
+            return;
+        }
         log::emit_boot_stage("pair_verify_ok", Some(controller_id));
-        self.state.associate_verified_controller(controller_id);
         self.state.cancel_bt_post_creds_rfcomm_hold();
         self.state.pause_bt_paging(Duration::from_secs(10));
         self.state.enter_wifi_coex_off("pair_verify_ok");
         if self.state.cfg.options.bt_disable_on_iap2 && !self.state.is_bt_bootstrap_in_flight() {
-            let bt_mac = self.state.lookup_mac_for_controller(controller_id);
-            if bt_mac.is_some() || !self.state.has_suppressed_peers() {
+            // Only disconnect a BT ACL that is already mapped to this verified non-provisional
+            // session; freshly paired / unmapped peers disconnect authoritatively on
+            // `POST /command disableBluetooth { deviceID }`.
+            let bt_mac = self
+                .state
+                .active_session_peer()
+                .filter(|p| session_id == 0 || p.session_id == 0 || p.session_id == session_id)
+                .and_then(|p| p.bt_mac);
+            if bt_mac.is_some() {
                 self.state.disconnect_bt_acl_keep_cache(bt_mac);
             }
         }
@@ -171,12 +206,24 @@ impl RtspCallbacks for DaemonRtspCallbacks {
         cprx_life!("RTSP_SETUP", "device={device_name:?}");
     }
 
-    fn on_session_live(&self, device_name: Option<String>, _event_tx: ReverseEventSender) {
+    fn on_session_live(
+        &self,
+        session_id: u64,
+        device_name: Option<String>,
+        _event_tx: ReverseEventSender,
+    ) {
+        if self.state.is_stale_session(session_id) {
+            cprx_life!(
+                "SESSION_LIVE_STALE",
+                "session_id={session_id} device={device_name:?}"
+            );
+            return;
+        }
         log::inc_sessions_connected();
-        let (peer_ip, bt_mac) = self.state.active_session_peer_meta();
+        let (peer_ip, bt_mac) = self.state.mark_active_session_live(session_id);
         cprx_life!(
             "SESSION_CONNECTED",
-            "device={device_name:?} wireless=true peer_ip={peer_ip:?} bt_mac={bt_mac:?}"
+            "session_id={session_id} device={device_name:?} wireless=true peer_ip={peer_ip:?} bt_mac={bt_mac:?}"
         );
         self.state.try_persist_mfi_cert_cache();
         self.state.try_flush_pending_store();
@@ -187,9 +234,14 @@ impl RtspCallbacks for DaemonRtspCallbacks {
         self.state.reset_route_guidance_log();
         self.state.mark_hid_session_reset();
         self.state.location.reset_for_new_session();
-        let entered_live_coex = self.state.policy.on_session_live(&self.state.stop);
+        let live_out = self
+            .state
+            .policy
+            .on_session_live(session_id, &self.state.stop);
+        self.state
+            .drain_revoked_provisional_controllers("session_live_superseded");
         self.state.cancel_coex_watchdog();
-        if entered_live_coex {
+        if live_out.entered_live_coex {
             self.state.emit_radio_priority(true);
         }
         #[cfg(all(target_os = "linux", feature = "bluez-dbus"))]
@@ -235,7 +287,30 @@ impl RtspCallbacks for DaemonRtspCallbacks {
         );
     }
 
-    fn on_session_ended(&self, reason: &str) {
+    fn on_session_ended(&self, session_id: u64, reason: &str) {
+        let ended_out = self
+            .state
+            .policy
+            .on_session_ended(Instant::now(), session_id);
+        if let Some((revoked, expected_bt_mac)) = ended_out.revoked_provisional {
+            cprx_life!(
+                "PAIR_SETUP_PROVISIONAL_UNCONFIRMED_END",
+                "session_id={session_id} controller_id={} expected_bt_mac={expected_bt_mac} reason={reason} restored_prev_key={}",
+                revoked.controller_id,
+                revoked.previous_ltpk.is_some()
+            );
+            self.state
+                .revoke_provisional_controller(&revoked, "session_ended_unconfirmed");
+        }
+        self.state
+            .drain_revoked_provisional_controllers("session_ended");
+        if !self.state.finish_active_session(session_id) {
+            cprx_life!(
+                "SESSION_DISCONNECTED_STALE",
+                "session_id={session_id} reason={reason}"
+            );
+            return;
+        }
         self.state.session_gen.fetch_add(1, Ordering::SeqCst);
         self.state.cancel_iap2_defer();
         let (trims, xruns, ring) = self
@@ -245,7 +320,7 @@ impl RtspCallbacks for DaemonRtspCallbacks {
             .unwrap_or((0, 0, Default::default()));
         cprx_life!(
             "SESSION_DISCONNECTED",
-            "reason={reason} audio_trims={trims} alsa_xruns={xruns} media_underruns={} alt_underruns={} drift_ppm={} ring_ms={}",
+            "session_id={session_id} reason={reason} audio_trims={trims} alsa_xruns={xruns} media_underruns={} alt_underruns={} drift_ppm={} ring_ms={}",
             ring.media_underruns,
             ring.alt_underruns,
             ring.media_drift_ppm,
@@ -256,7 +331,6 @@ impl RtspCallbacks for DaemonRtspCallbacks {
         }
         self.state.clear_logged_modes();
         self.state.reset_route_guidance_log();
-        self.state.clear_active_session_peer();
         let was_loc_active = self.state.location.take_active_and_reset();
         self.state.reset_hid_session_flags();
         self.state.mark_hid_session_reset();
@@ -265,14 +339,17 @@ impl RtspCallbacks for DaemonRtspCallbacks {
         if let Some(m) = self.state.audio_mixer() {
             m.reset_session();
         }
-        let from_disconnect_cmd = self.state.policy.take_disconnect_cmd_active();
-        if !from_disconnect_cmd && !self.state.is_mdns_autoconnect_suppressed() {
+        if !ended_out.from_disconnect_cmd && !self.state.is_mdns_autoconnect_suppressed() {
             self.state.clear_ctrl_inviter_pause();
             #[cfg(target_os = "linux")]
             self.state.boost_mdns_discovery();
         }
-        self.state.restore_bt_coex("session_ended");
-        self.state.clear_carplay_incoming();
+        if ended_out.restore_bt_coex {
+            self.state.restore_bt_coex("session_ended");
+        }
+        if ended_out.clear_carplay_incoming {
+            self.state.clear_carplay_incoming();
+        }
         #[cfg(all(target_os = "linux", feature = "bluez-dbus"))]
         if let Some(ctl) = self.state.bt_ctl() {
             ctl.set_wifi_carplay_active(false);
@@ -378,34 +455,15 @@ impl RtspCallbacks for DaemonRtspCallbacks {
             });
     }
 
-    fn on_disable_bluetooth(&self, device_id: &str) {
-        let disconnect_acl = self.state.cfg.options.bt_disable_on_iap2;
-        let action = if disconnect_acl {
-            "disconnect_acl_and_suppress_paging"
-        } else {
-            "suppress_paging_only"
-        };
-        let safe_id: String = device_id
-            .chars()
-            .take(64)
-            .map(|c| if c.is_ascii_graphic() { c } else { '.' })
-            .collect();
-        cprx_life!("DISABLE_BLUETOOTH", "device_id={safe_id} action={action}");
-        self.state.pause_bt_paging(Duration::from_secs(10));
-        #[cfg(all(target_os = "linux", feature = "bluez-dbus"))]
-        if let Some(ctl) = self.state.bt_ctl() {
-            let mac = if device_id.is_empty() {
-                None
-            } else {
-                Some(device_id.to_string())
-            };
-            ctl.disable_bluetooth_for_session(mac, disconnect_acl);
-        }
+    fn on_disable_bluetooth(
+        &self,
+        session_id: u64,
+        controller_id: Option<&str>,
+        peer_ip: IpAddr,
+        device_id: &str,
+    ) -> DisableBluetoothAction {
         self.state
-            .continuity_out
-            .push(ContinuityEvent::DisableBluetooth {
-                device_id: device_id.to_string(),
-            });
+            .handle_disable_bluetooth(session_id, controller_id, peer_ip, device_id)
     }
 
     fn on_wifi_iap2_event(&self, event: Iap2Event) {

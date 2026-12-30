@@ -456,8 +456,12 @@ fn spawn_rfcomm_worker_sends_iap2_detect_before_acl_connected_callback_finishes(
     let peer_mac = "58:E2:8F:45:90:A9";
     let on_status: Arc<dyn Fn(dbus_impl::BtStatusEvent) + Send + Sync> =
         Arc::new(move |ev| match ev {
-            dbus_impl::BtStatusEvent::AclConnected { peer_mac: mac } => {
+            dbus_impl::BtStatusEvent::AclConnected {
+                peer_mac: mac,
+                source,
+            } => {
                 assert_eq!(mac, peer_mac);
+                assert_eq!(source, dbus_impl::RfcommConnectionSource::Server);
                 acl_seen_cb.store(true, Ordering::SeqCst);
                 if let Some(mut sock) = peer_sock_cb.lock().unwrap().take() {
                     let mut buf = [0u8; 6];
@@ -494,6 +498,7 @@ fn spawn_rfcomm_worker_sends_iap2_detect_before_acl_connected_callback_finishes(
     dbus_impl::spawn_rfcomm_worker(
         worker_sock.into_raw_fd(),
         peer_mac.to_string(),
+        dbus_impl::RfcommConnectionSource::Server,
         false,
         &shared,
         active_guard,

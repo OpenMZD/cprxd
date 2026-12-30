@@ -278,7 +278,12 @@ fn oem_icons_monotonic_gen_invalidates_info_cache_and_logs_empty_ready_err() {
             .any(|w| w == bytes_b.as_slice())
     );
 
-    rtsp_cb.on_disable_bluetooth("aa:bb:cc:dd:ee:ff");
+    let _ = rtsp_cb.on_disable_bluetooth(
+        1,
+        None,
+        "198.51.100.10".parse().unwrap(),
+        "aa:bb:cc:dd:ee:ff",
+    );
     let evs = st.continuity_out.drain_all();
     assert!(evs.iter().any(|e| matches!(
         e,

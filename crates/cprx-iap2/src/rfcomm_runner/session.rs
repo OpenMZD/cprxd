@@ -5,7 +5,9 @@ use super::{
     PostWifiClosePolicy, RfcommCloseReason, RfcommSessionOutcome, UNPAIRED_HOLD_POLL_MS,
     detect_retry_interval, post_wifi_creds_close_reason_with_policy, write_all_fd,
 };
-use crate::control::{Iap2ControlSession, Iap2Event, Iap2SessionConfig};
+use crate::control::{
+    CsmMessage, Iap2ControlSession, Iap2Event, Iap2SessionConfig, MSG_WIFI_CONFIG_INFO,
+};
 use crate::link::{Iap2Link, LinkPhase, LinkStreamParser};
 use cprx_mfi::MfiProvider;
 use std::io;
@@ -55,7 +57,9 @@ struct RfcommRunner<F, P, C> {
     buf: [u8; 4096],
     detect_started_at: Instant,
     last_detect: Instant,
-    wifi_sent_at: Option<Instant>,
+    first_wifi_sent_at: Option<Instant>,
+    last_wifi_sent_at: Option<Instant>,
+    wifi_creds_tx_seq: Option<u8>,
 }
 
 impl<F: FnMut(Iap2Event), P: FnMut() -> PostWifiClosePolicy, C: FnMut() -> bool>
@@ -65,7 +69,7 @@ impl<F: FnMut(Iap2Event), P: FnMut() -> PostWifiClosePolicy, C: FnMut() -> bool>
         RfcommSessionOutcome {
             close_reason: reason,
             elapsed_ms: self
-                .wifi_sent_at
+                .first_wifi_sent_at
                 .map_or(0, |t| t.elapsed().as_millis() as u64),
             unacked: self.link.unacked_count(),
         }
@@ -76,7 +80,7 @@ impl<F: FnMut(Iap2Event), P: FnMut() -> PostWifiClosePolicy, C: FnMut() -> bool>
     }
 
     fn post_creds_disconnect_reason(&mut self) -> RfcommCloseReason {
-        if self.wifi_sent_at.is_some()
+        if self.first_wifi_sent_at.is_some()
             && matches!(
                 self.close_policy,
                 PostWifiClosePolicy::HoldUntilPeerOrCancel { .. }
@@ -95,7 +99,12 @@ impl<F: FnMut(Iap2Event), P: FnMut() -> PostWifiClosePolicy, C: FnMut() -> bool>
         events: Vec<Iap2Event>,
     ) -> Result<(), (RfcommSessionOutcome, String)> {
         for reply in replies {
+            let is_wifi_cfg =
+                CsmMessage::decode(&reply).is_some_and(|m| m.msg_id == MSG_WIFI_CONFIG_INFO);
             let framed = self.link.send_control_payload(&reply);
+            if is_wifi_cfg {
+                self.wifi_creds_tx_seq = Some(self.link.last_tx_seq());
+            }
             if let Err(e) = write_all_fd(self.fd, &framed, &self.stop) {
                 return Err(self.err_outcome(format!("RFCOMM csm tx: {e}")));
             }
@@ -103,7 +112,9 @@ impl<F: FnMut(Iap2Event), P: FnMut() -> PostWifiClosePolicy, C: FnMut() -> bool>
         for ev in events {
             let is_wifi_sent = ev == Iap2Event::WifiCredentialsSent;
             if is_wifi_sent {
-                self.wifi_sent_at.get_or_insert_with(Instant::now);
+                let now = Instant::now();
+                self.first_wifi_sent_at.get_or_insert(now);
+                self.last_wifi_sent_at = Some(now);
             }
             let fatal = matches!(
                 ev,
@@ -137,7 +148,7 @@ impl<F: FnMut(Iap2Event), P: FnMut() -> PostWifiClosePolicy, C: FnMut() -> bool>
             if err.kind() == io::ErrorKind::WouldBlock || err.kind() == io::ErrorKind::Interrupted {
                 return Ok(StepAction::Continue);
             }
-            if self.wifi_sent_at.is_some()
+            if self.first_wifi_sent_at.is_some()
                 && matches!(
                     err.kind(),
                     io::ErrorKind::ConnectionReset
@@ -154,6 +165,11 @@ impl<F: FnMut(Iap2Event), P: FnMut() -> PostWifiClosePolicy, C: FnMut() -> bool>
         self.parser.push(&self.buf[..n as usize]);
         while let Some(item) = self.parser.next_item() {
             let (link_tx, csm_opt) = self.link.on_item(item);
+            if let Some(seq) = self.wifi_creds_tx_seq
+                && !self.link.is_seq_unacked(seq)
+            {
+                self.wifi_creds_tx_seq = None;
+            }
             for raw in link_tx {
                 if let Err(e) = write_all_fd(self.fd, &raw, &self.stop) {
                     return Err(self.err_outcome(format!("RFCOMM link tx: {e}")));
@@ -163,12 +179,15 @@ impl<F: FnMut(Iap2Event), P: FnMut() -> PostWifiClosePolicy, C: FnMut() -> bool>
                 return Ok(StepAction::Close(RfcommCloseReason::PeerEof));
             }
             if let Some(csm_bytes) = csm_opt {
+                let wifi_creds_in_flight = self.wifi_creds_tx_seq.is_some();
                 let (csm_replies, events) = self
                     .ctrl
-                    .handle_message_with_readiness(
+                    .handle_message_with_link_state(
                         &csm_bytes,
                         self.mfi.as_ref(),
                         self.audio_output_ready.load(Ordering::Acquire),
+                        wifi_creds_in_flight,
+                        self.link.unacked_count(),
                         Instant::now(),
                     )
                     .map_err(|e| self.err_outcome(e))?;
@@ -211,13 +230,19 @@ impl<F: FnMut(Iap2Event), P: FnMut() -> PostWifiClosePolicy, C: FnMut() -> bool>
         // Apply post-`WifiCredentialsSent` close policy: paired fast-path closes promptly once
         // `0x5703` is ACKed (15 ms / 450 ms cap); first-time unpaired holds passively until
         // `PeerEof`, Wi-Fi arrival / control cancel, or `max_hold`.
-        if let Some(t) = self.wifi_sent_at {
+        if let Some(first_t) = self.first_wifi_sent_at {
+            let elapsed = match self.close_policy {
+                PostWifiClosePolicy::FastClose => {
+                    self.last_wifi_sent_at.unwrap_or(first_t).elapsed()
+                }
+                PostWifiClosePolicy::HoldUntilPeerOrCancel { .. } => first_t.elapsed(),
+            };
             let cancelled = matches!(
                 self.close_policy,
                 PostWifiClosePolicy::HoldUntilPeerOrCancel { .. }
             ) && (self.should_cancel_hold)();
             if let Some(reason) = post_wifi_creds_close_reason_with_policy(
-                t.elapsed(),
+                elapsed,
                 self.link.unacked_count(),
                 self.close_policy,
                 cancelled,
@@ -254,7 +279,7 @@ impl<F: FnMut(Iap2Event), P: FnMut() -> PostWifiClosePolicy, C: FnMut() -> bool>
             if self.link.phase() == LinkPhase::Closed {
                 break;
             }
-            let poll_ms = if self.wifi_sent_at.is_some() {
+            let poll_ms = if self.first_wifi_sent_at.is_some() {
                 match self.close_policy {
                     PostWifiClosePolicy::FastClose => 5,
                     PostWifiClosePolicy::HoldUntilPeerOrCancel { .. } => UNPAIRED_HOLD_POLL_MS,
@@ -397,7 +422,9 @@ where
         buf: [0u8; 4096],
         detect_started_at: now,
         last_detect: now,
-        wifi_sent_at: None,
+        first_wifi_sent_at: None,
+        last_wifi_sent_at: None,
+        wifi_creds_tx_seq: None,
     }
     .run()
 }

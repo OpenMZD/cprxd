@@ -192,14 +192,20 @@ fn steady_state_unchanged_setters_and_repeat_migration_perform_zero_disk_writes(
     store.upsert_controller(cid_a.into(), pk_a).unwrap();
     assert!(store.set_last_bt_mac(mac_a).unwrap());
     assert!(store.set_rfcomm_channel(mac_a, 19).unwrap());
-    assert!(store.associate_controller_mac(mac_a, cid_a).unwrap());
+    assert_eq!(
+        store.bind_unmapped_controller_mac(mac_a, cid_a).unwrap(),
+        BindControllerMacOutcome::Bound
+    );
 
     #[cfg(unix)]
     let ino_before = fs::symlink_metadata(&homekit_path).unwrap().ino();
     assert!(!store.migrate_legacy_bt_files(&bt_last_path).migrated);
     assert!(!store.set_last_bt_mac("aa:bb:cc:dd:ee:01").unwrap());
     assert!(!store.set_rfcomm_channel(mac_a, 19).unwrap());
-    assert!(!store.associate_controller_mac(mac_a, cid_a).unwrap());
+    assert_eq!(
+        store.bind_unmapped_controller_mac(mac_a, cid_a).unwrap(),
+        BindControllerMacOutcome::Unchanged
+    );
     assert!(!store.try_flush_pending().unwrap());
     #[cfg(unix)]
     assert_eq!(
@@ -231,8 +237,14 @@ fn atomic_forget_peer_preserves_other_phone_and_blocks_other_phone_wipe() {
     let mut store = PairingStore::load_or_init(&path).unwrap();
     store.upsert_controller(cid_a.into(), pk_a).unwrap();
     store.upsert_controller(cid_b.into(), pk_b).unwrap();
-    assert!(store.associate_controller_mac(mac_a, cid_a).unwrap());
-    assert!(store.associate_controller_mac(mac_b, cid_b).unwrap());
+    assert_eq!(
+        store.bind_unmapped_controller_mac(mac_a, cid_a).unwrap(),
+        BindControllerMacOutcome::Bound
+    );
+    assert_eq!(
+        store.bind_unmapped_controller_mac(mac_b, cid_b).unwrap(),
+        BindControllerMacOutcome::Bound
+    );
     assert!(store.set_rfcomm_channel(mac_a, 19).unwrap());
     assert!(store.set_rfcomm_channel(mac_b, 5).unwrap());
     assert!(store.set_last_bt_mac(mac_a).unwrap());
@@ -279,7 +291,10 @@ fn forget_by_controller_id_single_fallback_and_clear_all_pairings() {
 
     let mut store = PairingStore::load_or_init(&path).unwrap();
     store.upsert_controller(cid_b.into(), pk_b).unwrap();
-    assert!(store.associate_controller_mac(mac_b, cid_b).unwrap());
+    assert_eq!(
+        store.bind_unmapped_controller_mac(mac_b, cid_b).unwrap(),
+        BindControllerMacOutcome::Bound
+    );
     assert!(store.set_last_bt_mac(mac_b).unwrap());
 
     let out_b = store.forget_peer(None, Some(cid_b)).unwrap();
@@ -460,8 +475,15 @@ fn clear_rfcomm_channels_batches_into_one_write_and_skips_when_empty() {
     let mac_c = "AA:BB:CC:DD:EE:03";
     let cid_a = "11111111-1111-4111-8111-111111111111";
 
+    let pk_a = SigningKey::from_bytes(&[0x41; 32])
+        .verifying_key()
+        .to_bytes();
     let mut store = PairingStore::load_or_init(&path).unwrap();
-    assert!(store.associate_controller_mac(mac_a, cid_a).unwrap());
+    store.upsert_controller(cid_a.into(), pk_a).unwrap();
+    assert_eq!(
+        store.bind_unmapped_controller_mac(mac_a, cid_a).unwrap(),
+        BindControllerMacOutcome::Bound
+    );
     assert!(store.set_rfcomm_channel(mac_a, 1).unwrap());
     assert!(store.set_rfcomm_channel(mac_b, 5).unwrap());
     assert!(store.set_rfcomm_channel(mac_c, 9).unwrap());
@@ -582,7 +604,10 @@ fn sync_from_disk_preserves_ro_controller_mutations_until_flush_or_external_chan
     let mut store = PairingStore::load_or_init(&path).unwrap();
     store.upsert_controller(cid_a.into(), pk_a).unwrap();
     store.upsert_controller(cid_b.into(), pk_b).unwrap();
-    store.associate_controller_mac(mac_a, cid_a).unwrap();
+    assert_eq!(
+        store.bind_unmapped_controller_mac(mac_a, cid_a).unwrap(),
+        BindControllerMacOutcome::Bound
+    );
 
     // Simulate read-only storage: forget_peer and upsert_controller mutate in-memory state and
     // leave dirty=true while disk still holds the pre-RO file bytes.
@@ -643,7 +668,10 @@ fn forget_unmapped_controller_id_preserves_other_mapped_peer_rfcomm_and_last_bt_
     let mut store = PairingStore::load_or_init(&path).unwrap();
     store.upsert_controller(cid_a.into(), pk_a).unwrap();
     store.upsert_controller(cid_b.into(), pk_b).unwrap();
-    store.associate_controller_mac(mac_a, cid_a).unwrap();
+    assert_eq!(
+        store.bind_unmapped_controller_mac(mac_a, cid_a).unwrap(),
+        BindControllerMacOutcome::Bound
+    );
     store.set_rfcomm_channel(mac_a, 7).unwrap();
     store.set_rfcomm_channel(mac_unmapped, 11).unwrap();
     store.set_last_bt_mac(mac_a).unwrap();

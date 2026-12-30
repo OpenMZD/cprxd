@@ -2,6 +2,7 @@
 //! BlueZ D-Bus signal and method-call handlers (`NameOwnerChanged`, `PropertiesChanged`,
 //! and `Profile1.NewConnection`).
 
+use super::RfcommConnectionSource;
 use super::dbus_ops::{
     BluezOwnerAction, BluezOwnerTracker, IAP2_CLIENT_PROFILE_PATH, device_path_to_mac,
     get_bluez_owner,
@@ -346,5 +347,10 @@ fn accept_profile_fd(
         }
         return;
     };
-    spawn_rfcomm_worker(dup_fd, peer_mac, true, shared, active_guard);
+    let source = if is_client_profile {
+        RfcommConnectionSource::Client
+    } else {
+        RfcommConnectionSource::Server
+    };
+    spawn_rfcomm_worker(dup_fd, peer_mac, source, true, shared, active_guard);
 }

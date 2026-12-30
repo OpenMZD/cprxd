@@ -1,9 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Local adapter identity, active peer tracking, PairingStore lookups, and transport control handles.
 
-use super::SharedRuntimeState;
-use crate::{cprx_err, cprx_life};
-use cprx_hap::store::is_read_only_fs_error;
+use super::{ActiveSessionPeer, SharedRuntimeState};
+use crate::cprx_life;
 use cprx_iap2::bt_cache::normalize_mac;
 use cprx_rtsp::carplay_ctrl::CarPlayCtrlInviter;
 use cprx_rtsp::mdns::CarPlayCtrlPeer;
@@ -92,14 +91,11 @@ impl SharedRuntimeState {
         self.info.invalidate_cache();
     }
 
-    /// Records the most recently active Bluetooth peer MAC so the subsequent HAP Pair-Verify
-    /// can persist a 1:1 `bt_mac -> controller_id` mapping in unified `PairingStore`, AND arms
-    /// the bounded BT handoff authorization window allowing `POST /pair-setup` for this phone.
-    ///
-    /// Defense-in-depth: if an explicit `TargetedConnect` is active for a *different* phone
-    /// outside a pairing window, refuses to release the non-target phone or arm `pair-setup`.
+    /// Handles Bluetooth iAP2 `AclConnected` policy tracking (releases the connecting peer if
+    /// allowed and extends its `TargetedConnect` guard) WITHOUT arming `POST /pair-setup` or
+    /// writing any ambient global BT recency heuristic.
     #[allow(dead_code)]
-    pub fn record_bt_peer_mac(&self, peer_mac: &str) {
+    pub fn on_bt_acl_connected(&self, peer_mac: &str) {
         let Some(norm) = normalize_mac(peer_mac) else {
             return;
         };
@@ -112,10 +108,6 @@ impl SharedRuntimeState {
                 "BT_PEER_MISMATCH_IGNORED",
                 "peer_mac={norm} target_mac={target_mac} source=acl_connected"
             );
-            return;
-        }
-        if let Ok(mut g) = self.last_bt_peer_mac.lock() {
-            *g = Some((norm, Instant::now()));
         }
     }
 
@@ -158,48 +150,36 @@ impl SharedRuntimeState {
     /// Returns `true` when `cprx-mdns` should actively advertise `_airplay._tcp` and browse for
     /// `_carplay-ctrl._tcp` peers: requires idle session, no global suppression, no pre-ACC
     /// active-call deferral, AND either at least one unsuppressed paired HAP controller or an
-    /// active fresh BT iAP2 handoff window.
+    /// active `PendingFirstPair` window armed by `WifiCredentialsSent`.
     #[allow(dead_code)]
     pub fn can_advertise_mdns(&self) -> bool {
         !self.session_ctl.is_active()
             && !self.policy.is_autoconnect_suppressed()
             && !self.policy.is_call_hijack_deferred()
-            && (self.has_eligible_paired_controllers() || self.policy.is_pair_setup_allowed())
+            && (self.has_eligible_paired_controllers()
+                || self.policy.has_active_first_pair_window())
     }
 
     /// Returns `true` when `CarPlayCtrlInviter` MUST suppress outbound `/ctrl-int/1/connect`
     /// invitations (pairing/disconnect suppression, pre-ACC active-call deferral, or zero eligible
-    /// paired controllers without a fresh BT handoff).
+    /// paired controllers without an active `PendingFirstPair` window).
     #[allow(dead_code)]
     pub fn should_suppress_ctrl_invite(&self) -> bool {
         self.policy.is_autoconnect_suppressed()
             || self.policy.is_call_hijack_deferred()
-            || (!self.has_eligible_paired_controllers() && !self.policy.is_pair_setup_allowed())
+            || (!self.has_eligible_paired_controllers()
+                && !self.policy.has_active_first_pair_window())
     }
 
-    pub fn record_active_session_peer(&self, controller_id: &str, peer_ip: IpAddr) {
-        if let Ok(mut g) = self.active_session_peer.lock() {
-            *g = Some((controller_id.to_string(), normalize_ip(peer_ip)));
-        }
+    pub fn active_session_peer(&self) -> Option<ActiveSessionPeer> {
+        self.active_session.lock().ok().and_then(|g| g.current())
     }
 
-    pub fn active_session_peer(&self) -> Option<(String, IpAddr)> {
-        self.active_session_peer.lock().ok().and_then(|g| g.clone())
-    }
-
-    /// Returns `(peer_ip, bt_mac)` for the active verified CarPlay session peer (head-unit-agnostic
-    /// metadata surfaced in `SESSION_CONNECTED` and `ContinuityEvent::SessionState` so hosts can
-    /// inspect active peer identity or clean up idle displaced Wi-Fi stations).
+    /// Returns `(peer_ip, bt_mac)` owned directly by the active verified CarPlay session peer.
     pub fn active_session_peer_meta(&self) -> (Option<String>, Option<String>) {
         match self.active_session_peer() {
-            Some((cid, ip)) => (Some(ip.to_string()), self.lookup_mac_for_controller(&cid)),
+            Some(peer) => (Some(peer.peer_ip.to_string()), peer.bt_mac),
             None => (None, None),
-        }
-    }
-
-    pub fn clear_active_session_peer(&self) {
-        if let Ok(mut g) = self.active_session_peer.lock() {
-            *g = None;
         }
     }
 
@@ -280,50 +260,6 @@ impl SharedRuntimeState {
             return false;
         }
         true
-    }
-
-    /// Associates a HAP-verified `controller_id` with its Bluetooth peer MAC inside unified
-    /// `PairingStore`.
-    ///
-    /// Uses a fresh (`<= 120 s`) BT ACL/iAP2 peer MAC when available, falling back to cached
-    /// `last_bt_mac` ONLY when neither `controller_id` nor that cached MAC is already mapped
-    /// to another phone (preventing cross-phone misattribution in multi-phone households).
-    pub fn associate_verified_controller(&self, controller_id: &str) {
-        let fresh_bt = self
-            .last_bt_peer_mac
-            .lock()
-            .ok()
-            .and_then(|g| g.clone())
-            .and_then(|(mac, ts)| (ts.elapsed() <= Duration::from_secs(120)).then_some(mac));
-
-        let Ok(mut store) = self.store.lock() else {
-            return;
-        };
-        let target_mac = if let Some(mac) = fresh_bt {
-            Some(mac)
-        } else if store.mac_for_controller(controller_id).is_none() {
-            store
-                .last_bt_mac()
-                .filter(|mac| store.controller_for_mac(mac).is_none())
-                .map(ToOwned::to_owned)
-        } else {
-            None
-        };
-
-        if let Some(mac) = target_mac {
-            match store.associate_controller_mac(&mac, controller_id) {
-                Ok(true) => cprx_life!(
-                    "BT_CONTROLLER_MAP",
-                    "action=upsert bt_mac={mac} controller_id={controller_id}"
-                ),
-                Ok(false) => {}
-                Err(e) if is_read_only_fs_error(&e) => {}
-                Err(e) => cprx_err!(
-                    "BT_CONTROLLER_MAP save failed ({}): {e}",
-                    store.path().display()
-                ),
-            }
-        }
     }
 
     #[cfg(target_os = "linux")]
@@ -468,5 +404,18 @@ impl SharedRuntimeState {
         }
         #[cfg(not(all(target_os = "linux", feature = "bluez-dbus")))]
         let _ = peer_mac;
+    }
+
+    pub fn disable_bt_for_session(&self, peer_mac: Option<String>, disconnect_acl: bool) {
+        #[cfg(test)]
+        if disconnect_acl && let Ok(mut calls) = self.bt_acl_disconnect_calls.lock() {
+            calls.push(peer_mac.clone());
+        }
+        #[cfg(all(target_os = "linux", feature = "bluez-dbus"))]
+        if let Some(ctl) = self.bt_ctl() {
+            ctl.disable_bluetooth_for_session(peer_mac, disconnect_acl);
+        }
+        #[cfg(not(all(target_os = "linux", feature = "bluez-dbus")))]
+        let _ = (peer_mac, disconnect_acl);
     }
 }

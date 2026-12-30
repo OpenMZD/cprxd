@@ -11,6 +11,7 @@ use super::MockRtspCallbacks;
 use crate::bplist::{self, Plist};
 use crate::events::ReverseEventSender;
 use crate::rtsp_wire::{RtspRequest, SessionLiveness, SessionStopSignal};
+use std::net::{IpAddr, Ipv4Addr};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -65,7 +66,7 @@ fn install_live_session(
     let link = Arc::new(Mutex::new(None));
     let modes = Arc::new(Mutex::new(WireModesState::initial()));
     let tx = ReverseEventSender::new();
-    ctl.install(Arc::clone(&stop), liveness, link, Arc::clone(&modes));
+    let _ = ctl.install_new_session(Arc::clone(&stop), liveness, link, Arc::clone(&modes));
     ctl.set_event_tx(tx.clone());
     (stop, modes, tx)
 }
@@ -80,7 +81,11 @@ fn inbound_change_modes_holds_main_audio_accessory_while_applying_screen_when_un
     let (stop, modes, tx) = install_live_session(&ctl);
     let event_tx = Some(tx);
     let mut wifi_iap2 = WifiIap2Channel::new(None);
+    let mut reject_reason = None;
     let mut ctx = CommandContext {
+        session_id: 1,
+        verified_controller_id: None,
+        peer_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
         modes: &modes,
         session_ctl: &ctl,
         sess_stop: &stop,
@@ -89,6 +94,7 @@ fn inbound_change_modes_holds_main_audio_accessory_while_applying_screen_when_un
         wifi_iap2: &mut wifi_iap2,
         mfi: None,
         cb: cb.as_ref(),
+        reject_reason: &mut reject_reason,
     };
 
     // Peer requests BOTH MainScreen Take and MainAudio Take while unready.
@@ -162,7 +168,11 @@ fn inbound_modes_changed_retake_guard_caps_at_three_with_cooldown_and_resets_on_
 
     let event_tx = Some(tx);
     let mut wifi_iap2 = WifiIap2Channel::new(None);
+    let mut reject_reason = None;
     let mut ctx = CommandContext {
+        session_id: 1,
+        verified_controller_id: None,
+        peer_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
         modes: &modes,
         session_ctl: &ctl,
         sess_stop: &stop,
@@ -171,6 +181,7 @@ fn inbound_modes_changed_retake_guard_caps_at_three_with_cooldown_and_resets_on_
         wifi_iap2: &mut wifi_iap2,
         mfi: None,
         cb: cb.as_ref(),
+        reject_reason: &mut reject_reason,
     };
 
     let t0 = Instant::now();
@@ -254,7 +265,11 @@ fn inbound_modes_changed_retake_guard_caps_at_three_with_cooldown_and_resets_on_
     let (live2, _) = ctl.on_session_record_live(&stop2, &modes2, true);
     assert_eq!(live2, Some(AudioReadyWireAction::TakeNeverSent));
     let event_tx2 = Some(tx2);
+    let mut reject_reason2 = None;
     let mut ctx2 = CommandContext {
+        session_id: 2,
+        verified_controller_id: None,
+        peer_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
         modes: &modes2,
         session_ctl: &ctl,
         sess_stop: &stop2,
@@ -263,6 +278,7 @@ fn inbound_modes_changed_retake_guard_caps_at_three_with_cooldown_and_resets_on_
         wifi_iap2: &mut wifi_iap2,
         mfi: None,
         cb: cb.as_ref(),
+        reject_reason: &mut reject_reason2,
     };
     let _ = handle_command_at(
         &make_modes_changed_audio_req("7", 1),
@@ -369,7 +385,11 @@ fn inbound_modes_changed_permanent_controller_triggers_retake_while_unready() {
 
     let event_tx = Some(tx);
     let mut wifi_iap2 = WifiIap2Channel::new(None);
+    let mut reject_reason = None;
     let mut ctx = CommandContext {
+        session_id: 1,
+        verified_controller_id: None,
+        peer_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
         modes: &modes,
         session_ctl: &ctl,
         sess_stop: &stop,
@@ -378,6 +398,7 @@ fn inbound_modes_changed_permanent_controller_triggers_retake_while_unready() {
         wifi_iap2: &mut wifi_iap2,
         mfi: None,
         cb: cb.as_ref(),
+        reject_reason: &mut reject_reason,
     };
     let req = RtspRequest {
         method: "POST".into(),

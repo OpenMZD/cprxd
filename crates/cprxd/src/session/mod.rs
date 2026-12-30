@@ -6,6 +6,7 @@ mod continuity;
 mod continuity_cmd;
 mod handoff;
 mod hid_sink;
+mod identity_verify;
 mod info_cache;
 mod location;
 mod media_ctl;
@@ -38,6 +39,8 @@ pub use rtsp_callbacks::DaemonRtspCallbacks;
 #[cfg(feature = "sim")]
 pub(crate) use rtsp_callbacks::map_iap2_maneuver;
 
+pub use self::identity_verify::ActiveSessionPeer;
+use self::identity_verify::ActiveSessionTracker;
 use self::info_cache::AccessoryInfoState;
 use self::location::LocationRuntimeState;
 #[cfg(feature = "sim")]
@@ -54,17 +57,17 @@ use crate::{cprx_err, cprx_life};
 use cprx_hap::store::{PairingStore, is_read_only_fs_error};
 use cprx_rtsp::carplay_ctrl::CarPlayCtrlInviter;
 use cprx_rtsp::server::ActiveSessionControl;
-use std::net::IpAddr;
 #[cfg(test)]
 use std::sync::atomic::Ordering;
 use std::sync::atomic::{AtomicBool, AtomicU32};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 pub const DEFAULT_PAIRING_MODE_TIMEOUT: Duration = Duration::from_secs(180);
-/// Authorization window after a fresh Bluetooth iAP2 `AclConnected` / `WifiCredentialsSent`
-/// during which `POST /pair-setup` (creating a new HAP pairing) is permitted over Wi-Fi.
-/// Prevents forgotten phones lingering on the AP from silently re-pairing without Bluetooth!
+/// Authorization window after Bluetooth iAP2 `0x5703 WiFiConfigurationInformation`
+/// (`WifiCredentialsSent`) during which a single-use `POST /pair-setup` is permitted over Wi-Fi.
+/// Never armed on bare `AclConnected`; prevents forgotten phones lingering on the AP from silently
+/// re-pairing without Bluetooth!
 pub const BT_HANDOFF_AUTH_WINDOW: Duration = Duration::from_secs(120);
 /// Affinity window for an explicit `ConnectSession { bt_mac: Some(mac) }` or post-creds handoff
 /// preventing a different phone lingering on Wi-Fi from hijacking the connect attempt (covers
@@ -121,8 +124,7 @@ pub struct SharedRuntimeState {
     pub(in crate::session) hid: HidRuntimeState,
     pub(in crate::session) media: MediaRuntimeState,
     pub(in crate::session) telemetry: SessionTelemetryState,
-    pub(in crate::session) last_bt_peer_mac: Mutex<Option<(String, Instant)>>,
-    pub(in crate::session) active_session_peer: Mutex<Option<(String, IpAddr)>>,
+    pub(in crate::session) active_session: Mutex<ActiveSessionTracker>,
     pub(in crate::session) live_device_name: Mutex<Option<String>>,
     pub(in crate::session) timers: Mutex<SessionTimers>,
     phone_time: Mutex<PhoneTimeTracker>,
@@ -178,8 +180,7 @@ impl SharedRuntimeState {
             hid: HidRuntimeState::new(),
             media: MediaRuntimeState::new(init_nav_split),
             telemetry: SessionTelemetryState::default(),
-            last_bt_peer_mac: Mutex::new(None),
-            active_session_peer: Mutex::new(None),
+            active_session: Mutex::new(ActiveSessionTracker::default()),
             live_device_name: Mutex::new(None),
             timers: Mutex::new(SessionTimers::default()),
             phone_time: Mutex::new(PhoneTimeTracker::default()),

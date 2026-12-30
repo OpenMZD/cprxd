@@ -21,6 +21,7 @@ pub struct ActiveSessionControl {
 }
 
 pub(super) struct ActiveSessionControlState {
+    pub(super) next_session_id: u64,
     pub(super) audio_output_ready: bool,
     pub(super) active: Option<ActiveSessionInner>,
 }
@@ -28,6 +29,7 @@ pub(super) struct ActiveSessionControlState {
 impl Default for ActiveSessionControlState {
     fn default() -> Self {
         Self {
+            next_session_id: 1,
             audio_output_ready: true,
             active: None,
         }
@@ -35,6 +37,7 @@ impl Default for ActiveSessionControlState {
 }
 
 pub(super) struct ActiveSessionInner {
+    pub(super) session_id: u64,
     pub(super) stop: Arc<SessionStopSignal>,
     pub(super) liveness: Arc<SessionLiveness>,
     pub(super) live: bool,
@@ -202,40 +205,54 @@ impl ActiveSessionControl {
         }
     }
 
-    /// Installs a newly verified session. Returns `true` if a prior active session was replaced.
-    pub(super) fn install(
+    /// Returns the currently active (non-stopped) session's monotonic ID, if any.
+    pub fn active_session_id(&self) -> Option<u64> {
+        self.inner.lock().ok().and_then(|g| {
+            g.active
+                .as_ref()
+                .filter(|a| !a.stop.is_stopped())
+                .map(|a| a.session_id)
+        })
+    }
+
+    /// Atomically allocates the next strictly monotonic non-zero session ID (mutex-protected;
+    /// zero 64-bit atomics on 32-bit ARMv7) and installs the newly verified session under one
+    /// lock so concurrent Pair-Verify completions can never invert IDs or evict newer sessions.
+    /// Returns `(session_id, replaced_prior_session)`.
+    pub(super) fn install_new_session(
         &self,
         stop: Arc<SessionStopSignal>,
         liveness: Arc<SessionLiveness>,
         wifi_iap2_link: Arc<Mutex<Option<Iap2Link>>>,
         modes: Arc<Mutex<WireModesState>>,
-    ) -> bool {
-        if let Ok(mut guard) = self.inner.lock() {
-            let replaced = if let Some(prev) = guard.active.take() {
-                prev.stop.trigger(StopReason::SessionReplaced);
-                if let Some(tx) = prev.event_tx {
-                    tx.close();
-                }
-                if let Some(boost) = prev.timesync_boost {
-                    boost.clear();
-                }
-                true
-            } else {
-                false
-            };
-            guard.active = Some(ActiveSessionInner {
-                stop,
-                liveness,
-                live: false,
-                event_tx: None,
-                timesync_boost: None,
-                wifi_iap2_link,
-                modes,
-                main_audio_hold: MainAudioHoldGuard::default(),
-            });
-            return replaced;
-        }
-        false
+    ) -> (u64, bool) {
+        let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        let session_id = guard.next_session_id.max(1);
+        guard.next_session_id = session_id.wrapping_add(1).max(1);
+        let replaced = if let Some(prev) = guard.active.take() {
+            prev.stop.trigger(StopReason::SessionReplaced);
+            if let Some(tx) = prev.event_tx {
+                tx.close();
+            }
+            if let Some(boost) = prev.timesync_boost {
+                boost.clear();
+            }
+            true
+        } else {
+            false
+        };
+        guard.active = Some(ActiveSessionInner {
+            session_id,
+            stop,
+            liveness,
+            live: false,
+            event_tx: None,
+            timesync_boost: None,
+            wifi_iap2_link,
+            modes,
+            main_audio_hold: MainAudioHoldGuard::default(),
+        });
+        (session_id, replaced)
     }
 
     pub(super) fn set_event_tx(&self, tx: ReverseEventSender) {

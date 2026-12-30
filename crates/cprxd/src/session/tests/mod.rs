@@ -5,6 +5,8 @@ mod audio_and_modes;
 mod bt_handoff;
 mod continuity_loop;
 mod forget_device;
+mod identity_overhaul;
+mod identity_races;
 mod location_and_time;
 mod main_audio_hold;
 mod multi_phone_policy;

@@ -15,7 +15,8 @@ use super::disconnect::{DisconnectMode, RfcommBootstrapMode, should_disconnect_a
 use super::pager::{BtPagerState, PageAttemptOutcome, RefusedRfcommCache};
 use super::policy::{PageLaunchKind, PagingPause};
 use super::{
-    PAIRING_EXIT_SETTLE_DELAY, STALE_ACL_REFUSED_THRESHOLD, UNPAIRED_TIMEOUT_POST_DISCONNECT_SETTLE,
+    CONNECTED_SETTLE_DELAY, PAIRING_EXIT_SETTLE_DELAY, STALE_ACL_REFUSED_THRESHOLD,
+    UNPAIRED_TIMEOUT_POST_DISCONNECT_SETTLE,
 };
 use crate::bt_cache::normalize_mac;
 use crate::rfcomm_runner::{PostWifiClosePolicy, RfcommCloseReason};
@@ -191,6 +192,15 @@ impl BtTransportState {
         self.pager.reset_and_arm(now, delay);
     }
 
+    /// Handles a `wifi_carplay_active: true -> false` edge without clobbering an explicit
+    /// `ConnectSession` or event-triggered wake that was already armed while teardown ran.
+    pub fn on_wifi_carplay_inactive(&mut self, now: Instant, delay: Duration) {
+        if self.pager.is_event_triggered() {
+            return;
+        }
+        self.pager.reset_and_arm(now, delay);
+    }
+
     pub fn resume_after_pairing_exit(
         &mut self,
         now: Instant,
@@ -207,14 +217,34 @@ impl BtTransportState {
     }
 
     pub fn trigger_connect(&mut self, valid_target: Option<String>, now: Instant) {
+        self.trigger_connect_with_pairing_exit(valid_target, now, false);
+    }
+
+    /// Clears paging pauses and arms an event-triggered outbound BT page, applying
+    /// [`CONNECTED_SETTLE_DELAY`] (`300 ms`) when exiting pairing or when the target already has
+    /// an open BR/EDR ACL so inbound phone RFCOMM connections win without glare.
+    pub fn trigger_connect_with_pairing_exit(
+        &mut self,
+        valid_target: Option<String>,
+        now: Instant,
+        exited_pairing: bool,
+    ) {
         self.pause_paging.clear();
+        let target_acl_connected = valid_target
+            .as_deref()
+            .is_some_and(|m| matches!(self.peers.acl_state(m), Some(PeerAclState::Connected)));
         if let Some(m) = valid_target {
             self.peers.clear_disconnected_latch(&m);
             self.last_connected_mac = Some(m);
         } else {
             self.peers.clear_all_disconnected_latches();
         }
-        self.pager.reset_and_arm_triggered(now, Duration::ZERO);
+        let delay = if exited_pairing || target_acl_connected {
+            CONNECTED_SETTLE_DELAY
+        } else {
+            Duration::ZERO
+        };
+        self.pager.reset_and_arm_triggered(now, delay);
     }
 
     pub fn can_launch_page(

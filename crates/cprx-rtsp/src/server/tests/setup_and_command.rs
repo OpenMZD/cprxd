@@ -228,7 +228,11 @@ fn handle_command_and_speech_setup_drive_timesync_boost_and_speech_state() {
         headers: vec![("CSeq".into(), "1".into())],
         body: bplist::encode(&siri_on).unwrap(),
     };
+    let mut reject_reason = None;
     let mut cmd_ctx = CommandContext {
+        session_id: 1,
+        verified_controller_id: None,
+        peer_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
         modes: &modes,
         session_ctl: &ctl,
         sess_stop: &stop,
@@ -237,6 +241,7 @@ fn handle_command_and_speech_setup_drive_timesync_boost_and_speech_state() {
         wifi_iap2: &mut wifi_iap2,
         mfi: None,
         cb: cb.as_ref(),
+        reject_reason: &mut reject_reason,
     };
     let _ = handle_command(&req_on, &mut cmd_ctx);
     assert!(boost.is_speech_active());
@@ -316,7 +321,11 @@ fn handle_command_screen_resource_drives_timesync_screen_active_without_clobberi
     let stop = Arc::new(SessionStopSignal::new());
     let event_tx = None;
     let mut wifi_iap2 = WifiIap2Channel::new(None);
+    let mut reject_reason = None;
     let mut cmd_ctx = CommandContext {
+        session_id: 1,
+        verified_controller_id: None,
+        peer_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
         modes: &modes,
         session_ctl: &ctl,
         sess_stop: &stop,
@@ -325,6 +334,7 @@ fn handle_command_screen_resource_drives_timesync_screen_active_without_clobberi
         wifi_iap2: &mut wifi_iap2,
         mfi: None,
         cb: cb.as_ref(),
+        reject_reason: &mut reject_reason,
     };
 
     let make_screen_req = |cseq: &str, entity: u64| RtspRequest {
@@ -379,4 +389,33 @@ fn handle_command_screen_resource_drives_timesync_screen_active_without_clobberi
     };
     let _ = handle_command(&app_only, &mut cmd_ctx);
     assert!(!boost.is_screen_active());
+}
+
+#[test]
+fn install_new_session_allocates_monotonic_ids_and_replaces_prior_atomically() {
+    let ctl = ActiveSessionControl::new();
+    let stop1 = Arc::new(SessionStopSignal::new());
+    let liveness1 = Arc::new(SessionLiveness::new(Instant::now()));
+    let link1 = Arc::new(Mutex::new(None));
+    let modes1 = Arc::new(Mutex::new(WireModesState::initial()));
+    let (sid1, rep1) = ctl.install_new_session(Arc::clone(&stop1), liveness1, link1, modes1);
+    assert_eq!((sid1, rep1), (1, false));
+    assert_eq!(ctl.active_session_id(), Some(1));
+
+    let stop2 = Arc::new(SessionStopSignal::new());
+    let liveness2 = Arc::new(SessionLiveness::new(Instant::now()));
+    let link2 = Arc::new(Mutex::new(None));
+    let modes2 = Arc::new(Mutex::new(WireModesState::initial()));
+    let (sid2, rep2) = ctl.install_new_session(Arc::clone(&stop2), liveness2, link2, modes2);
+    assert_eq!((sid2, rep2), (2, true));
+    assert!(stop1.is_stopped());
+    assert_eq!(
+        stop1.reason(),
+        crate::rtsp_wire::StopReason::SessionReplaced
+    );
+    assert!(!stop2.is_stopped());
+    assert_eq!(ctl.active_session_id(), Some(2));
+    assert!(!ctl.clear_if_same(&stop1));
+    assert!(ctl.clear_if_same(&stop2));
+    assert_eq!(ctl.active_session_id(), None);
 }

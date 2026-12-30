@@ -273,6 +273,7 @@ fn unpaired_rfcomm_worker_holds_open_skips_sync_disconnect_and_exits_on_cancel()
     dbus_impl::spawn_rfcomm_worker(
         worker_sock.into_raw_fd(),
         peer_mac.to_string(),
+        dbus_impl::RfcommConnectionSource::Server,
         false,
         &shared,
         active_guard,
@@ -416,6 +417,7 @@ fn pre_creds_target_mismatch_cancels_unpaired_hold_immediately_and_releases_acti
     dbus_impl::spawn_rfcomm_worker(
         worker_sock.into_raw_fd(),
         phone_a.to_string(),
+        dbus_impl::RfcommConnectionSource::Server,
         false,
         &shared,
         active_guard,
@@ -501,6 +503,7 @@ fn peer_becoming_hap_paired_between_spawn_and_wifi_creds_uses_fast_close_and_syn
     dbus_impl::spawn_rfcomm_worker(
         worker_sock.into_raw_fd(),
         peer_mac.to_string(),
+        dbus_impl::RfcommConnectionSource::Server,
         false,
         &shared,
         active_guard,

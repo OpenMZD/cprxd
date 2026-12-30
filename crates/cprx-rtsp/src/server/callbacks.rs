@@ -47,6 +47,17 @@ pub struct AudioStreamPorts {
     pub control_port: Option<u16>,
 }
 
+/// Disposition returned by [`RtspCallbacks::on_disable_bluetooth`] after verifying the peer's
+/// authoritative Bluetooth MAC inside an active HAP-encrypted RTSP session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DisableBluetoothAction {
+    /// Identity verified or unconstrained; keep the active CarPlay session running.
+    Continue,
+    /// Peer's Bluetooth MAC mismatched the provisional first-pair target; immediately disconnect
+    /// the imposter session.
+    RejectImposter,
+}
+
 /// Callbacks wired by `cprxd` to connect RTSP session events to Media, HID, BlueZ, and Continuity IPC.
 pub trait RtspCallbacks: Send + Sync + 'static {
     fn info_config(&self) -> AccessoryInfoConfig;
@@ -84,6 +95,22 @@ pub trait RtspCallbacks: Send + Sync + 'static {
     fn allow_pair_setup(&self) -> bool {
         true
     }
+    /// Invoked strictly AFTER `POST /pair-setup` M5 verifies the controller signature and strictly
+    /// BEFORE `PairingStore` is mutated. Returning `false` rejects concurrent races or attempts to
+    /// overwrite a controller already mapped to another peer, with zero store writes.
+    fn on_pair_setup_authorize(
+        &self,
+        _controller_id: &str,
+        _existing_mapped_mac: Option<&str>,
+        _previous_ltpk: Option<[u8; 32]>,
+        _peer_ip: IpAddr,
+    ) -> bool {
+        true
+    }
+    /// Invoked when `POST /pair-setup` M6 fails to persist or write to the TCP socket after
+    /// `on_pair_setup_authorize` consumed the single-use first-pair token, restoring the prior
+    /// store state and reopening the token cleanly for retry.
+    fn on_pair_setup_aborted(&self, _controller_id: &str, _previous_ltpk: Option<[u8; 32]>) {}
     fn on_pair_setup_denied(&self, _peer: &str) {}
     /// Returns `true` when a HAP Pair-Verify authenticated `controller_id` from `peer_ip` is
     /// allowed to take over CarPlay (rejects suppressed phones or non-target phones during a
@@ -91,19 +118,24 @@ pub trait RtspCallbacks: Send + Sync + 'static {
     fn should_allow_verified_controller(&self, _controller_id: &str, _peer_ip: IpAddr) -> bool {
         true
     }
-    fn on_verified_session_peer(&self, _controller_id: &str, _peer_ip: IpAddr) {}
+    fn on_verified_session_peer(&self, _session_id: u64, _controller_id: &str, _peer_ip: IpAddr) {}
     fn on_rtsp_suppressed(&self, _peer: &str) {}
 
     fn on_rtsp_accepted(&self, _peer: &str) {}
     fn on_rtsp_closed(&self, _session_installed: bool) {}
-    fn on_pair_verify_ok(&self, _controller_id: &str) {}
+    fn on_pair_verify_ok(&self, _session_id: u64, _controller_id: &str, _peer_ip: IpAddr) {}
     fn on_pair_verify_failed(&self, reason: &str);
     fn on_auth_setup_ok(&self) {}
     fn on_info_sent(&self, _bytes: usize) {}
     fn on_rtsp_setup_start(&self, device_name: Option<&str>);
-    fn on_session_live(&self, device_name: Option<String>, event_tx: ReverseEventSender);
+    fn on_session_live(
+        &self,
+        session_id: u64,
+        device_name: Option<String>,
+        event_tx: ReverseEventSender,
+    );
     fn on_session_liveness_summary(&self, _reason: &str, _snap: SessionLivenessSnapshot) {}
-    fn on_session_ended(&self, reason: &str);
+    fn on_session_ended(&self, session_id: u64, reason: &str);
 
     fn on_setup_screen(&self, setup: ScreenStreamSetup) -> io::Result<u16>;
     fn on_teardown_screen(&self);
@@ -117,7 +149,13 @@ pub trait RtspCallbacks: Send + Sync + 'static {
     fn on_modes_changed(&self, modes: &WireModesState);
     fn on_oem_return_icon(&self, modes: &WireModesState);
     fn on_hid_set_input_mode(&self, uuid: &str, mode: u8);
-    fn on_disable_bluetooth(&self, device_id: &str);
+    fn on_disable_bluetooth(
+        &self,
+        session_id: u64,
+        controller_id: Option<&str>,
+        peer_ip: IpAddr,
+        device_id: &str,
+    ) -> DisableBluetoothAction;
     fn on_wifi_iap2_event(&self, event: Iap2Event);
     fn on_log_info(&self, msg: &str);
     /// Always-on warning/failure diagnostic callback (visible even when `CPRX_VERBOSE=0`).

@@ -16,19 +16,36 @@ use std::time::Duration;
 
 pub(super) enum PollFdResult {
     Ready(libc::c_short),
+    Woken,
     Timeout,
     Interrupted,
     Error,
 }
 
 pub(super) fn poll_fd_readable(fd: RawFd, timeout_ms: libc::c_int) -> PollFdResult {
-    let mut pfd = libc::pollfd {
-        fd,
-        events: libc::POLLIN,
-        revents: 0,
-    };
-    // SAFETY: `pfd` is a valid stack `pollfd` holding an open socket FD owned by the caller.
-    let rc = unsafe { libc::poll(&raw mut pfd, 1, timeout_ms) };
+    poll_fd_readable_or_wake(fd, None, timeout_ms)
+}
+
+pub(super) fn poll_fd_readable_or_wake(
+    fd: RawFd,
+    wake_fd: Option<RawFd>,
+    timeout_ms: libc::c_int,
+) -> PollFdResult {
+    let mut pfds = [
+        libc::pollfd {
+            fd,
+            events: libc::POLLIN,
+            revents: 0,
+        },
+        libc::pollfd {
+            fd: wake_fd.unwrap_or(-1),
+            events: libc::POLLIN,
+            revents: 0,
+        },
+    ];
+    let nfds: libc::nfds_t = if wake_fd.is_some() { 2 } else { 1 };
+    // SAFETY: `pfds` is a valid stack array of open descriptors owned by the caller.
+    let rc = unsafe { libc::poll(pfds.as_mut_ptr(), nfds, timeout_ms) };
     if rc == 0 {
         PollFdResult::Timeout
     } else if rc < 0 {
@@ -37,8 +54,10 @@ pub(super) fn poll_fd_readable(fd: RawFd, timeout_ms: libc::c_int) -> PollFdResu
         } else {
             PollFdResult::Error
         }
+    } else if wake_fd.is_some() && pfds[1].revents != 0 {
+        PollFdResult::Woken
     } else {
-        PollFdResult::Ready(pfd.revents)
+        PollFdResult::Ready(pfds[0].revents)
     }
 }
 

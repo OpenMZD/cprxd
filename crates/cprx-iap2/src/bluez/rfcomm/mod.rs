@@ -12,7 +12,7 @@ pub(super) use direct::{
 use super::disconnect::{DisconnectMode, disconnect_peer_sync_with_mode};
 use super::shared::{ActiveRfcommGuard, BluezShared, BtStatusEvent};
 use super::state::RfcommClosePlan;
-use super::{POST_WIFI_DISCONNECT_WAIT, should_persist_bt_last};
+use super::{POST_WIFI_DISCONNECT_WAIT, RfcommConnectionSource, should_persist_bt_last};
 use crate::control::{Iap2Event, Iap2SessionConfig, Iap2TransportMode};
 use crate::rfcomm_runner::{
     PostWifiClosePolicy, RfcommSessionOptions, UNPAIRED_RFCOMM_MAX_HOLD,
@@ -198,6 +198,7 @@ fn run_rfcomm_worker_with_hold(
 pub(super) fn spawn_rfcomm_worker(
     fd: RawFd,
     peer_mac: String,
+    source: RfcommConnectionSource,
     persist_bt_last: bool,
     shared: &Arc<BluezShared>,
     active_guard: ActiveRfcommGuard,
@@ -205,6 +206,7 @@ pub(super) fn spawn_rfcomm_worker(
     spawn_rfcomm_worker_with_hold(
         fd,
         peer_mac,
+        source,
         persist_bt_last,
         shared,
         active_guard,
@@ -215,6 +217,7 @@ pub(super) fn spawn_rfcomm_worker(
 pub(super) fn spawn_rfcomm_worker_with_hold(
     fd: RawFd,
     peer_mac: String,
+    source: RfcommConnectionSource,
     persist_bt_last: bool,
     shared: &Arc<BluezShared>,
     active_guard: ActiveRfcommGuard,
@@ -253,6 +256,7 @@ pub(super) fn spawn_rfcomm_worker_with_hold(
 
     shared.emit(BtStatusEvent::AclConnected {
         peer_mac: peer_mac_post_spawn.clone(),
+        source,
     });
 
     if should_persist_bt_last(persist_bt_last, &peer_mac_post_spawn)

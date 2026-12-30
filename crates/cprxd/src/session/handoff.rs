@@ -83,26 +83,22 @@ impl SharedRuntimeState {
         {
             return Some(mac);
         }
-        self.last_bt_peer_mac
+        self.store
             .lock()
             .ok()
-            .and_then(|g| g.as_ref().map(|(m, _)| m.clone()))
-            .or_else(|| {
-                self.store
-                    .lock()
-                    .ok()
-                    .and_then(|s| s.last_bt_mac().map(ToOwned::to_owned))
-            })
+            .and_then(|s| s.last_bt_mac().map(ToOwned::to_owned))
     }
 
     fn resolve_displaced_pairing_peer(&self) -> (Option<DisplacedPeer>, Option<String>) {
-        if let Some((active_cid, active_ip)) = self.active_session_peer() {
-            let mapped_mac = self.lookup_mac_for_controller(&active_cid);
+        if let Some(active) = self.active_session_peer() {
+            let mapped_mac = active
+                .bt_mac
+                .or_else(|| self.lookup_mac_for_controller(&active.controller_id));
             (
                 Some(DisplacedPeer {
                     bt_mac: mapped_mac.clone(),
-                    controller_id: Some(active_cid),
-                    peer_ip: Some(active_ip),
+                    controller_id: Some(active.controller_id),
+                    peer_ip: Some(active.peer_ip),
                     persist_after_pairing_exit: true,
                 }),
                 mapped_mac,
@@ -146,6 +142,7 @@ impl SharedRuntimeState {
                 self.session_ctl.is_active(),
                 &self.stop,
             );
+            self.drain_revoked_provisional_controllers("pairing_mode_entered");
             self.cancel_coex_watchdog();
             if let Some(wifi_priority) = transition {
                 self.emit_radio_priority(wifi_priority);
@@ -437,11 +434,7 @@ impl SharedRuntimeState {
             }
         };
         let pause_dur = post_creds_paging_pause_duration(is_hap_paired);
-        if let Some(ref m) = norm_mac
-            && let Ok(mut g) = self.last_bt_peer_mac.lock()
-        {
-            *g = Some((m.clone(), Instant::now()));
-        }
+        self.drain_revoked_provisional_controllers("post_creds_handoff");
         self.pause_bt_paging_post_creds(norm_mac.as_deref(), pause_dur);
         self.boost_mdns_discovery();
         match coex_gen {

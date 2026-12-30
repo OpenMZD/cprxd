@@ -3,6 +3,7 @@
 //! (`SessionLiveness`), and IPv4-mapped IPv6 address normalization.
 
 use std::net::IpAddr;
+use std::os::unix::io::RawFd;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::time::{Duration, Instant};
@@ -72,16 +73,89 @@ impl StopReason {
     }
 }
 
-/// Lock-free stop flag + first-writer-wins root-cause latch for a single RTSP session.
-#[derive(Default)]
+struct StopWakePipe {
+    read_fd: RawFd,
+    write_fd: RawFd,
+}
+
+impl StopWakePipe {
+    fn new() -> Option<Self> {
+        let mut fds = [-1i32; 2];
+        // SAFETY: `fds` is a valid 2-element stack array passed to `pipe(2)`.
+        if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
+            return None;
+        }
+        for &fd in &fds {
+            // SAFETY: `fd` is a newly created open pipe descriptor owned here.
+            let cloexec_ok = unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) } == 0;
+            // SAFETY: `fd` is a newly created open pipe descriptor owned here.
+            let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+            let nonblock_ok = if flags >= 0 {
+                // SAFETY: `fd` is a newly created open pipe descriptor owned here.
+                let rc = unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) };
+                rc == 0
+            } else {
+                false
+            };
+            if !cloexec_ok || !nonblock_ok {
+                // SAFETY: closing newly opened pipe descriptors on configuration error.
+                unsafe {
+                    libc::close(fds[0]);
+                    libc::close(fds[1]);
+                }
+                return None;
+            }
+        }
+        Some(Self {
+            read_fd: fds[0],
+            write_fd: fds[1],
+        })
+    }
+
+    fn read_fd(&self) -> RawFd {
+        self.read_fd
+    }
+
+    fn wake(&self) {
+        let byte: u8 = 1;
+        // SAFETY: `write_fd` is an open non-blocking pipe write end exclusively owned by `self`.
+        let _ = unsafe { libc::write(self.write_fd, (&raw const byte).cast(), 1) };
+    }
+}
+
+impl Drop for StopWakePipe {
+    fn drop(&mut self) {
+        // SAFETY: `read_fd` and `write_fd` are exclusively owned by `self` and closed once here.
+        unsafe {
+            libc::close(self.read_fd);
+            libc::close(self.write_fd);
+        }
+    }
+}
+
+/// Lock-free stop flag + first-writer-wins root-cause latch + immediate `poll(2)` wake pipe
+/// for a single RTSP session.
 pub struct SessionStopSignal {
     stopped: AtomicBool,
     reason: AtomicU8,
+    woken: AtomicBool,
+    wake_pipe: Option<StopWakePipe>,
+}
+
+impl Default for SessionStopSignal {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl SessionStopSignal {
     pub fn new() -> Self {
-        Self::default()
+        Self {
+            stopped: AtomicBool::new(false),
+            reason: AtomicU8::new(StopReason::None as u8),
+            woken: AtomicBool::new(false),
+            wake_pipe: StopWakePipe::new(),
+        }
     }
 
     pub fn trigger(&self, reason: StopReason) {
@@ -94,6 +168,15 @@ impl SessionStopSignal {
             );
         }
         self.stopped.store(true, Ordering::SeqCst);
+        if !self.woken.swap(true, Ordering::AcqRel)
+            && let Some(ref pipe) = self.wake_pipe
+        {
+            pipe.wake();
+        }
+    }
+
+    pub fn wake_fd(&self) -> Option<RawFd> {
+        self.wake_pipe.as_ref().map(StopWakePipe::read_fd)
     }
 
     pub fn is_stopped(&self) -> bool {

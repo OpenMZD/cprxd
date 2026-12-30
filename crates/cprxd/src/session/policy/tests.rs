@@ -142,9 +142,9 @@ fn inbound_profile_connection_handles_same_phone_repairing_and_clear_pairings() 
         false
     ));
 
-    // ClearPairings clears suppression without leaving a blank rejection trap.
+    // ClearPairings clears hold without leaving a blank rejection trap.
     policy.on_disconnect_session(t0, Some(phone_a.into()), None, None, false);
-    policy.on_clear_pairings(false);
+    policy.on_clear_pairings(false, Vec::new());
     assert!(!policy.is_user_disconnected());
     assert!(!policy.is_paging_suppressed(t0 + Duration::from_secs(1)));
     assert!(policy.on_inbound_profile_connection(
@@ -210,7 +210,7 @@ fn forget_device_mid_pairing_preserves_deadline_and_keeps_forgotten_peer_across_
 
     // Phone B connects and goes live -> Phone A (Forgotten!) MUST stay suppressed across live.
     policy.begin_connect(t1 + Duration::from_secs(1), Some(phone_b), None, &stop);
-    assert!(policy.on_session_live(&stop));
+    assert!(policy.on_session_live(1, &stop).entered_live_coex);
     assert!(!policy.is_user_disconnected());
     assert!(policy.is_peer_ip_suppressed(ip_a));
     assert!(!policy.on_device_connected(Some(phone_a), t1 + Duration::from_secs(5), false));
@@ -270,7 +270,7 @@ fn walkup_multi_phone_handoff_never_pages_displaced_phone_and_releases_displaced
     }
 
     // 3) Once Phone B reaches live CarPlay (`on_session_live`), displaced Phone A is released cleanly.
-    assert!(policy.on_session_live(&stop));
+    assert!(policy.on_session_live(1, &stop).entered_live_coex);
     let t_live = t_creds + Duration::from_secs(140);
     assert!(policy.on_device_connected(Some(phone_a), t_live, false));
     assert!(policy.on_inbound_profile_connection(Some(phone_a), t_live, false));
@@ -496,7 +496,7 @@ impl ConnectionPolicy {
         let now = Instant::now();
         let mut st = self.lock();
         st.prune_expired(now);
-        st.bt_handoff_auth_until = None;
+        st.clear_pending_first_pair();
         if matches!(st.hold, HoldMode::TargetedConnect { .. }) {
             st.hold = HoldMode::Open;
         }
@@ -554,6 +554,11 @@ impl ConnectionPolicy {
             *restore_user_disconnect = None;
         }
     }
+
+    pub fn take_disconnect_cmd_active(&self) -> bool {
+        let mut st = self.lock();
+        std::mem::replace(&mut st.disconnect_cmd_active, false)
+    }
 }
 
 #[test]
@@ -584,7 +589,7 @@ fn unrelated_forgotten_peer_never_defeats_unscoped_user_disconnected_hold() {
             teardown_transport: true,
         }
     );
-    assert!(policy.on_session_live(&stop));
+    assert!(policy.on_session_live(1, &stop).entered_live_coex);
     assert!(!policy.is_user_disconnected());
 
     // 2) Later unscoped DisconnectSession (idle or unmapped active Wi-Fi) arms a blank hold.

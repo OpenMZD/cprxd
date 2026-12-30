@@ -69,11 +69,22 @@ impl BluezControl {
 
     /// Clears paging pauses and immediately arms an event-triggered outbound BT page.
     pub fn trigger_connect(&self, target_mac: Option<String>) {
+        self.trigger_connect_with_pairing_exit(target_mac, false);
+    }
+
+    /// Clears paging pauses and arms an event-triggered outbound BT page, using
+    /// [`super::CONNECTED_SETTLE_DELAY`] (`300 ms`) when exiting pairing or when the target ACL
+    /// is already open to avoid RFCOMM glare against an inbound phone connection.
+    pub fn trigger_connect_with_pairing_exit(
+        &self,
+        target_mac: Option<String>,
+        exited_pairing: bool,
+    ) {
         let now = Instant::now();
         let valid_target = target_mac.as_deref().and_then(normalize_mac);
         self.shared.cancel_post_creds_rfcomm_hold();
         if let Ok(mut st) = self.shared.state.lock() {
-            st.trigger_connect(valid_target, now);
+            st.trigger_connect_with_pairing_exit(valid_target, now, exited_pairing);
         }
     }
 

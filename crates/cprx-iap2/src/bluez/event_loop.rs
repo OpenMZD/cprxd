@@ -223,7 +223,7 @@ impl LoopTickState {
         if wifi_now != self.prev_wifi_active {
             self.prev_wifi_active = wifi_now;
             if !wifi_now && let Ok(mut st) = shared.state.lock() {
-                st.reset_pager_for_idle(Instant::now(), Duration::from_millis(300));
+                st.on_wifi_carplay_inactive(Instant::now(), Duration::from_millis(300));
             }
         }
     }

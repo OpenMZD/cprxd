@@ -118,6 +118,7 @@ impl SharedRuntimeState {
     }
 
     pub(super) fn poll_session_timers(&self, now: Instant) {
+        self.drain_revoked_provisional_controllers("first_pair_expired");
         let (coex_due, iap2_due) = match self.timers.lock() {
             Ok(mut t) => t.take_due(now),
             Err(_) => return,

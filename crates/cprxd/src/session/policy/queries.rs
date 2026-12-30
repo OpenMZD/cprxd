@@ -67,7 +67,14 @@ impl ConnectionPolicy {
         let now = Instant::now();
         let mut st = self.lock();
         st.prune_expired(now);
-        !st.is_autoconnect_suppressed(now) && st.has_bt_handoff_auth(now)
+        !st.is_autoconnect_suppressed(now) && st.has_open_pair_setup_token(now)
+    }
+
+    pub fn has_active_first_pair_window(&self) -> bool {
+        let now = Instant::now();
+        let mut st = self.lock();
+        st.prune_expired(now);
+        !st.is_autoconnect_suppressed(now) && st.has_active_first_pair_window(now)
     }
 
     pub fn is_peer_ip_suppressed(&self, peer_ip: IpAddr) -> bool {
@@ -112,7 +119,7 @@ impl ConnectionPolicy {
         let has_eligible_paired = paired_cids
             .iter()
             .any(|cid| !st.is_controller_suppressed(cid, now));
-        if !has_eligible_paired && !st.has_bt_handoff_auth(now) {
+        if !has_eligible_paired && !st.has_active_first_pair_window(now) {
             return false;
         }
         if let Some((target_mac, wifi_creds_sent)) = st.active_connect_target(now) {
@@ -126,6 +133,13 @@ impl ConnectionPolicy {
                 return false;
             }
             return true;
+        }
+        if !has_eligible_paired
+            && let Some(expected_mac) = st.pending_first_pair_expected_mac(now)
+            && let Some(ref bt_mac) = peer_bt_mac
+            && bt_mac != expected_mac
+        {
+            return false;
         }
         if let Some(ref bt_mac) = peer_bt_mac
             && st.is_bt_mac_suppressed(bt_mac, now)
@@ -146,9 +160,16 @@ impl ConnectionPolicy {
         let mut st = self.lock();
         st.prune_expired(now);
         let target_mac = st.active_connect_target(now).map(|(m, _)| m.to_string());
-        let mismatch_target = target_mac
-            .as_deref()
-            .is_some_and(|t| mapped_mac.is_some_and(|m| m != t));
+        let mismatch_provisional = st.pending_first_pair.as_ref().is_some_and(|p| {
+            p.provisional_cid
+                .as_deref()
+                .is_some_and(|prov| !prov.eq_ignore_ascii_case(controller_id))
+                && mapped_mac != Some(p.expected_bt_mac.as_str())
+        });
+        let mismatch_target = mismatch_provisional
+            || target_mac
+                .as_deref()
+                .is_some_and(|t| mapped_mac.is_some_and(|m| m != t));
         let suppressed_cid = st.is_controller_suppressed(controller_id, now);
         let suppressed_mac = mapped_mac.is_some_and(|m| st.is_bt_mac_suppressed(m, now));
         if mismatch_target || suppressed_cid || suppressed_mac {

@@ -122,6 +122,12 @@ pub enum Iap2Event {
     Identified,
     IdentificationRejected,
     WifiCredentialsSent,
+    /// Emitted when a duplicate `0x5702 RequestWiFiConfig` arrives while the previous
+    /// `0x5703 WiFiConfigurationInformation` link frame is still unacknowledged in flight.
+    WifiConfigRequestSuppressedInFlight {
+        elapsed_ms: u64,
+        unacked_count: usize,
+    },
     /// Emitted when BT bootstrap defers `0x5703 WiFiConfigurationInformation` while audio output
     /// is not ready (`call_active=true`: active phone call; `false`: bounded initial probe window).
     WifiCredentialsDeferred {
@@ -162,6 +168,13 @@ impl std::fmt::Debug for Iap2Event {
             Self::Identified => f.write_str("Identified"),
             Self::IdentificationRejected => f.write_str("IdentificationRejected"),
             Self::WifiCredentialsSent => f.write_str("WifiCredentialsSent"),
+            Self::WifiConfigRequestSuppressedInFlight {
+                elapsed_ms,
+                unacked_count,
+            } => write!(
+                f,
+                "WifiConfigRequestSuppressedInFlight(elapsed_ms={elapsed_ms},unacked={unacked_count})"
+            ),
             Self::WifiCredentialsDeferred { call_active } => {
                 write!(f, "WifiCredentialsDeferred(call_active={call_active})")
             }

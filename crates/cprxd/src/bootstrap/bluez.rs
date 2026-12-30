@@ -50,6 +50,15 @@ fn handle_bt_iap2_event(state_bt: &Arc<SharedRuntimeState>, peer_mac: &str, even
         Iap2Event::WifiCredentialsSent => {
             let _ = state_bt.on_bt_wifi_credentials_sent(peer_mac);
         }
+        Iap2Event::WifiConfigRequestSuppressedInFlight {
+            elapsed_ms,
+            unacked_count,
+        } => {
+            cprx_life!(
+                "WIFI_CONFIG_REQ_IN_FLIGHT_SUPPRESSED",
+                "peer_mac={peer_mac} elapsed_ms={elapsed_ms} unacked_count={unacked_count}"
+            );
+        }
         // Wi-Fi-only or failure iAP2 events are handled by the Wi-Fi iAP2 session / logged below.
         Iap2Event::AuthFailed
         | Iap2Event::Identified
@@ -105,14 +114,18 @@ fn handle_bt_status_event(state_bt: &Arc<SharedRuntimeState>, ev: BtStatusEvent)
                 "peer_mac={peer_mac} ch={channel} outcome={outcome}"
             );
         }
-        BtStatusEvent::AclConnected { peer_mac } => {
-            state_bt.record_bt_peer_mac(&peer_mac);
+        BtStatusEvent::AclConnected { peer_mac, source } => {
+            state_bt.on_bt_acl_connected(&peer_mac);
             // iOS `wifid` begins scanning/joining the CarPlay Wi-Fi AP immediately on BT iAP2
             // connection; boost mDNS right away so `_airplay._tcp` is already cached!
             state_bt.boost_mdns_discovery();
             log::emit_boot_stage("iap2_connected", Some(&peer_mac));
             log::emit_boot_stage("bt_acl_connected", Some(&peer_mac));
-            cprx_life!("BT_IAP2_CONNECTED", "peer_mac={peer_mac}");
+            cprx_life!(
+                "BT_IAP2_CONNECTED",
+                "peer_mac={peer_mac} source={}",
+                source.as_str()
+            );
         }
         BtStatusEvent::BtBootstrapComplete {
             peer_mac,

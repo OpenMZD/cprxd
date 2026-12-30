@@ -2,11 +2,11 @@
 //! Linux direct `AF_BLUETOOTH` `BTPROTO_RFCOMM` cold-boot fast-connect and paging paths.
 
 use super::spawn_rfcomm_worker;
-use crate::bluez::DIRECT_RFCOMM_BOOT_TIMEOUT;
 use crate::bluez::pager::PageAttemptOutcome;
 use crate::bluez::policy::PageLaunchKind;
 use crate::bluez::shared::{BluezShared, BtStatusEvent};
 use crate::bluez::state::PageCompletionInput;
+use crate::bluez::{DIRECT_RFCOMM_BOOT_TIMEOUT, RfcommConnectionSource};
 use crate::bt_cache::{format_mac, parse_mac};
 use crate::bt_mgmt::DirectRfcommOutcome;
 use std::os::unix::io::RawFd;
@@ -40,6 +40,7 @@ fn record_refused_direct_channel(shared: &BluezShared, peer_mac: &str, channel: 
 fn accept_direct_rfcomm_fd(
     fd: RawFd,
     peer_mac: String,
+    source: RfcommConnectionSource,
     channel: u8,
     persist_bt_last: bool,
     suppressed: bool,
@@ -66,7 +67,7 @@ fn accept_direct_rfcomm_fd(
         channel,
         outcome: "connected".into(),
     });
-    spawn_rfcomm_worker(fd, peer_mac, persist_bt_last, shared, active_guard);
+    spawn_rfcomm_worker(fd, peer_mac, source, persist_bt_last, shared, active_guard);
 }
 
 fn finish_boot_page_no_backoff(shared: &BluezShared, launched_gen: u32) {
@@ -90,6 +91,7 @@ fn handle_boot_direct_rfcomm_outcome(
             accept_direct_rfcomm_fd(
                 fd,
                 peer_mac,
+                RfcommConnectionSource::DirectBoot,
                 channel,
                 false,
                 shared.is_direct_rfcomm_suppressed()
@@ -277,7 +279,15 @@ pub(crate) fn try_direct_rfcomm_page(
     ) {
         DirectRfcommOutcome::Connected(fd) => {
             let aborted = shared.is_page_worker_aborted(launched_abort_epoch, launch_kind);
-            accept_direct_rfcomm_fd(fd, peer_mac.to_string(), ch, true, aborted, shared);
+            accept_direct_rfcomm_fd(
+                fd,
+                peer_mac.to_string(),
+                RfcommConnectionSource::DirectPage,
+                ch,
+                true,
+                aborted,
+                shared,
+            );
             if aborted {
                 DirectPageResult::Aborted
             } else {

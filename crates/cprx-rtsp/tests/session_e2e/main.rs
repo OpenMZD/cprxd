@@ -7,6 +7,7 @@
 
 mod full_lifecycle;
 mod harness;
+mod identity_and_wake;
 mod ios_wire;
 mod main_audio_hold;
 mod suppression_and_warnings;

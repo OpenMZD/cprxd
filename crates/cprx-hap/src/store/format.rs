@@ -72,7 +72,10 @@ pub fn normalize_bt_mac(s: &str) -> Option<String> {
     ))
 }
 
-fn sanitize_bt_peers(raw_peers: Vec<BtPeerRecord>) -> Vec<BtPeerRecord> {
+fn sanitize_bt_peers(
+    raw_peers: Vec<BtPeerRecord>,
+    controllers: &[(String, [u8; 32])],
+) -> Vec<BtPeerRecord> {
     let mut peers: Vec<BtPeerRecord> = Vec::new();
     for raw in raw_peers {
         let Some(bt_mac) = normalize_bt_mac(&raw.bt_mac) else {
@@ -82,8 +85,14 @@ fn sanitize_bt_peers(raw_peers: Vec<BtPeerRecord>) -> Vec<BtPeerRecord> {
             .controller_id
             .as_deref()
             .map(str::trim)
-            .filter(|cid| is_valid_controller_id(cid))
+            .filter(|cid| {
+                is_valid_controller_id(cid)
+                    && controllers
+                        .iter()
+                        .any(|(paired, _)| paired.eq_ignore_ascii_case(cid))
+            })
             .map(ToOwned::to_owned);
+        let mut bt_mac_verified = controller_id.is_some() && raw.bt_mac_verified;
         let rfcomm_channel = raw
             .rfcomm_channel
             .filter(|ch| (MIN_RFCOMM_CHANNEL..=MAX_RFCOMM_CHANNEL).contains(ch));
@@ -91,20 +100,39 @@ fn sanitize_bt_peers(raw_peers: Vec<BtPeerRecord>) -> Vec<BtPeerRecord> {
         if controller_id.is_none() && rfcomm_channel.is_none() && last_used_seq.is_none() {
             continue;
         }
-        if let Some(ref cid) = controller_id {
-            for existing in &mut peers {
-                if existing
-                    .controller_id
-                    .as_deref()
-                    .is_some_and(|c| c.eq_ignore_ascii_case(cid))
-                {
-                    existing.controller_id = None;
+        let mut effective_cid = controller_id;
+        if let Some(ref cid) = effective_cid {
+            let target_mac_already_verified = peers
+                .iter()
+                .any(|existing| existing.bt_mac == bt_mac && existing.bt_mac_verified);
+            let cid_already_verified_elsewhere = peers.iter().any(|existing| {
+                existing.bt_mac != bt_mac
+                    && existing.bt_mac_verified
+                    && existing
+                        .controller_id
+                        .as_deref()
+                        .is_some_and(|c| c.eq_ignore_ascii_case(cid))
+            });
+            if !bt_mac_verified && (target_mac_already_verified || cid_already_verified_elsewhere) {
+                effective_cid = None;
+                bt_mac_verified = false;
+            } else {
+                for existing in &mut peers {
+                    if existing
+                        .controller_id
+                        .as_deref()
+                        .is_some_and(|c| c.eq_ignore_ascii_case(cid))
+                    {
+                        existing.controller_id = None;
+                        existing.bt_mac_verified = false;
+                    }
                 }
             }
         }
         if let Some(existing) = peers.iter_mut().find(|p| p.bt_mac == bt_mac) {
-            if controller_id.is_some() {
-                existing.controller_id = controller_id;
+            if effective_cid.is_some() && !(existing.bt_mac_verified && !bt_mac_verified) {
+                existing.controller_id = effective_cid;
+                existing.bt_mac_verified = bt_mac_verified;
             }
             if rfcomm_channel.is_some() {
                 existing.rfcomm_channel = rfcomm_channel;
@@ -115,7 +143,8 @@ fn sanitize_bt_peers(raw_peers: Vec<BtPeerRecord>) -> Vec<BtPeerRecord> {
         } else if peers.len() < MAX_PAIRED_CONTROLLERS {
             peers.push(BtPeerRecord {
                 bt_mac,
-                controller_id,
+                controller_id: effective_cid,
+                bt_mac_verified,
                 rfcomm_channel,
                 last_used_seq,
             });
@@ -167,7 +196,7 @@ pub(super) fn parse_json(raw: &[u8]) -> Result<ParsedStoreData, HapError> {
     }
 
     let last_bt_mac = disk.last_bt_mac.as_deref().and_then(normalize_bt_mac);
-    let bt_peers = sanitize_bt_peers(disk.bt_peers);
+    let bt_peers = sanitize_bt_peers(disk.bt_peers, &controllers);
 
     let secret = SecretSeed(seed_bytes);
     seed_bytes.zeroize();

@@ -50,14 +50,14 @@ fn forget_device_zero_controllers_blocks_mdns_invite_and_rtsp_pair_setup_until_b
             .unwrap()
             .public_key_bytes();
         store.upsert_controller(cid_a.into(), pk_a).unwrap();
+        store.bind_unmapped_controller_mac(mac_a, cid_a).unwrap();
     });
     let rtsp_cb = Arc::new(DaemonRtspCallbacks {
         state: Arc::clone(&st),
     });
 
-    st.record_bt_peer_mac(mac_a);
-    rtsp_cb.on_verified_session_peer(cid_a, ip_a);
-    rtsp_cb.on_pair_verify_ok(cid_a);
+    rtsp_cb.on_verified_session_peer(1, cid_a, ip_a);
+    rtsp_cb.on_pair_verify_ok(1, cid_a, ip_a);
     st.handle_continuity_command(ContinuityCommand::ForgetDevice {
         bt_mac: Some(mac_a.into()),
         controller_id: None,
@@ -93,8 +93,9 @@ fn forget_device_zero_controllers_blocks_mdns_invite_and_rtsp_pair_setup_until_b
         "POST /pair-setup MUST be refused without fresh BT handoff"
     );
 
-    // Fresh BT iAP2 handoff for Phone B re-arms Pair-Setup + mDNS discovery for Phone B ONLY!
-    st.record_bt_peer_mac(mac_b);
+    // Bare BT AclConnected must NOT arm Pair-Setup; only WifiCredentialsSent arms it!
+    st.on_bt_acl_connected(mac_b);
+    assert!(!st.is_pair_setup_allowed());
     assert_eq!(
         st.begin_post_creds_handoff(Some(mac_b.into())),
         PostCredsHandoffOutcome::UnpairedHold
@@ -148,16 +149,15 @@ fn disconnect_phone_a_then_connect_phone_b_blocks_phone_a_mdns_and_pair_verify_h
             .public_key_bytes();
         store.upsert_controller(cid_a.into(), pk_a).unwrap();
         store.upsert_controller(cid_b.into(), pk_b).unwrap();
+        store.bind_unmapped_controller_mac(mac_a, cid_a).unwrap();
+        store.bind_unmapped_controller_mac(mac_b, cid_b).unwrap();
     });
     let rtsp_cb = DaemonRtspCallbacks {
         state: Arc::clone(&st),
     };
 
-    st.record_bt_peer_mac(mac_b);
-    rtsp_cb.on_pair_verify_ok(cid_b);
-    st.record_bt_peer_mac(mac_a);
-    rtsp_cb.on_verified_session_peer(cid_a, ip_a_v6);
-    rtsp_cb.on_pair_verify_ok(cid_a);
+    rtsp_cb.on_verified_session_peer(1, cid_a, ip_a_v6);
+    rtsp_cb.on_pair_verify_ok(1, cid_a, ip_a_v6);
 
     st.handle_continuity_command(ContinuityCommand::DisconnectSession {
         clear_bt_last: false,
@@ -188,7 +188,7 @@ fn disconnect_phone_a_then_connect_phone_b_blocks_phone_a_mdns_and_pair_verify_h
     assert!(!st.policy.is_wifi_priority());
 
     // Stray BT AclConnected / WifiCredentialsSent from Phone A cannot hijack Phone B's target.
-    st.record_bt_peer_mac(mac_a);
+    st.on_bt_acl_connected(mac_a);
     assert_eq!(
         st.begin_post_creds_handoff(Some(mac_a.into())),
         PostCredsHandoffOutcome::TargetMismatch
@@ -207,13 +207,14 @@ fn disconnect_phone_a_then_connect_phone_b_blocks_phone_a_mdns_and_pair_verify_h
     );
     let peer_b_noid = mk_ctrl_peer("iPhone._carplay-ctrl._tcp.local", None, 51286, ip_b_v6);
     assert!(st.should_invite_mdns_peer(&peer_b_id));
-    st.record_bt_peer_mac(mac_b);
+    st.on_bt_acl_connected(mac_b);
     assert!(st.begin_post_creds_handoff(Some(mac_b.into())).is_paired());
     assert!(st.should_invite_mdns_peer(&peer_b_noid));
     assert!(!st.should_invite_mdns_peer(&peer_a_noid_v6));
     assert!(!st.should_invite_mdns_peer(&peer_a_noid_v4));
     assert!(rtsp_cb.should_allow_verified_controller(cid_b, ip_b_v6));
-    rtsp_cb.on_pair_verify_ok(cid_b);
+    rtsp_cb.on_verified_session_peer(2, cid_b, ip_b_v6);
+    rtsp_cb.on_pair_verify_ok(2, cid_b, ip_b_v6);
     st.on_bt_bootstrap_complete(true);
     assert!(st.policy.is_wifi_priority());
 
@@ -242,21 +243,21 @@ fn set_pairing_mode_displaces_live_phone_and_keeps_it_suppressed_after_early_exi
             .unwrap()
             .public_key_bytes();
         store.upsert_controller(cid_a.into(), pk_a).unwrap();
+        store.bind_unmapped_controller_mac(mac_a, cid_a).unwrap();
     });
     let rtsp_cb = DaemonRtspCallbacks {
         state: Arc::clone(&st),
     };
 
-    st.record_bt_peer_mac(mac_a);
-    rtsp_cb.on_verified_session_peer(cid_a, ip_a_v6);
-    rtsp_cb.on_pair_verify_ok(cid_a);
+    rtsp_cb.on_verified_session_peer(1, cid_a, ip_a_v6);
+    rtsp_cb.on_pair_verify_ok(1, cid_a, ip_a_v6);
 
     st.handle_continuity_command(ContinuityCommand::SetPairingMode { active: true });
     st.handle_continuity_command(ContinuityCommand::DisconnectSession {
         clear_bt_last: false,
         bt_mac: None,
     });
-    st.clear_active_session_peer();
+    assert!(st.finish_active_session(1));
 
     st.handle_continuity_command(ContinuityCommand::SetPairingMode { active: false });
     assert!(!st.is_user_disconnected());
@@ -275,7 +276,7 @@ fn set_pairing_mode_displaces_live_phone_and_keeps_it_suppressed_after_early_exi
     assert!(rtsp_cb.should_suppress_incoming_peer(ip_a_v6));
     assert!(!rtsp_cb.should_allow_verified_controller(cid_a, ip_a_v4));
 
-    st.record_bt_peer_mac(mac_b);
+    st.on_bt_acl_connected(mac_b);
     assert_eq!(
         st.begin_post_creds_handoff(Some(mac_b.into())),
         PostCredsHandoffOutcome::UnpairedHold

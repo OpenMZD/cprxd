@@ -19,10 +19,14 @@ fn forget_unrelated_active_session_preserves_hold_call_and_cancels_matching_targ
 
     // 1) Phone A is live with an active BT call; forgetting unrelated Phone B must preserve
     //    Open hold, preserve bt_call_active, keep disconnect_cmd_active false, clear any
-    //    lingering bt_handoff_auth_until, and record Phone B as Forgotten.
-    assert!(policy.on_session_live(&stop));
+    //    lingering PendingFirstPair token, and record Phone B as Forgotten.
+    assert!(policy.on_session_live(1, &stop).entered_live_coex);
+    assert!(
+        policy
+            .begin_post_creds_handoff(t0, Some(phone_b), Some(cid_b), false)
+            .is_ok()
+    );
     let _ = policy.set_bt_call_active(true);
-    assert!(policy.on_bt_acl_connected(t0, phone_b, Some(cid_b)).is_ok());
     assert!(policy.is_pair_setup_allowed());
 
     let out = policy.on_forget_device(
@@ -82,11 +86,11 @@ fn forget_unrelated_active_session_preserves_hold_call_and_cancels_matching_targ
     assert!(!policy.take_disconnect_cmd_active());
 
     // 3) If TargetedConnect targets Phone C while Phone A is active, forgetting Phone B preserves
-    //    TargetedConnect(Phone C) and its BT handoff auth window.
+    //    TargetedConnect(Phone C) and its PendingFirstPair token.
     policy.begin_connect(t0 + Duration::from_secs(4), Some(phone_c), None, &stop);
     assert!(
         policy
-            .on_bt_acl_connected(t0 + Duration::from_secs(4), phone_c, None)
+            .begin_post_creds_handoff(t0 + Duration::from_secs(4), Some(phone_c), None, false)
             .is_ok()
     );
     let out_target_c = policy.on_forget_device(
@@ -122,9 +126,13 @@ fn forget_idle_preserves_unrelated_targeted_connect_and_cancels_matching_target(
     let cid_a = "11111111-1111-4111-8111-111111111111";
     let cid_b = "22222222-2222-4222-8222-222222222222";
 
-    // TargetedConnect(Phone A) with active BT handoff + BT call state.
+    // TargetedConnect(Phone A) with active PendingFirstPair + BT call state.
     policy.begin_connect(t0, Some(phone_a), Some(cid_a), &stop);
-    assert!(policy.on_bt_acl_connected(t0, phone_a, Some(cid_a)).is_ok());
+    assert!(
+        policy
+            .begin_post_creds_handoff(t0, Some(phone_a), Some(cid_a), false)
+            .is_ok()
+    );
     let _ = policy.set_bt_call_active(true);
 
     // 1) Forgetting unrelated Phone B preserves TargetedConnect(Phone A), handoff auth, and call.

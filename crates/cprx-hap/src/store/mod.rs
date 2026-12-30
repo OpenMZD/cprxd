@@ -10,6 +10,8 @@
 
 mod forget;
 mod format;
+#[cfg(test)]
+mod identity_tests;
 mod migrate;
 mod peers;
 #[cfg(test)]
@@ -21,7 +23,9 @@ pub use format::{
     parse_uuid_bytes, to_hex,
 };
 pub use migrate::MigrationReport;
-pub use peers::BtPeerRecord;
+pub use peers::{
+    AuthoritativeBtProof, BindControllerMacOutcome, BtPeerRecord, ReconcileControllerMacOutcome,
+};
 
 use crate::HapError;
 use ed25519_dalek::{SigningKey, VerifyingKey};
@@ -323,16 +327,7 @@ impl PairingStore {
         self.controllers
             .retain(|(cid, _)| !cid.eq_ignore_ascii_case(id));
         if self.controllers.len() != before {
-            for peer in &mut self.bt_peers {
-                if peer
-                    .controller_id
-                    .as_deref()
-                    .is_some_and(|cid| cid.eq_ignore_ascii_case(id))
-                {
-                    peer.controller_id = None;
-                }
-            }
-            self.prune_empty_peers();
+            self.clear_peer_controller_binding(id);
             self.save_and_finalize()?;
             return Ok(true);
         }
@@ -341,6 +336,7 @@ impl PairingStore {
 
     pub fn clear_controllers(&mut self) -> Result<(), HapError> {
         self.controllers.clear();
+        self.clear_all_peer_controller_bindings();
         self.save_and_finalize()
     }
 

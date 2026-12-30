@@ -37,7 +37,16 @@ All contributors and automated tools working in `OpenMZD/cprxd` **must** obey ev
 - Keep strictly single-purpose, lean crates: stripped ARMv7 `cprxd` carries a `< 3.0 MiB` soft bloat-regression guardrail alongside hard ABI invariants (`GLIBC <= 2.34`, `0 libatomic`, zero panicking `Instant::now() - Duration` cold-boot subtractions, and zero X11 or desktop framework dependencies).
 - **Never code-golf around a soft limit:** Do not distort idiomatic, maintainable code (for example, hand-rolling boilerplate deserializers, stripping diagnostics, or obfuscating logic) just to squeeze under a soft CI size cap or heuristic threshold. When legitimate functionality approaches or exceeds a soft limit, inspect what grew, verify there is no unintended bloat or performance/boot-time regression, justify the delta clearly, and raise the soft guardrail cleanly. Only hard physical, flash-partition, protocol, or ABI boundaries are rigid ceilings.
 
-## 5. Mandatory Verification Gate
+## 5. Event-Driven State Machines & Immutable Identity (No Heuristic Timers)
+
+The following invariants are **P1 blocking review requirements** across all connection, handshake, switching, and identity code:
+
+1. **No arbitrary wall-clock debounce, freshness, or sleep heuristics:** Drive state transitions strictly from actual protocol and lifecycle events (such as `Iap2Link` sequence/ACK state, authenticated HAP `Pair-Verify` `controller_id`, HAP-encrypted `POST /command disableBluetooth` `deviceID`, explicit `pipe(2)` / socket wakeups on teardown, and concrete teardown completion). `CLOCK_MONOTONIC` timers are permitted **only** as hard upper-bound safety watchdogs for genuinely unresponsive peers or hardware, never as debounce windows, ordering assumptions, or identity correlation heuristics.
+2. **Immutable per-session identity & strict 1:1 store bijection:** Every `controller_id <-> bt_mac` binding must carry explicit provenance (never inferred from ambient global "last seen" mutable variables), enforce strict 1:1 bijection without overwriting conflicts unless backed by cryptographic/protocol proof, and bind `SessionState.bt_mac` exclusively to the active session's own verified peer identity.
+3. **Explicit enum state machines with monotonic session/epoch guards:** Model lifecycle and switching modes as explicit enums paired with monotonic `session_id` / epoch counters so stale asynchronous callbacks and teardown notifications are guaranteed no-ops.
+4. **Never silently swallow inbound protocol frames:** Every suppressed, debounced, or rejected wire message must emit a structured `LIFE` diagnostic recording the exact causal state (never silent early return).
+
+## 6. Mandatory Verification Gate
 
 Before committing or opening a PR, all of the following **must** exit `0`:
 

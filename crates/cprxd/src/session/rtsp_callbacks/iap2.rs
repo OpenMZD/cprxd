@@ -210,6 +210,7 @@ pub(super) fn handle_wifi_iap2_event(state: &SharedRuntimeState, event: Iap2Even
         Iap2Event::CallState(cs) => handle_call_state(state, cs),
         other @ (Iap2Event::Authenticated
         | Iap2Event::WifiCredentialsSent
+        | Iap2Event::WifiConfigRequestSuppressedInFlight { .. }
         | Iap2Event::WifiCredentialsDeferred { .. }
         | Iap2Event::BtCallActivity { .. }) => {
             cprx_info!("Wi-Fi iAP2 event: {other:?}");

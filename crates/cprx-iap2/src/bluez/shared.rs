@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Shared BlueZ transport state, configuration, status events, and RAII concurrency guards.
 
+use super::RfcommConnectionSource;
 use super::disconnect::{BtAclDisconnectResult, dispatch_pending_disconnect};
 use super::policy::{
     AdapterPairingTracker, PageLaunchKind, PagePolicyGate, PageRuntimeState,
@@ -36,6 +37,7 @@ pub enum BtStatusEvent {
     },
     AclConnected {
         peer_mac: String,
+        source: RfcommConnectionSource,
     },
     BtBootstrapComplete {
         peer_mac: String,

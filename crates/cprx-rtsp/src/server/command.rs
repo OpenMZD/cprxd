@@ -2,7 +2,7 @@
 //! Inbound `POST /command` dispatcher (`modesChanged`, `changeModes`, `requestUI`, audio ducking,
 //! `disableBluetooth`, and in-session Wi-Fi iAP2 `iAPSendMessage`).
 
-use super::callbacks::RtspCallbacks;
+use super::callbacks::{DisableBluetoothAction, RtspCallbacks};
 use super::control::{ActiveSessionControl, InboundMainAudioAction};
 use super::modes::WireModesState;
 use crate::bplist::{self, Plist};
@@ -12,6 +12,7 @@ use crate::timesync::TimeSyncBoostHandle;
 use cprx_iap2::control::Iap2ControlSession;
 use cprx_iap2::link::{Iap2Link, LinkStreamParser};
 use cprx_mfi::MfiProvider;
+use std::net::IpAddr;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -83,6 +84,9 @@ impl WifiIap2Channel {
 }
 
 pub(super) struct CommandContext<'a> {
+    pub(super) session_id: u64,
+    pub(super) verified_controller_id: Option<&'a str>,
+    pub(super) peer_ip: IpAddr,
     pub(super) modes: &'a Arc<Mutex<WireModesState>>,
     pub(super) session_ctl: &'a ActiveSessionControl,
     pub(super) sess_stop: &'a Arc<SessionStopSignal>,
@@ -91,6 +95,7 @@ pub(super) struct CommandContext<'a> {
     pub(super) wifi_iap2: &'a mut WifiIap2Channel,
     pub(super) mfi: Option<&'a dyn MfiProvider>,
     pub(super) cb: &'a dyn RtspCallbacks,
+    pub(super) reject_reason: &'a mut Option<&'static str>,
 }
 
 fn status_ok() -> Plist {
@@ -276,8 +281,18 @@ pub(super) fn handle_command_at(
                 .and_then(|p| p.get("deviceID"))
                 .and_then(Plist::as_str)
                 .unwrap_or("");
-            ctx.cb.on_disable_bluetooth(dev_id);
-            status_ok()
+            match ctx.cb.on_disable_bluetooth(
+                ctx.session_id,
+                ctx.verified_controller_id,
+                ctx.peer_ip,
+                dev_id,
+            ) {
+                DisableBluetoothAction::Continue => status_ok(),
+                DisableBluetoothAction::RejectImposter => {
+                    *ctx.reject_reason = Some("imposter_bt_mismatch");
+                    Plist::dict(vec![("status", Plist::Int(-6700))])
+                }
+            }
         }
         "iAPSendMessage" => {
             handle_wifi_iap2_message(params, ctx);

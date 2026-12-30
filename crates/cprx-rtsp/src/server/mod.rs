@@ -15,7 +15,9 @@ mod tests;
 
 use std::time::Duration;
 
-pub use callbacks::{AudioStreamPorts, AudioStreamSetup, RtspCallbacks, ScreenStreamSetup};
+pub use callbacks::{
+    AudioStreamPorts, AudioStreamSetup, DisableBluetoothAction, RtspCallbacks, ScreenStreamSetup,
+};
 pub use control::{
     ActiveSessionControl, AudioOutputReadyTransition, AudioReadyWireAction, HostChangeModesOutcome,
 };

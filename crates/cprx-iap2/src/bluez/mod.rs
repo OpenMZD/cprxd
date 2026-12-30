@@ -48,6 +48,30 @@ pub use state::{
 };
 pub use transport::{AllowAllBtPolicy, BtPeerCache, BtTransportPolicy, LegacyFileBtPeerCache};
 
+/// Origin of an established Bluetooth iAP2 RFCOMM connection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RfcommConnectionSource {
+    /// Inbound phone connection accepted on the local iAP2 RFCOMM server profile.
+    Server,
+    /// Outbound BlueZ `Device1.ConnectProfile(IAP2_PHONE_UUID)` client profile connection.
+    Client,
+    /// Zero-D-Bus cold-boot direct `AF_BLUETOOTH` `BTPROTO_RFCOMM` connection.
+    DirectBoot,
+    /// Direct `AF_BLUETOOTH` `BTPROTO_RFCOMM` outbound page connection.
+    DirectPage,
+}
+
+impl RfcommConnectionSource {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Server => "server",
+            Self::Client => "client",
+            Self::DirectBoot => "direct_boot",
+            Self::DirectPage => "direct_page",
+        }
+    }
+}
+
 /// Maximum synchronous wait for BlueZ `Device1.Connected=false` after `WifiCredentialsSent`
 /// so `LMP_DETACH` completes over the air while `bt_coex_state=1` is still enabled.
 /// Real dual-radio `Device1.Disconnect()` teardown can take 380–2,450 ms under 2.4 GHz
@@ -161,6 +185,7 @@ pub fn late_bluez_suppress_wait_or_page(wifi_carplay_active: bool, paging_paused
 
 #[cfg(feature = "bluez-dbus")]
 pub mod dbus_impl {
+    pub use super::RfcommConnectionSource;
     pub use super::control::BluezControl;
     pub use super::dbus_ops::{
         CARPLAY_ACCESSORY_EIR_UUID, IAP2_ACCESSORY_UUID, IAP2_PHONE_UUID, IAP2_RFCOMM_CHANNEL,

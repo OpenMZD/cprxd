@@ -466,7 +466,7 @@ fn modes_transition_and_audio_diagnostics_log_loudly_without_spam() {
         hold: true,
     });
     assert_eq!(st.media.nav_split_state(), (true, true));
-    cb.on_session_ended("test_end");
+    cb.on_session_ended(1, "test_end");
     assert_eq!(
         st.media.nav_split_state(),
         (true, false),

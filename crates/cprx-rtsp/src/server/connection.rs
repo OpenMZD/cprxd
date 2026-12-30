@@ -8,7 +8,7 @@ use super::auth::{
 use super::callbacks::RtspCallbacks;
 use super::command::{CommandContext, WifiIap2Channel, handle_command};
 use super::control::ActiveSessionControl;
-use super::listener::{PollFdResult, RtspAcceptContext, poll_fd_readable};
+use super::listener::{PollFdResult, RtspAcceptContext, poll_fd_readable_or_wake};
 use super::modes::WireModesState;
 use super::phase::{RtspSessionPhase, extract_uri_path, resolve_peer_ip_scope};
 use super::setup::{SetupContext, handle_setup};
@@ -57,6 +57,8 @@ pub(super) struct RtspConnection {
     pair_setup: PairSetupSession,
     pair_verify: PairVerifySession,
     phase: RtspSessionPhase,
+    session_id: Option<u64>,
+    verified_controller_id: Option<String>,
     info_advertised_audio_unready: bool,
     event_tx: Option<ReverseEventSender>,
     timesync_boost: Option<TimeSyncBoostHandle>,
@@ -98,6 +100,8 @@ impl RtspConnection {
             pair_setup: PairSetupSession::new(),
             pair_verify: PairVerifySession::new(),
             phase: RtspSessionPhase::PreAuth,
+            session_id: None,
+            verified_controller_id: None,
             info_advertised_audio_unready: false,
             event_tx: None,
             timesync_boost: None,
@@ -128,6 +132,8 @@ impl RtspConnection {
             pair_setup: &mut self.pair_setup,
             pair_verify: &mut self.pair_verify,
             phase: &mut self.phase,
+            session_id: &mut self.session_id,
+            verified_controller_id: &mut self.verified_controller_id,
             info_advertised_audio_unready: &mut self.info_advertised_audio_unready,
             liveness: &self.liveness,
         }
@@ -153,7 +159,8 @@ impl RtspConnection {
         if self.conn.has_buffered_data() {
             return PollWait::Readable;
         }
-        match poll_fd_readable(self.conn.raw_fd(), 250) {
+        match poll_fd_readable_or_wake(self.conn.raw_fd(), self.sess_stop.wake_fd(), 250) {
+            PollFdResult::Woken | PollFdResult::Interrupted => PollWait::Continue,
             PollFdResult::Timeout => {
                 if let Some(reason) = self
                     .phase
@@ -164,7 +171,6 @@ impl RtspConnection {
                     PollWait::Continue
                 }
             }
-            PollFdResult::Interrupted => PollWait::Continue,
             PollFdResult::Error => PollWait::Break("poll_error"),
             PollFdResult::Ready(revents) => {
                 if (revents & (libc::POLLERR | libc::POLLNVAL)) != 0
@@ -234,7 +240,8 @@ impl RtspConnection {
                 &self.modes,
                 self.info_advertised_audio_unready,
             );
-            self.cb.on_session_live(self.device_name.clone(), tx);
+            self.cb
+                .on_session_live(self.session_id.unwrap_or(0), self.device_name.clone(), tx);
             if let Some(action) = hold_action {
                 self.cb.on_main_audio_hold(&format!(
                     "trigger=session_live action={}",
@@ -250,7 +257,11 @@ impl RtspConnection {
         if let Err(action) = self.require_authorized(cseq) {
             return action;
         }
+        let mut reject_reason = None;
         let mut ctx = CommandContext {
+            session_id: self.session_id.unwrap_or(0),
+            verified_controller_id: self.verified_controller_id.as_deref(),
+            peer_ip: self.peer_ip,
             modes: &self.modes,
             session_ctl: &self.session_ctl,
             sess_stop: &self.sess_stop,
@@ -259,11 +270,16 @@ impl RtspConnection {
             wifi_iap2: &mut self.wifi_iap2,
             mfi: self.mfi.as_deref(),
             cb: self.cb.as_ref(),
+            reject_reason: &mut reject_reason,
         };
         let resp_pl = handle_command(req, &mut ctx);
         let body = bplist::encode(&resp_pl).unwrap_or_default();
         let resp = RtspResponse::ok(cseq, Some("application/x-apple-binary-plist"), body);
-        self.write_bytes(&resp.encode())
+        let action = self.write_bytes(&resp.encode());
+        if let Some(reason) = reject_reason {
+            return DispatchAction::Break(Some(reason));
+        }
+        action
     }
 
     fn handle_teardown(&mut self, req: &RtspRequest, cseq: &str) -> DispatchAction {
@@ -468,7 +484,8 @@ impl RtspConnection {
             self.cb.on_teardown_audio(102);
             self.cb
                 .on_session_liveness_summary(final_reason, self.liveness.snapshot(Instant::now()));
-            self.cb.on_session_ended(final_reason);
+            self.cb
+                .on_session_ended(self.session_id.unwrap_or(0), final_reason);
         }
         self.cb.on_rtsp_closed(session_installed);
     }

@@ -50,7 +50,7 @@ impl ConnectionPolicyInner {
                 inbound_guard_until,
                 ..
             } => {
-                if !in_pairing && now < inbound_guard_until {
+                if now < inbound_guard_until {
                     up == target_mac
                 } else {
                     !self.is_bt_mac_suppressed(&up, now)
@@ -92,6 +92,21 @@ impl ConnectionPolicyInner {
                 || (self.active_connect_target(now).is_none()
                     && self.user_disconnected_scope() != Some(true));
         };
+        // Never wipe an active `TargetedConnect` back to `HoldMode::Open` even if BlueZ's
+        // lagging `Discoverable=true` edge is still settling after `ConnectSession(target)`.
+        if let HoldMode::TargetedConnect {
+            ref target_mac,
+            inbound_guard_until,
+            ..
+        } = self.hold
+            && now < inbound_guard_until
+        {
+            if up == *target_mac {
+                self.release_peer(Some(&up), None);
+                return true;
+            }
+            return false;
+        }
         if in_pairing || self.is_pairing_hold_active(now) {
             self.release_peer(Some(&up), None);
             self.pin_displaced_peers_indefinitely();
@@ -99,23 +114,22 @@ impl ConnectionPolicyInner {
             return true;
         }
         match self.hold.clone() {
-            HoldMode::TargetedConnect {
-                target_mac,
-                inbound_guard_until,
-                ..
-            } => {
-                if now < inbound_guard_until {
-                    up == target_mac
-                } else {
-                    !self.is_bt_mac_suppressed(&up, now)
+            HoldMode::TargetedConnect { .. } | HoldMode::Open => {
+                if self.is_bt_mac_cleared_only(&up, now) {
+                    self.release_peer(Some(&up), None);
+                    return true;
                 }
+                !self.is_bt_mac_suppressed(&up, now)
             }
-            HoldMode::Open => !self.is_bt_mac_suppressed(&up, now),
             HoldMode::PairingWindow {
                 restore_user_disconnect: None,
                 ..
             } => {
                 self.prune_expired(now);
+                if self.is_bt_mac_cleared_only(&up, now) {
+                    self.release_peer(Some(&up), None);
+                    return true;
+                }
                 !self.is_bt_mac_suppressed(&up, now)
             }
             HoldMode::UserDisconnected { scoped_to_mac }

@@ -123,12 +123,17 @@ fn siri_preemption_exact_ios_timeline_silences_main_high_media_and_trailing_rtp_
     assert_eq!(m.media_underrun_count(), 0);
 
     // 5) T+250 ms: Voice stream opens (stream_type=100 speechRecognition) + T+300 ms Siri chime PCM.
+    //    Repeated idempotent MODES_CHANGED updates (speech=ctrl(2) recognizing -> speech=ctrl(1)
+    //    speaking) must NOT re-arm ALSA drop or disturb Voice playback (even when self.voice is empty).
     m.on_stream_opened(MixerLane::Voice, 1_270);
+    let _ = m.set_modes_preemption(true, 1_275);
+    assert!(
+        !m.take_preempt_alsa_drop(true),
+        "idempotent set_modes_preemption(true) must not re-arm ALSA drop"
+    );
+
     let chime = stereo_tone(PERIOD_FRAMES * 4, 5_000, 5_000);
     m.push_pcm(MixerLane::Voice, &chime, 1_320);
-
-    // Repeated idempotent MODES_CHANGED updates (speech=ctrl(2) recognizing -> speech=ctrl(1) speaking)
-    // must NOT disturb active Voice playback or re-trigger ALSA drop.
     let _ = m.set_modes_preemption(true, 1_325);
     assert!(!m.take_preempt_alsa_drop(true));
 
@@ -518,4 +523,63 @@ fn mixer_worker_refuses_alsa_drop_when_alt_prompt_is_active_and_purges_recent_dm
 
     stop.store(true, Ordering::Release);
     mixer.signal_wake();
+}
+
+#[test]
+fn voice_arrival_during_write_frames_window_still_drops_media_alsa_dma_without_touching_voice_ring()
+{
+    let mut out = [0i16; PERIOD_FRAMES * 2];
+
+    // 1) Active MainHighAudio music draining into ALSA; Voice opens + pushes first chime packet
+    //    inside the 10 ms `write_frames()` window BEFORE MixerWorker calls `take_preempt_alsa_drop`.
+    let mut m = MixerCore::new(false);
+    m.on_stream_opened_with_profile(
+        MixerLane::Media,
+        Some(MediaLaneProfile::MainHighBurst),
+        1_000,
+    );
+    let music = stereo_tone(MAIN_HIGH_TARGET_FRAMES + PERIOD_FRAMES, 12_000, -12_000);
+    m.push_pcm(MixerLane::Media, &music, 1_000);
+    let (had_music, _) = m.mix_period(&mut out, 1_010);
+    assert!(had_music && out[0] == 12_000);
+
+    // Preemption engages via direct Voice open (without prior MODES_CHANGED) and first chime packet
+    // arrives before the worker finishes its current ALSA `write_frames()` period.
+    m.on_stream_opened(MixerLane::Voice, 1_015);
+    let chime = stereo_tone(PERIOD_FRAMES * 2, 5_000, 5_000);
+    m.push_pcm(MixerLane::Voice, &chime, 1_016);
+    assert!(!m.voice.is_empty());
+
+    // ALSA DMA drop MUST still execute (purging stale Media DMA and canceling Media de-click fade)
+    // while leaving the unmixed `self.voice` software ring completely intact.
+    assert!(
+        m.take_preempt_alsa_drop(true),
+        "post-preemption Voice arrival before mix_period must not defeat Media ALSA DMA purge"
+    );
+    assert_eq!(m.media_declick_fade(), MediaDeclickFade::Idle);
+    assert!(!m.voice.is_empty());
+
+    // Immediate next mix_period emits 100% pure Voice chime PCM from frame 0 with zero Media fade!
+    for step in 0..2u64 {
+        let (had, _) = m.mix_period(&mut out, 1_020 + step * 10);
+        assert!(had);
+        assert!(
+            out.iter().all(|&s| s == 5_000),
+            "Voice period {step} must contain pure Voice PCM with zero Media fade bleed"
+        );
+    }
+
+    // 2) Pre-existing Voice tail already present in `self.voice` BEFORE preemption engages must
+    //    NOT arm ALSA DMA drop.
+    let mut m_pre = MixerCore::new(false);
+    let pre_media = stereo_tone(PREFILL_FRAMES + PERIOD_FRAMES * 2, 10_000, 10_000);
+    m_pre.push_pcm(MixerLane::Media, &pre_media, 2_000);
+    let (had_pre, _) = m_pre.mix_period(&mut out, 2_010);
+    assert!(had_pre);
+    m_pre.push_pcm(MixerLane::Voice, &chime, 2_012);
+    let _ = m_pre.set_modes_preemption(true, 2_015);
+    assert!(
+        !m_pre.take_preempt_alsa_drop(true),
+        "pre-existing Voice audio before preemption entry must refuse ALSA DMA drop"
+    );
 }

@@ -67,20 +67,25 @@ impl MixerCore {
         let was_draining = self
             .media_state
             .silence_for_preemption(&mut self.media, fade_start);
-        if was_draining || had_recent_media {
+        // Gate ALSA DMA drop on `self.voice.is_empty()` at preemption entry so any pre-existing
+        // undrained Voice tail is never clipped; Voice packets arriving *after* preemption entry
+        // sit safely in `self.voice` until `mix_period()`, so dropping stale Media DMA before
+        // `mix_period()` never touches them.
+        if (was_draining || had_recent_media) && self.voice.is_empty() {
             self.preempt_drop_pending = true;
         }
     }
 
     /// Consumes a pending preemption ALSA drop request for `MixerWorker`.
-    /// Returns `true` iff `sink_is_open` and both `alt` and `voice` rings are empty so dropping
-    /// ALSA DMA purges stale `Media` frames immediately without popping active prompts or voice.
+    /// Returns `true` iff `sink_is_open` and `alt` is empty so dropping ALSA DMA purges stale
+    /// `Media` frames immediately without popping active `AltPrompt` audio (unmixed post-preemption
+    /// `Voice` frames remain intact in `self.voice` for the immediate `mix_period()`).
     pub(super) fn take_preempt_alsa_drop(&mut self, sink_is_open: bool) -> bool {
         if !self.preempt_drop_pending {
             return false;
         }
         self.preempt_drop_pending = false;
-        if sink_is_open && self.alt.is_empty() && self.voice.is_empty() {
+        if sink_is_open && self.alt.is_empty() {
             self.media_state.cancel_declick_fade();
             true
         } else {
@@ -450,6 +455,7 @@ impl MixerCore {
     /// Mixes one period (`out_lr.len() / 2` stereo frames) at 48 kHz.
     /// Returns `(had_any_audio, edge_events)`.
     pub fn mix_period(&mut self, out_lr: &mut [i16], now_ms: u64) -> (bool, MixerEdgeEvents) {
+        self.preempt_drop_pending = false;
         let frames = out_lr.len() / 2;
         let mut had_audio = false;
 

@@ -403,7 +403,8 @@ impl RtspCallbacks for DaemonRtspCallbacks {
         if self.state.record_modes_transition(m) {
             cprx_life!("MODES_CHANGED", "dir=ios {}", format_wire_modes_summary(m));
         }
-        // Preempt AltAudioState whenever Siri speech or PhoneCall mode is active (§11.2)
+        // Preempt AltAudioState and purge buffered Media whenever Siri speech or PhoneCall mode
+        // is active (§11.2) so stale music cannot bleed onto the louder Voice/Call channel.
         let siri_or_call = m.speech_entity != 0 || m.phone_call_entity != 0;
         if let Some(mixer) = self.state.audio_mixer() {
             mixer.set_modes_preemption(siri_or_call);

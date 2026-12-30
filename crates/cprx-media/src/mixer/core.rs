@@ -5,8 +5,8 @@ use super::duck_split::{DuckController, NavSplitController};
 use super::lanes::{AltPromptState, MediaTrackState, build_ring_stats_snapshot};
 use super::ring::LaneRing;
 use super::{
-    ALT_PREFILL_FRAMES, AudioRingStats, IDLE_CLOSE_MS, MAX_RING_FRAMES, MEDIA_MAX_RING_FRAMES,
-    MediaLaneProfile, MixerEdgeEvents, MixerLane, db_to_linear,
+    ALT_PREFILL_FRAMES, AudioRingStats, IDLE_CLOSE_MS, MAX_RING_FRAMES, MEDIA_ALSA_DMA_WINDOW_MS,
+    MEDIA_MAX_RING_FRAMES, MediaLaneProfile, MixerEdgeEvents, MixerLane, db_to_linear,
 };
 use std::time::Duration;
 
@@ -27,6 +27,7 @@ pub struct MixerCore {
     duck: DuckController,
     nav_split: NavSplitController,
     modes_siri_or_call: bool,
+    preempt_drop_pending: bool,
     effective_alt: bool,
     last_audio_ms: Option<u64>,
 }
@@ -45,8 +46,48 @@ impl MixerCore {
             duck: DuckController::new(),
             nav_split: NavSplitController::new(bose_nav_split),
             modes_siri_or_call: false,
+            preempt_drop_pending: false,
             effective_alt: false,
             last_audio_ms: None,
+        }
+    }
+
+    #[inline]
+    pub fn is_siri_or_call(&self) -> bool {
+        self.open_voice_streams > 0 || self.modes_siri_or_call
+    }
+
+    fn on_preemption_engaged(&mut self, now_ms: u64) {
+        let fade_start = self
+            .nav_split
+            .split_media_sample(self.media_state.last_sample());
+        let had_recent_media = self
+            .media_state
+            .had_recent_output(now_ms, MEDIA_ALSA_DMA_WINDOW_MS);
+        let was_draining = self
+            .media_state
+            .silence_for_preemption(&mut self.media, fade_start);
+        if was_draining || had_recent_media {
+            self.preempt_drop_pending = true;
+        }
+    }
+
+    /// Consumes a pending preemption ALSA drop request for `MixerWorker`.
+    /// Returns `true` iff `sink_is_open` and both `alt` and `voice` rings are empty so dropping
+    /// ALSA DMA purges stale `Media` frames immediately without popping active prompts or voice.
+    pub(super) fn take_preempt_alsa_drop(&mut self, sink_is_open: bool) -> bool {
+        if !self.preempt_drop_pending {
+            return false;
+        }
+        self.preempt_drop_pending = false;
+        if sink_is_open && self.alt.is_empty() && self.voice.is_empty() {
+            self.media_state.cancel_declick_fade();
+            true
+        } else {
+            if !sink_is_open {
+                self.media_state.cancel_declick_fade();
+            }
+            false
         }
     }
 
@@ -106,9 +147,15 @@ impl MixerCore {
         media_profile: Option<MediaLaneProfile>,
         now_ms: u64,
     ) -> MixerEdgeEvents {
+        let was_preempted = self.is_siri_or_call();
         match lane {
             MixerLane::AltPrompt => self.alt_state.on_opened(),
-            MixerLane::Voice => self.open_voice_streams += 1,
+            MixerLane::Voice => {
+                self.open_voice_streams += 1;
+                if !was_preempted {
+                    self.on_preemption_engaged(now_ms);
+                }
+            }
             MixerLane::Media => self.media_state.on_opened(&mut self.media, media_profile),
         }
         self.recompute_edges(now_ms)
@@ -123,14 +170,31 @@ impl MixerCore {
             MixerLane::AltPrompt => self.alt_state.on_closed(&mut self.alt, now_ms),
             MixerLane::Voice => {
                 self.open_voice_streams = self.open_voice_streams.saturating_sub(1);
+                if !self.is_siri_or_call() {
+                    self.preempt_drop_pending = false;
+                }
             }
-            MixerLane::Media => self.media_state.on_closed(),
+            MixerLane::Media => {
+                self.media_state.on_closed();
+                if self.is_siri_or_call()
+                    && (!self.media.is_empty() || self.media_state.has_buffered_resampler())
+                {
+                    self.media_state.clear_lane(&mut self.media);
+                }
+            }
         }
         self.recompute_edges(now_ms)
     }
 
     pub fn set_modes_preemption(&mut self, siri_or_call: bool, now_ms: u64) -> MixerEdgeEvents {
+        let was_preempted = self.is_siri_or_call();
         self.modes_siri_or_call = siri_or_call;
+        let now_preempted = self.is_siri_or_call();
+        if !was_preempted && now_preempted {
+            self.on_preemption_engaged(now_ms);
+        } else if !now_preempted {
+            self.preempt_drop_pending = false;
+        }
         self.recompute_edges(now_ms)
     }
 
@@ -175,6 +239,7 @@ impl MixerCore {
 
     /// Clears all three lanes (used on full session reset).
     pub fn flush(&mut self) {
+        self.preempt_drop_pending = false;
         self.media_state.clear_lane(&mut self.media);
         self.alt.clear();
         self.alt_state.clear_forced_flush();
@@ -186,8 +251,10 @@ impl MixerCore {
     /// (unless `Media` is already empty and `AltPrompt` is the sole open prompt stream).
     /// Returns `true` iff both `alt` and `voice` rings are empty so ALSA `DROP` won't pop them.
     pub fn flush_media(&mut self) -> bool {
+        self.preempt_drop_pending = false;
         if !self.media.is_empty()
             || self.media_state.has_buffered_resampler()
+            || self.media_state.is_declick_active()
             || !self.alt_state.is_open()
         {
             self.media_state.clear_lane(&mut self.media);
@@ -205,6 +272,7 @@ impl MixerCore {
         self.voice.clear();
         self.open_voice_streams = 0;
         self.modes_siri_or_call = false;
+        self.preempt_drop_pending = false;
         self.duck.reset_session();
         self.nav_split.reset_session();
         self.last_audio_ms = None;
@@ -218,6 +286,9 @@ impl MixerCore {
         now_ms: u64,
     ) -> MixerEdgeEvents {
         if stereo_48k.len() < 2 {
+            return MixerEdgeEvents::default();
+        }
+        if lane == MixerLane::Media && self.is_siri_or_call() {
             return MixerEdgeEvents::default();
         }
         self.last_audio_ms = Some(now_ms);
@@ -335,7 +406,7 @@ impl MixerCore {
     /// Computes `(siri_or_call, effective_alt_raw, want_split)` from current stream/duck/hold state.
     fn compute_split_state(&self, now_ms: u64) -> (bool, bool, bool) {
         let live_alt_stream = self.alt_state.is_live(&self.alt, now_ms);
-        let siri_or_call = self.open_voice_streams > 0 || self.modes_siri_or_call;
+        let siri_or_call = self.is_siri_or_call();
         let effective_alt_raw = !siri_or_call && (live_alt_stream || self.duck.is_active());
         let want_split = self.nav_split.want_split(siri_or_call, effective_alt_raw);
         (siri_or_call, effective_alt_raw, want_split)
@@ -399,7 +470,7 @@ impl MixerCore {
             let duck_gain = self.duck.advance_frame(effective_duck_target);
             let (ml_raw, mr_raw) =
                 self.media_state
-                    .pop_frame(&mut self.media, media_ratio, &mut had_audio);
+                    .pop_frame(&mut self.media, media_ratio, now_ms, &mut had_audio);
             let a = self.alt.pop_frame();
             let v = self.voice.pop_frame();
             if a.is_some() || v.is_some() {

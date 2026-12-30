@@ -189,14 +189,21 @@ impl<S: StereoPlaybackSink> MixerWorker<S> {
                 }
             }
 
-            let (had_audio, should_close, edges, ring_emit) = {
+            let (had_audio, should_close, edges, ring_emit) = loop {
                 let Ok(mut c) = self.shared.core.lock() else {
-                    break;
+                    self.sink.close();
+                    self.drain_xruns();
+                    return;
                 };
+                if c.take_preempt_alsa_drop(self.sink.is_open()) {
+                    drop(c);
+                    self.sink.drop_and_prepare();
+                    continue;
+                }
                 let (had, ed) = c.mix_period(&mut period_buf, now);
                 let idle = c.should_close_idle(now);
                 let emit = self.ring_stats.poll(&mut c, Instant::now());
-                (had, idle, ed, emit)
+                break (had, idle, ed, emit);
             };
             dispatch_edges(&*self.shared.cb, edges);
             if let Some(stats) = ring_emit {

@@ -312,6 +312,21 @@ impl NavSplitController {
     }
 
     #[inline]
+    pub(super) fn split_media_sample(&self, sample: (i16, i16)) -> (i16, i16) {
+        if self.alpha <= 0.0 {
+            return sample;
+        }
+        let m_l = f32::from(sample.0);
+        let m_r = f32::from(sample.1);
+        let alpha = self.alpha;
+        let out_l = (m_l * (1.0 - alpha)).round().clamp(-32768.0, 32767.0) as i16;
+        let out_r = (0.5 * alpha * m_l + (1.0 - 0.5 * alpha) * m_r)
+            .round()
+            .clamp(-32768.0, 32767.0) as i16;
+        (out_l, out_r)
+    }
+
+    #[inline]
     pub(super) fn mix_channels(
         &self,
         siri_or_call: bool,

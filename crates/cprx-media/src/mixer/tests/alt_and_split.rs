@@ -338,6 +338,17 @@ fn alt_prompt_80ms_prefill_absorbs_60ms_jitter_and_tracks_starvation_and_close()
     assert!(!m.ring_stats_snapshot().alt_open);
 }
 
+fn assert_preemption_disables_hw_split_bypass_and_clears_media(m_hw: &mut MixerCore) {
+    m_hw.on_duck_audio(-14.0, 500.0, 400);
+    assert!(m_hw.hw_split_bypass_active(400));
+    assert!(m_hw.media_ring_frames() > 0);
+    let _ = m_hw.set_modes_preemption(true, 405);
+    assert!(!m_hw.hw_split_bypass_active(405));
+    assert_eq!(m_hw.media_ring_frames(), 0);
+    let _ = m_hw.set_modes_preemption(false, 406);
+    assert!(m_hw.hw_split_bypass_active(406));
+}
+
 #[test]
 fn hardware_split_bypasses_polite_software_duck_honors_deep_mute_and_preserves_non_split() {
     let mut out = [0i16; PERIOD_FRAMES * 2];
@@ -357,10 +368,6 @@ fn hardware_split_bypasses_polite_software_duck_honors_deep_mute_and_preserves_n
         let _ = m_hw.mix_period(&mut out, 130 + step * 10);
         assert!((out[(PERIOD_FRAMES - 1) * 2 + 1] - 6_000).abs() <= 10);
     }
-    let _ = m_hw.set_modes_preemption(true, 225);
-    assert!(!m_hw.hw_split_bypass_active(225));
-    let _ = m_hw.set_modes_preemption(false, 226);
-    assert!(m_hw.hw_split_bypass_active(226));
     let e_unduck = m_hw.on_unduck_audio(0.0, 500.0, 230);
     assert_eq!(e_unduck.alt_audio_state, Some(false));
     assert!(!m_hw.hw_split_bypass_active(230));
@@ -383,6 +390,9 @@ fn hardware_split_bypasses_polite_software_duck_honors_deep_mute_and_preserves_n
     let _ = m_hw.mix_period(&mut out, 350);
     assert!((out[(PERIOD_FRAMES - 1) * 2] - 10_000).abs() <= 10);
     assert!((out[(PERIOD_FRAMES - 1) * 2 + 1] - 2_000).abs() <= 10);
+
+    // 2b) Speech/call preemption disables hardware-split bypass AND purges buffered Media:
+    assert_preemption_disables_hw_split_bypass_and_clears_media(&mut m_hw);
 
     // 3) Non-split vehicle + `-14.0 dB` duck:
     let mut m_sw = MixerCore::new(false);

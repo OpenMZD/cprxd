@@ -2,4 +2,5 @@
 
 mod alt_and_split;
 mod media_drift;
+mod speech_preemption;
 mod track_switch_and_handle;

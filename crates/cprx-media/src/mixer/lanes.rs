@@ -18,6 +18,7 @@ pub(super) struct MediaTrackState {
     win_min_frames: Option<usize>,
     win_max_frames: usize,
     last_sample: (i16, i16),
+    last_mixed_ms: Option<u64>,
     declick_fade: MediaDeclickFade,
 }
 
@@ -33,6 +34,7 @@ impl MediaTrackState {
             win_min_frames: None,
             win_max_frames: 0,
             last_sample: (0, 0),
+            last_mixed_ms: None,
             declick_fade: MediaDeclickFade::Idle,
         }
     }
@@ -80,12 +82,56 @@ impl MediaTrackState {
         self.drift_ppm = 0;
     }
 
+    pub(super) fn last_sample(&self) -> (i16, i16) {
+        self.last_sample
+    }
+
+    pub(super) fn had_recent_output(&self, now_ms: u64, window_ms: u64) -> bool {
+        self.last_mixed_ms
+            .is_some_and(|t| now_ms.saturating_sub(t) <= window_ms)
+    }
+
+    pub(super) fn cancel_declick_fade(&mut self) {
+        self.declick_fade.cancel();
+        self.last_sample = (0, 0);
+        self.last_mixed_ms = None;
+    }
+
     pub(super) fn clear_lane(&mut self, ring: &mut LaneRing) {
         ring.clear();
         self.resampler.reset();
         self.last_sample = (0, 0);
+        self.last_mixed_ms = None;
         self.declick_fade.cancel();
         self.reset_drift();
+    }
+
+    /// Clears buffered `Media` PCM, resampler carry, and drift tracking when speech/call
+    /// preemption engages. Returns `true` if `Media` was actively draining (arming a 2 ms
+    /// click-free de-click fade from `fade_start` in case ALSA cannot be dropped immediately).
+    pub(super) fn silence_for_preemption(
+        &mut self,
+        ring: &mut LaneRing,
+        fade_start: (i16, i16),
+    ) -> bool {
+        let was_draining =
+            ring.primed || self.resampler.has_next() || self.declick_fade.is_active();
+        ring.clear();
+        self.resampler.reset();
+        self.reset_drift();
+        self.reset_window_bounds();
+        if was_draining {
+            self.declick_fade.arm(fade_start);
+            self.last_sample = if self.declick_fade.is_active() {
+                fade_start
+            } else {
+                (0, 0)
+            };
+        } else {
+            self.last_sample = (0, 0);
+            self.declick_fade.cancel();
+        }
+        was_draining
     }
 
     pub(super) fn on_opened(
@@ -175,15 +221,18 @@ impl MediaTrackState {
         &mut self,
         ring: &mut LaneRing,
         ratio: f64,
+        now_ms: u64,
         had_audio: &mut bool,
     ) -> (i16, i16) {
         if let Some((l, r)) = self.resampler.pop_frame(ring, ratio) {
             self.declick_fade.cancel();
             self.last_sample = (l, r);
+            self.last_mixed_ms = Some(now_ms);
             *had_audio = true;
             (l, r)
         } else if let Some((fl, fr)) = self.declick_fade.next_sample() {
             self.last_sample = (fl, fr);
+            self.last_mixed_ms = Some(now_ms);
             *had_audio = true;
             (fl, fr)
         } else {

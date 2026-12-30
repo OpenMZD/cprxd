@@ -77,9 +77,13 @@ pub const NAV_PRE_SPLIT_TIMEOUT_MS: u64 = 30;
 pub const NAV_SILENCE_HOLD_MS: u64 = 180;
 pub const NON_SILENT_PEAK_THRESHOLD: i16 = 64;
 /// Click-free linear fade-out ramp (`2 ms` = `96` frames @ 48 kHz) applied when a freshly
-/// reopened `Media` stream (`0 -> 1`, e.g. `44.1 kHz <-> 48 kHz` track switch) clears a
-/// draining prior-track tail and re-arms jitter prefill.
+/// reopened `Media` stream (`0 -> 1`, e.g. `44.1 kHz <-> 48 kHz` track switch) or speech/call
+/// preemption clears a draining `Media` tail without dropping ALSA.
 pub const MEDIA_DECLICK_FADE_FRAMES: u16 = 96;
+/// Window covering the ALSA playback DMA buffer (`60 ms` nominal, up to ~`128 ms` fallback) so
+/// speech/call preemption still purges recently written `Media` frames from ALSA DMA even if the
+/// software `Media` ring just drained empty.
+pub const MEDIA_ALSA_DMA_WINDOW_MS: u64 = 150;
 
 /// Converts AirPlay `duckAudio` / `unduckAudio` decibel attenuation (`-144.0..=0.0 dB`) to linear
 /// amplitude gain (`0.0..=1.0`). Values `<= -144.0 dB` map to exact silence (`0.0`).

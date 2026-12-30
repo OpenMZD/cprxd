@@ -12,13 +12,13 @@
 2. [End-to-End Connection Lifecycle](#2-end-to-end-connection-lifecycle)
 3. [Hardware MFi 2.0C Coprocessor (`/dev/i2c-2 @ 0x10`)](#3-hardware-mfi-20c-coprocessor-devi2c-2--0x10)
 4. [802.11 Wireless AP Vendor Information Element](#4-80211-wireless-ap-vendor-information-element)
-5. [Bluetooth (BlueZ D-Bus) & iAP2 Bootstrap + Control Session](#5-bluetooth-bluez-dbus--iap2-bootstrap--control-session)
+5. [Bluetooth (BlueZ D-Bus) & iAP2 Bootstrap + Control Session](#5-bluetooth-bluez-d-bus--iap2-bootstrap--control-session)
 6. [mDNS / DNS-SD Service Discovery (RFC 6762 / RFC 6763)](#6-mdns--dns-sd-service-discovery-rfc-6762--rfc-6763)
 7. [HAP Pairing, Session Verification, Stream Encryption & Key Storage](#7-hap-pairing-session-verification-stream-encryption--key-storage)
 8. [AirPlay CarPlay RTSP Control Channel & Reverse Event Channel](#8-airplay-carplay-rtsp-control-channel--reverse-event-channel)
 9. [USB HID Report Descriptors & Input Report Layouts](#9-usb-hid-report-descriptors--input-report-layouts)
 10. [Screen Video TCP Stream (H.264 AVCC → Annex-B)](#10-screen-video-tcp-stream-h264-avcc--annex-b)
-11. [RTP Audio Streams, GPL-3.0 Codecs, Spoken Nav Classification, Bose L/R Split & ALSA Mixer](#11-rtp-audio-streams-gpl-30-codecs-spoken-nav-classification-bose-lr-split--alsa-mixer)
+11. [RTP Audio Streams, GPL-3.0 Codecs, Spoken Nav Classification, L/R Split & ALSA Mixer](#11-rtp-audio-streams-gpl-30-codecs-spoken-nav-classification-lr-split--alsa-mixer)
 12. [Timing Synchronization (Apple RTCP TimeSync / NTP)](#12-timing-synchronization-apple-rtcp-timesync--ntp)
 13. [Wire Test Vectors](#13-wire-test-vectors)
 
@@ -30,14 +30,14 @@
 
 | Subsystem | Target Hardware Specification | Mandatory `cprxd` Optimization & Design Rule |
 |---|---|---|
-| **CPU** | Dual-core ARMv7-A Cortex-A9 (i.MX6D / i.MX6Q, `-C target-feature=+neon`, VFPv3-D16, **NO AES-NI / NO ARMv8 crypto extensions**) | Use **ARMv7 NEON-accelerated ChaCha20-Poly1305** (and NEON `vrev16q_u8` L16 byte-swap where applicable), in-place zero-allocation packet decryption on Screen and Audio hot loops, `opt-level = 3` on crypto/media hot paths, and strict 2-core thread discipline (minimal worker threads, event-driven I/O, **zero busy-spin loops**). |
-| **RAM & Bus** | 1 GiB DDR3 with shared AXI bus (contended concurrently by Vivante GC2000 3D GPU + CODA960 VPU + IPU2 camera capture) | Minimize DDR buffer copies: decrypt Screen/Audio frames **in-place** directly inside pre-allocated ring/socket write buffers. Target **`< 3.0 MiB` stripped release binary** (soft bloat guardrail) and **`< 6 MB` steady-state `VmRSS`**. |
-| **Wi-Fi / BT Radio** | TI WL1285Q / WL1837MOD 2.4 GHz-only 1×1 combo Wi-Fi + BT (`beacon_int=40`, `uapsd=0`, AP EDCA `BE CWmax=63`, `VO/VI AIFS=1`) | Keep Reverse Event / HID TCP in `AC_BE` (`0x00`) by default (opt-in `AC_VO = 0xC0` via `CPRX_EV_AC_VO=1`), use `TCP_QUICKACK = 1` on Event/Control sockets and a one-shot trailing `TCP_QUICKACK` flush (`1` then `0`) per completed Screen frame, **do NOT clamp Screen TCP `SO_RCVBUF`** (let Linux TCP DRS scale naturally), and bound uplink Siri/call mic UDP `SO_SNDBUF = 32 KiB` (`64 KiB` kernel effective, `AC_BE = 0x00`). Disconnect Bluetooth ACL after Wi-Fi CarPlay is online (`disableBluetooth`). |
-| **Video Hardware** | Hardware H.264 decoder via `--vpu-sock` (e.g. `/run/mzd/vpu-stream.sock`, `800×480 @ 60 fps`, Annex-B H.264) | **Zero software H.264 decoding inside `cprxd`!** Perform fast in-place AVCC→Annex-B start-code rewriting, prepend cached `SPS+PPS` on keyframes/reconnects, and write `[u32_le len][Annex-B]` straight to `--vpu-sock` (`SO_SNDBUF = 1 MiB`). |
+| **CPU** | Embedded dual-core ARMv7-A Cortex-A9 class SoCs (`-C target-feature=+neon`, VFPv3-D16, **NO AES-NI / NO ARMv8 crypto extensions**) | Use **ARMv7 NEON-accelerated ChaCha20-Poly1305** (and NEON `vrev16q_u8` L16 byte-swap where applicable), in-place zero-allocation packet decryption on Screen and Audio hot loops, `opt-level = 3` on crypto/media hot paths, and strict 2-core thread discipline (minimal worker threads, event-driven I/O, **zero busy-spin loops**). |
+| **RAM & Bus** | Constrained embedded RAM with shared memory bus (contended concurrently by host 3D GPU, hardware video decoder, and camera capture) | Minimize DDR buffer copies: decrypt Screen/Audio frames **in-place** directly inside pre-allocated ring/socket write buffers. Target **`< 3.0 MiB` stripped release binary** (soft bloat guardrail) and **`< 6 MB` steady-state `VmRSS`**. |
+| **Wi-Fi / BT Radio** | 2.4 GHz 1×1 combo Wi-Fi + BT radios (e.g. `beacon_int=40`, `uapsd=0`, AP EDCA `BE CWmax=63`, `VO/VI AIFS=1`) | Keep Reverse Event / HID TCP in `AC_BE` (`0x00`) by default (opt-in `AC_VO = 0xC0` via `CPRX_EV_AC_VO=1`), use `TCP_QUICKACK = 1` on Event/Control sockets and a one-shot trailing `TCP_QUICKACK` flush (`1` then `0`) per completed Screen frame, **do NOT clamp Screen TCP `SO_RCVBUF`** (let Linux TCP DRS scale naturally), and bound uplink Siri/call mic UDP `SO_SNDBUF = 32 KiB` (`64 KiB` kernel effective, `AC_BE = 0x00`). Disconnect Bluetooth ACL after Wi-Fi CarPlay is online (`disableBluetooth`). |
+| **Video Hardware** | Hardware H.264 decoder via `--vpu-sock` (e.g. `/run/cprxd/vpu-stream.sock` or host decoder socket, `800×480 @ 60 fps`, Annex-B H.264) | **Zero software H.264 decoding inside `cprxd`!** Perform fast in-place AVCC→Annex-B start-code rewriting, prepend cached `SPS+PPS` on keyframes/reconnects, and write `[u32_le len][Annex-B]` straight to `--vpu-sock` (`SO_SNDBUF = 1 MiB`). |
 | **Display & Input** | `800×480 @ 60 Hz` (`156×93 mm`) panel + `50 Hz` capacitive touch + rotary knob | Forward multi-touch in **0 ms direct passthrough** with pre-Up release flush, pipeline discrete rotary knob wheel detents ahead of button/tilt edges, serialize synthetic HID pulses in `cprx-hid-dgram`, and keep Screen TCP hot in the background (`CPRX_OEM_RETURN_TAKE_SCREEN=0`) for `< 16 ms` Home↔CarPlay return transitions. |
-| **Audio Hardware** | TI TLV320AIC3106 I2S via ALSA (`hw:0,0`, `48 kHz` / `44.1 kHz` stereo) → Bose / non-Bose TAU amplifier | Shared real-time `48 kHz` `S16_LE` stereo ALSA mixer; **100% GPL-3.0 compatible codecs** (`L16 PCM` + BSD-3-Clause `Opus` + pure-Rust MPL-2.0 `AAC-LC` — **NEVER link GPL-incompatible `fdk-aac`**); apply 20 ms smooth Bose L/R channel split **ONLY** when a live spoken navigation (`is_alt`) stream is active. |
-| **MFi Auth HW** | Apple MFi 2.0C coprocessor on `/dev/i2c-2 @ 0x10` (`100 kHz` I2C bus, `GPIO1_IO16` wake) | Read and cache the ~900 B X.509 device certificate **once at daemon startup** (saves ~150 ms of 100 kHz I2C traffic on every Bluetooth/Wi-Fi session!). |
-| **ABI & Toolchain** | `armv7-unknown-linux-gnueabihf`, max symbol version **`GLIBC_2.34`** | Minimal `DT_NEEDED` (`libdbus-1.so.3` if using libdbus or pure-Rust D-Bus, `libasound.so.2`, `libgcc_s.so.1`, `libm.so.6`, `libc.so.6`) and **ZERO `libatomic` 64-bit helper symbols** (`__atomic_*_8`). |
+| **Audio Hardware** | Direct Linux kernel ALSA PCM (`/dev/snd/pcmC<card>D<dev>{p,c}`, default `hw:0,0`, `48 kHz` stereo) feeding stereo or external split-channel amplifiers | Shared real-time `48 kHz` `S16_LE` stereo ALSA mixer using direct kernel ioctls (**zero `libasound.so.2`**); **100% GPL-3.0 compatible codecs** (`L16 PCM` + BSD-3-Clause `Opus` + pure-Rust MPL-2.0 `AAC-LC`; **NEVER link GPL-incompatible `fdk-aac`**); apply 20 ms smooth external-amplifier L/R channel split (`--bose-split` / `set_nav_split`) **ONLY** when a live spoken navigation (`is_alt`) stream or hold is active. |
+| **MFi Auth HW** | Apple MFi 2.0C coprocessor on `/dev/i2c-2 @ 0x10` (`100 kHz` I2C bus, platform wake GPIO default `16`) | Read and cache the ~900 B X.509 device certificate **once at daemon startup** (saves ~150 ms of 100 kHz I2C traffic on every Bluetooth/Wi-Fi session!). |
+| **ABI & Toolchain** | `armv7-unknown-linux-gnueabihf`, max symbol version **`GLIBC_2.34`** | Minimal `DT_NEEDED` (`libdbus-1.so.3` when built with `--features bluez-dbus`, `libgcc_s.so.1`, `libm.so.6`, `libc.so.6`; **zero `libasound.so.2`** via direct kernel ALSA PCM ioctls) and **ZERO `libatomic` 64-bit helper symbols** (`__atomic_*_8`). |
 
 ---
 
@@ -47,10 +47,10 @@ A Wireless CarPlay session progresses through five ordered phases:
 
 ```text
 Phase 1: Hardware & Network Readiness
-  - Wake MFi 2.0C via GPIO1_IO16 (LOW 30 ms -> HIGH 35 ms), read & cache X.509 cert once.
+  - Wake MFi 2.0C via platform wake GPIO (default Linux GPIO 16: LOW 30 ms -> HIGH 35 ms), read & cache X.509 cert once.
   - Wi-Fi AP (2.4 GHz, channel 1/6/11, WPA2-PSK, 802.11 OUI 00:A0:40 Vendor IE) active on wlan0.
   - Bind AirPlay RTSP TCP listener (default port 7000, dual-stack IPv6 + IPv4).
-  - Publish mDNS `_airplay._tcp.local.` (plus A/AAAA for wlan0 IPv4 + fe80:: link-local).
+  - Publish mDNS `_airplay._tcp.local.` (A and/or AAAA for available wlan0 IPv4 and non-tentative fe80:: addresses).
 
 Phase 2: Bluetooth iAP2 Discovery & Wi-Fi Credential Handoff
   - BlueZ registers iAP2 RFCOMM profile (Server UUID 00000000-deca-fade-deca-deafdecacaff, ch 19)
@@ -60,11 +60,11 @@ Phase 2: Bluetooth iAP2 Discovery & Wi-Fi Credential Handoff
     StartIdentification / IdentificationInformation -> RequestAccessoryWiFiConfigurationInformation
     -> AccessoryWiFiConfigurationInformation (BSSID, SSID, WPA2 passphrase, channel).
   - iPhone joins the Wi-Fi AP and discovers the receiver via mDNS (`_airplay._tcp`) or announces
-    `_carplay-ctrl._tcp` (which receiver may also browse to invite the phone via `POST /ctrl-int`
+    `_carplay-ctrl._tcp` (which receiver may also browse to invite the phone via `GET /ctrl-int/1/connect`
     or wait for direct iPhone RTSP connection to port 7000).
-  - On 2.4 GHz combo radios (WL1285Q), disable BT/Wi-Fi coexistence once Wi-Fi CarPlay is online
-    and honor `disableBluetooth` / post-creds BT disconnect so BT ACL traffic never contends with
-    2.4 GHz video/audio airtime.
+  - On 2.4 GHz combo radios, delegate Wi-Fi priority via `RadioPriority` IPC once Wi-Fi CarPlay is
+    online and honor `disableBluetooth` / post-creds BT disconnect so BT ACL traffic never contends
+    with 2.4 GHz video/audio airtime.
 
 Phase 3: AirPlay RTSP Pairing & Session Encryption (TCP port 7000)
   - First-time pairing:
@@ -109,7 +109,7 @@ Phase 5: Active Session & Clean Teardown
 |---|---|---|
 | Linux I2C Device | `/dev/i2c-2` | Overridable via `CPRX_MFI_BUS` |
 | 7-bit I2C Slave Address | `0x10` | Standard Apple CP 2.0C address |
-| Reset / Wake GPIO | `GPIO1_IO16` (Linux GPIO `16`) | Export `/sys/class/gpio/gpio16`, direction `out` |
+| Reset / Wake GPIO | Platform wake GPIO (default Linux GPIO `16`) | Export `/sys/class/gpio/gpio16`, direction `out` |
 | Wake Sequence | Drive `0` for `30 ms`, then `1` for `35 ms` | Holds CP 2.0C awake for session; keep `1` while active, optionally `0` on shutdown |
 
 ### 3.2 Register Map (`0x00..0x3A`)
@@ -134,16 +134,16 @@ Multi-byte integers are **big-endian**.
 
 ### 3.3 Transaction Framing, NACK Retry & Caching Rules
 
-1. **Separate STOP-START transactions (CRITICAL on i.MX6 `i2c-imx`):**
+1. **Separate STOP-START transactions (CRITICAL on embedded Linux I2C controllers):**
    - Do **NOT** use combined repeated-START (`nmsgs=2`) `I2C_RDWR` calls. CP 2.0C sleeps between I2C transactions and NACKs the first address phase while waking.
    - Use single-message `I2C_RDWR` (`ioctl(fd, 0x0707, &rdwr)` with `nmsgs = 1`):
      - **Write register:** `flags = 0`, payload = `[reg, data...]`. Retry on `ENXIO`/`EREMOTEIO`/`EIO` NACK (`1 ms`, up to `150` attempts) and use stepped backoff (`2 -> 5 -> 10 ms`, bounded to `600 ms`) on `EAGAIN`/`EBUSY`/`ETIMEDOUT` bus-busy / arbitration errors.
      - **Read register:** First write `[reg]` (`flags = 0`), wait `500 µs` turnaround, then issue a separate read (`flags = I2C_M_RD = 0x0001`). Re-select `[reg]` before retrying `I2C_M_RD` on any `EAGAIN`/`EBUSY`/`ETIMEDOUT` error or after `4` consecutive read NACKs so the coprocessor register pointer never goes stale after bus recovery or auto-sleep.
-     - **2-byte block info reads (`ver=0x03` silicon quirk):** Read `0x00` as **2 bytes** (`[DEVICE_VERSION, FIRMWARE_VERSION]`) and `0x02` as **2 bytes** (`[AUTH_PROTO_MAJOR, AUTH_PROTO_MINOR]`) instead of standalone 1-byte reads of `0x01`/`0x03` — on `ver=0x03` CP 2.0C silicon on i.MX6 `i2c-imx`, a standalone 1-byte `I2C_M_RD` of `0x01` deterministically drives `SDA` LOW and wedges the bus in `-EAGAIN` until hardware reset.
-     - **Boot-probe & lazy recovery:** Retry full `open_cached` init up to `3` times with fresh `GPIO1_IO16` wake pulses on failure (zero extra delay when attempt #1 succeeds), and never permanently poison the lazy MFi provider on a transient startup error — allow bounded single-flight lazy re-initialization on later session calls.
+     - **2-byte block info reads (`ver=0x03` silicon quirk):** Read `0x00` as **2 bytes** (`[DEVICE_VERSION, FIRMWARE_VERSION]`) and `0x02` as **2 bytes** (`[AUTH_PROTO_MAJOR, AUTH_PROTO_MINOR]`) instead of standalone 1-byte reads of `0x01`/`0x03`; on `ver=0x03` CP 2.0C silicon on embedded I2C controllers, a standalone 1-byte `I2C_M_RD` of `0x01` deterministically drives `SDA` LOW and wedges the bus in `-EAGAIN` until hardware reset.
+     - **Boot-probe & lazy recovery:** Retry full `open_cached` init up to `3` times with fresh wake GPIO pulses on failure (zero extra delay when attempt #1 succeeds), and never permanently poison the lazy MFi provider on a transient startup error (allow bounded single-flight lazy re-initialization on later session calls).
 2. **Certificate read, boot-once caching & verified disk cert cache (`mfi-cert.bin`):**
    - Read `0x30` (`CERT_DATA_LEN`, 2 B BE). Reject if `< 64` or `> 1280`.
-   - Read `CERT_DATA_LEN` bytes starting at register `0x31` (either a single sequential read from `0x31` if supported by the adapter, or chunked 128-byte reads from registers `0x31`, `0x32`, ... up to `ceil(len / 128)` pages — chunking by 128-byte page registers `0x31 + page_idx` works universally across all I2C controllers).
+   - Read `CERT_DATA_LEN` bytes starting at register `0x31` (either a single sequential read from `0x31` if supported by the adapter, or chunked 128-byte reads from registers `0x31`, `0x32`, ... up to `ceil(len / 128)` pages; chunking by 128-byte page registers `0x31 + page_idx` works universally across all I2C controllers).
    - **Cache the factory-immutable DER certificate in memory AND optionally on disk** (`mfi-cert.bin`, magic `"MFI1"`, validated strictly against live hardware `(device_version, firmware_version, proto_major, proto_minor, device_id, cert_len)` + `0x30` ASN.1 SEQUENCE header + IEEE CRC-32). On a verified cache hit, all 8 I2C cert-page reads (`0x31..0x38`, ~250 ms at 100 kHz I2C) are skipped; on mismatch/corruption/missing file, `cprxd` falls back transparently to hardware I2C reads and rewrites atomically (tolerating read-only filesystems).
 3. **Challenge signing procedure (`sign_challenge(challenge)`):**
    1. Write `0x20` (`CHALLENGE_LEN`) = `(challenge.len() as u16).to_be_bytes()`.
@@ -196,7 +196,8 @@ Offset  Size  Value / Format
 | CarPlay Accessory EIR UUID | `ec884348-cd41-40a2-9727-575d50bf1fd3` | 128-bit UUID advertised in Extended Inquiry Response / SDP so iOS Settings → General → CarPlay lists the head unit |
 | CarPlay Phone EIR UUID | `2d8d2466-e14d-451c-88bc-7301abea291a` | iPhone CarPlay capability UUID |
 | HCI Class of Device | `0x020040` (or `0x200408` Audio/Hands-Free Car) | Major/minor class advertised on `hci0` |
-| D-Bus Agent | `org.bluez.Agent1` (`NoInputNoOutput` or `DisplayYesNo`) | Auto-accepts SSP pairing (`RequestConfirmation` / `AuthorizeService`) for seamless first-time CarPlay pairing |
+
+*(Bluetooth SSP pairing agent registration is owned by the host platform Bluetooth supervisor; `cprxd` registers only the iAP2 server/client profiles and CarPlay EIR UUID and observes BlueZ `Adapter1`/`Device1` state signals.)*
 
 **Required SDP XML Record (passed as `ServiceRecord` option to `RegisterProfile`):**
 - Attribute `0x0001` (ServiceClassIDList): `<uuid value="00000000-deca-fade-deca-deafdecacaff"/>`
@@ -205,10 +206,9 @@ Offset  Size  Value / Format
 - Attribute `0x0100` (ServiceName): `"Wireless iAP"`
 
 **Active Reconnect & Direct Kernel RFCOMM/MGMT Fast Path:**
-- Persist the last successfully connected phone Bluetooth MAC (`AA:BB:CC:DD:EE:FF`) atomically to `CPRX_BT_CACHE` (default `/var/lib/cprxd/bt-last.txt`, `0600`, skipping writes when unchanged) and persist each phone's learned outbound `IAP2_PHONE_UUID` RFCOMM channel (`getpeername()` strictly on `IAP2_CLIENT_PROFILE_PATH`) in sibling `bt-rfcomm-channels.txt` (`0600`, skipping writes when unchanged).
-- On Linux cold boot, if `bt-last.txt`, a cached RFCOMM channel for that peer, and BlueZ's read-only `[LinkKey]` (`<bt-lib-dir>/<adapter>/<peer>/info`) are all present, `cprxd` brings `hci0` up directly via Linux Kernel Bluetooth Management Socket (`HCI_CHANNEL_CONTROL`, loading `[LinkKey]` via `MGMT_OP_LOAD_LINK_KEYS` only if `hci0` is cold/`Powered=0`) and dials `AF_BLUETOOTH` `BTPROTO_RFCOMM` (`BT_SECURITY_MEDIUM`) directly without waiting for `dbus-daemon`, `bluetoothd`, or a fresh SDP lookup. On cache miss, `ECONNREFUSED` (which evicts the stale cached channel), or first-time pairing, `cprxd` falls back cleanly to BlueZ `Device1.ConnectProfile(IAP_CLIENT_UUID)` with bounded exponential backoff (`1 s -> 2 s -> 4 s -> 8 s -> 15 s`), while keeping the RFCOMM server listener open for incoming connections.
-- During iAP2 RFCOMM bring-up, `IAP2_DETECT` retries at `40 ms` for the first `500 ms` (then `100 ms`), and post-`AccessoryWiFiConfigurationInformation` RFCOMM close waits `15 ms` after the final iAP2 ACK (`unacked == 0`, capped at `450 ms`) before closing.
-- Immediately after RFCOMM close (or on AirPlay `/command disableBluetooth`), `cprxd` disconnects the BT ACL directly via kernel `MGMT_OP_DISCONNECT` (`0x0014`, `BDADDR_BREDR`, completing in ~`50..155 ms` even before `bluetoothd` is online, with automatic BlueZ `Device1.Disconnect()` fallback) so 2.4 GHz combo radios enter Wi-Fi priority immediately with zero `LMP_DETACH` contention.
+- Persist the last successfully connected phone Bluetooth MAC (`last_bt_mac`, `AA:BB:CC:DD:EE:FF`) and each peer's learned outbound `IAP2_PHONE_UUID` RFCOMM channel (`rfcomm_channel: 1..=30`, recorded via `getpeername()` strictly on `IAP2_CLIENT_PROFILE_PATH`) inside the unified atomic `PairingStore` (`--homekit` / `CPRX_HOMEKIT`, default `/var/lib/cprxd/homekit.bin`, `0600`, skipping disk writes when unchanged; legacy `bt-last.txt`, `bt-rfcomm-channels.txt`, and `bt-controller-map.txt` sidecars are migrated read-once on startup and deleted only after atomic unified persistence succeeds).
+- On Linux cold boot, if unified `PairingStore` holds `last_bt_mac` plus a cached `rfcomm_channel` for that peer and BlueZ's read-only `[LinkKey]` (`<bt-lib-dir>/<adapter>/<peer>/info`) is present, `cprxd` brings `hci0` up directly via Linux Kernel Bluetooth Management Socket (`HCI_CHANNEL_CONTROL`, loading `[LinkKey]` via `MGMT_OP_LOAD_LINK_KEYS` only if `hci0` is cold/`Powered=0`) and dials `AF_BLUETOOTH` `BTPROTO_RFCOMM` (`BT_SECURITY_MEDIUM`) directly without waiting for `dbus-daemon`, `bluetoothd`, or a fresh SDP lookup. On cache miss, `ECONNREFUSED` (which evicts the stale cached channel), or first-time pairing, `cprxd` falls back cleanly to BlueZ `Device1.ConnectProfile(IAP_CLIENT_UUID)` with bounded exponential backoff (`1 s -> 2 s -> 4 s -> 8 s -> 15 s`, capped at `6` consecutive attempts), while keeping the RFCOMM server listener open for incoming connections.
+- During iAP2 RFCOMM bring-up, `IAP2_DETECT` retries at `40 ms` for the first `500 ms` (then `100 ms`). For already-HAP-paired peers, post-`AccessoryWiFiConfigurationInformation` RFCOMM fast-close waits `15 ms` after the final iAP2 ACK (`unacked == 0`, capped at `450 ms`) and disconnects the BT ACL synchronously via kernel `MGMT_OP_DISCONNECT` (`0x0014`, `BDADDR_BREDR`, with BlueZ `Device1.Disconnect()` fallback) so 2.4 GHz combo radios enter Wi-Fi priority immediately with zero `LMP_DETACH` contention. For first-time unpaired peers, RFCOMM and BT ACL stay passively open (up to `30 s`) under balanced coex so the user can finish iOS consent prompts, closing and detaching immediately once Wi-Fi CarPlay arrives (`mdns_ctrl_found` / `pair_verify_ok` / `session_live`).
 
 ### 5.2 iAP2 Link Layer Framing (`0xFF 0x5A`)
 
@@ -353,13 +353,13 @@ Control Session Parameter TLV (repeated until MessageLength):
 | `0x0018` | `WirelessCarPlayTransportComponent` | Group (CRITICAL for Wireless CarPlay!) | Sub-params: `0x0000` ComponentID (`u16 BE`, e.g. `2`), `0x0001` Name (`"IAP2-Wireless"`), `0x0002` SupportsiAP2Connection (empty flag), `0x0004` SupportsCarPlay (empty flag) |
 | `0x001E` | `RouteGuidanceDisplayComponent` | Group (Wi-Fi iAP2 only, when enabled) | Sub-params: `0x0000` ComponentID (`5001`), `0x0001` Name (`"HUD"`), `0x0002` MaxCurrentRoadNameLength (`48`), `0x0003` MaxDestinationNameLength (`48`), `0x0004` MaxAfterManeuverRoadNameLength (`48`), `0x0005` MaxManeuverDescriptionLength (`64`), `0x0006` MaxGuidanceManeuverStorageCapacity (`32`), `0x0007` MaxLaneGuidanceDescriptionLength (`64`), `0x0008` MaxLaneGuidanceStorageCapacity (`16`) |
 
-> **Critical Wireless Bootstrap Rule:** On the initial **Bluetooth RFCOMM** iAP2 session, advertising `WirelessCarPlayTransportComponent` (`0x0018` with sub-param `0x0004` `SupportsCarPlay`) + `0x5702`/`0x5703` in `MessagesReceivedFromDevice`/`MessagesSentByAccessory` is what triggers iOS to immediately send `RequestAccessoryWiFiConfigurationInformation` (`0x5702`) right after `IdentificationAccepted` (`0x1D02`)! Do NOT subscribe to NowPlaying/RouteGuidance/CallState on the temporary Bluetooth bootstrap session — wait for the post-RTSP Wi-Fi iAP2 session (`iAPSendMessage`).
+> **Critical Wireless Bootstrap Rule:** On the initial **Bluetooth RFCOMM** iAP2 session, advertising `WirelessCarPlayTransportComponent` (`0x0018` with sub-param `0x0004` `SupportsCarPlay`) + `0x5702`/`0x5703` in `MessagesReceivedFromDevice`/`MessagesSentByAccessory` is what triggers iOS to immediately send `RequestAccessoryWiFiConfigurationInformation` (`0x5702`) right after `IdentificationAccepted` (`0x1D02`)! Do NOT subscribe to NowPlaying/RouteGuidance/CallState on the temporary Bluetooth bootstrap session (except `0x4154`/`0x4155` active-call deferral when `audio_output_ready == false`); wait for the post-RTSP Wi-Fi iAP2 session (`iAPSendMessage`).
 
 #### 5.3.3 `AccessoryWiFiConfigurationInformation` (`0x5703`) Parameters
 
 | Param ID | Name | Type | Exact Value |
 |---:|---|---|---|
-| `0x0000` | `WiFiBSSID` | `[u8; 6]` | 6 raw bytes of `wlan0` AP BSSID (`CPRX_BSSID`) — strongly recommended so iOS skips blind multi-channel scanning |
+| `0x0000` | `WiFiBSSID` | `[u8; 6]` | 6 raw bytes of `wlan0` AP BSSID (`CPRX_BSSID`), strongly recommended so iOS skips blind multi-channel scanning |
 | `0x0001` | `WiFiSSID` | C-String | Runtime AP SSID (`CPRX_SSID`, NUL-terminated) |
 | `0x0002` | `Passphrase` | C-String | Runtime WPA2-PSK (`CPRX_PASS`, 8..63 chars, NUL-terminated; **NEVER log in plaintext**) |
 | `0x0003` | `SecurityType` | `u8` | `0x00` = None, `0x01` = WEP, `0x02` = **WPA/WPA2 Personal** (always `0x02` for `cprxd`) |
@@ -369,13 +369,13 @@ Control Session Parameter TLV (repeated until MessageLength):
 
 ## 6. mDNS / DNS-SD Service Discovery (RFC 6762 / RFC 6763)
 
-Bind UDP port `5353` on multicast `224.0.0.251` (IPv4) and `ff02::fb` (IPv6) bound specifically to `CPRX_IFACE` (`wlan0`). Wait for `wlan0` to hold a valid IPv4 address AND a non-tentative IPv6 link-local `fe80::/64` address (`IFA_F_TENTATIVE` cleared) before announcing.
+Bind UDP port `5353` on multicast `224.0.0.251` (IPv4) and/or `ff02::fb` (IPv6) bound specifically to `CPRX_IFACE` (`wlan0`) for each available address family (supporting IPv4-only interfaces with `disable_ipv6=1` as well as dual-stack). Wait for `wlan0` to hold a valid IPv4 address **or** a non-tentative IPv6 link-local `fe80::/64` address (`IFA_F_TENTATIVE` cleared) before announcing, and independently bind, rebind, or drop `sock_v4` and `sock_v6` via Netlink whenever interface addresses change.
 
 ### 6.1 Published Service: `_airplay._tcp.local.`
 
 - **Instance Name:** `<AccessoryName>._airplay._tcp.local.`
 - **SRV Target:** `<Hostname>.local.`, Port `7000` (or bound RTSP port), priority `0`, weight `0`.
-- **Address Records:** Publish BOTH `A` (IPv4 address of `wlan0`) and `AAAA` (IPv6 link-local `fe80::...` of `wlan0`), TTL `120 s`.
+- **Address Records:** Publish `A` (when `wlan0` has an IPv4 address) and/or `AAAA` (when `wlan0` has a non-tentative IPv6 link-local `fe80::...` address), TTL `120 s`.
 - **TXT Record Keys (exact case-sensitive strings):**
 
 | Key | Format / Example | Meaning |
@@ -383,10 +383,10 @@ Bind UDP port `5353` on multicast `224.0.0.251` (IPv4) and `ff02::fb` (IPv6) bou
 | `deviceid` | `AA:BB:CC:DD:EE:FF` | Uppercase colon-separated Wi-Fi MAC of `wlan0` |
 | `features` | `0x<LOW32_HEX>,0x<HIGH32_HEX>` (e.g. `0x4A7FFFF7,0x1E` or exact CarPlay mask below) | 64-bit AirPlay feature bitmask split as `<low32>,<high32>` |
 | `flags` | `0x04` (e.g. `0x<HEX2>`) | 8-bit AirPlay status flags (`0x04` = `AUDIO` cable/sink ready; `0x02` = unconfigured; `0x01` = problem) |
-| `model` | `cprxd,1` | Accessory model string |
-| `protovers` | `1.1` | AirPlay protocol version |
-| `srcvers` | `366.0` (or `220.68`) | AirPlay server version string |
-| `pi` | `<UUIDv4 lowercase>` | Persistent HomeKit/HAP accessory UUID (`device_id` from key file) — enables fast Pair-Verify reconnect without re-pairing |
+| `model` | `CarPlay` | Accessory model string |
+| `protovers` | `1.0` | AirPlay protocol version |
+| `srcvers` | `320.20` | AirPlay server version string |
+| `pi` | `<UUIDv4 lowercase>` | Persistent HomeKit/HAP accessory UUID (`device_id` from key file), enabling fast Pair-Verify reconnect without re-pairing |
 | `pk` | `<64 lowercase hex chars>` | 32-byte Ed25519 long-term public key of the accessory |
 | `vv` | `2` | Vodka/FairPlay compatibility indicator (`"2"`) |
 | `pw` | `false` | Password required flag (`"false"`) |
@@ -401,7 +401,7 @@ Bind UDP port `5353` on multicast `224.0.0.251` (IPv4) and `ff02::fb` (IPv6) bou
 | 15..17 | `0x7 << 15` | `AUDIO_METADATA_{ARTWORK,PROGRESS,TEXT}` | Yes |
 | 18 | `1 << 18` | `AUDIO_PCM` | Yes (mandatory for L16 PCM bring-up & fallback) |
 | 20 | `1 << 20` | `AUDIO_AAC_LC` | Yes (recommended for efficient `MainHighAudio` 102 media via MPL-2.0 `symphonia`) |
-| 21 | `1 << 21` | `AUDIO_AAC_ELD` | **Optional — DO NOT set unless a GPL-compatible AAC-ELD codec exists** (use **Opus** + **L16 PCM** instead; NEVER link `fdk-aac`!) |
+| 21 | `1 << 21` | `AUDIO_AAC_ELD` | **Optional: DO NOT set unless a GPL-compatible AAC-ELD codec exists** (use **Opus** + **L16 PCM** instead; NEVER link `fdk-aac`!) |
 | 26 | `1 << 26` | `AUDIO_AES_128_MFI_SAP_V1` | Always set (required by iOS 15.8.8 which closes RTSP after `pair-verify` if unset) |
 | 27 | `1 << 27` | `PAIRING` | Yes |
 | 29 | `1 << 29` | `UNIFIED_METADATA` | Yes |
@@ -413,7 +413,7 @@ Bind UDP port `5353` on multicast `224.0.0.251` (IPv4) and `ff02::fb` (IPv6) bou
 | 47 | `1 << 47` | `SUPPORTS_HK_PEER_MANAGEMENT` | Recommended |
 | 48 | `1 << 48` | `TRANSIENT_PAIRING` | Optional |
 
-*(Do **NOT** set bit 42 `SUPPORTS_SCREEN_MULTI_CODEC`/HEVC on i.MX6 CODA960 — hardware VPU supports H.264 only.)*
+*(Do **NOT** set bit 42 `SUPPORTS_SCREEN_MULTI_CODEC`/HEVC when the host hardware video decoder supports H.264 only.)*
 
 ### 6.2 Secondary Service: `_carplay-ctrl._tcp.local.` (Browsed by Receiver)
 
@@ -467,7 +467,7 @@ Each TLV item is `[Type: u8][Length: u8][Value: Length bytes]`. Values longer th
 **ChaCha20-Poly1305 Nonce Rule (IETF RFC 8439, 12 bytes):**
 - All HAP 8-byte ASCII labels (`"PS-Msg05"`, `"PS-Msg06"`, `"PV-Msg02"`, `"PV-Msg03"`) and all 64-bit little-endian stream counters are formatted as **`[0x00, 0x00, 0x00, 0x00] || 8_byte_nonce`**.
 
-### 7.2 `POST /pair-setup` (M1..M6 — First-Time Pairing)
+### 7.2 `POST /pair-setup` (M1..M6: First-Time Pairing)
 
 CarPlay uses **SRP-6a** with the **RFC 5054 3072-bit prime group (`N` = 384 bytes, `g = 5`)**, hash **`SHA-512`**, username **`I = "Pair-Setup"`**, and the fixed CarPlay setup code **`P = "3939"`**:
 - `k = SHA-512(N || pad_384(g))`
@@ -491,7 +491,7 @@ CarPlay uses **SRP-6a** with the **RFC 5054 3072-bit prime group (`N` = 384 byte
 | **M5** | iOS → Acc | `State=5`, `EncryptedData` | Derive `enc_key = HKDF-SHA-512(ikm=K, salt="Pair-Setup-Encrypt-Salt", info="Pair-Setup-Encrypt-Info", len=32)`. Decrypt with ChaCha20-Poly1305 (`nonce = 00000000 || "PS-Msg05"`, AAD empty). Parse sub-TLV: `Identifier` (`iOSDevicePairingID`), `PublicKey` (`iOSDeviceLTPK`, 32 B), `Signature` (64 B). Derive `iOSDeviceX = HKDF-SHA-512(ikm=K, salt="Pair-Setup-Controller-Sign-Salt", info="Pair-Setup-Controller-Sign-Info", len=32)`. Verify Ed25519 signature over `iOSDeviceX || iOSDevicePairingID || iOSDeviceLTPK`. Persist `(iOSDevicePairingID, iOSDeviceLTPK)` atomically to key file! |
 | **M6** | Acc → iOS | `State=6`, `EncryptedData` | Derive `AccessoryX = HKDF-SHA-512(ikm=K, salt="Pair-Setup-Accessory-Sign-Salt", info="Pair-Setup-Accessory-Sign-Info", len=32)`. Compute Ed25519 signature over `AccessoryX || AccessoryPairingID || AccessoryLTPK`. Encode sub-TLV `[Identifier(AccessoryPairingID), PublicKey(AccessoryLTPK), Signature]`. Encrypt with `enc_key` (`nonce = 00000000 || "PS-Msg06"`, AAD empty) and append 16-byte Poly1305 tag. |
 
-### 7.3 `POST /pair-verify` (M1..M4 — Session Key Establishment)
+### 7.3 `POST /pair-verify` (M1..M4: Session Key Establishment)
 
 Executed on **every** CarPlay session to establish the 32-byte X25519 `shared_secret`:
 
@@ -538,9 +538,9 @@ After `POST /pair-verify` M4 completes, **Control RTSP TCP**, **Reverse Event TC
 
 *(Legacy AES-128-CTR fallback for non-HAP streams, only when `et` / `ekey` / `eiv` are used without Pair-Verify: `key = SHA-512("AirPlayStreamKey" || decimal(streamConnectionID) || session_key)[0..16]`, `iv = SHA-512("AirPlayStreamIV" || decimal(streamConnectionID) || session_key)[0..16]`.)*
 
-### 7.5 Persistent Pairing Key-File Formats (JSON & Drop-In 151-Byte Binary `homekit.bin`, `0600`)
+### 7.5 Unified Persistent `PairingStore` (JSON v1 & Legacy Binary `homekit.bin`, `0600`)
 
-`cprxd` supports BOTH a clean UTF-8 **JSON** key file AND the drop-in **151-byte binary `homekit.bin`** format (specified byte-for-byte in `IPC_V1.md §7.3`) auto-detected by first byte (`'{'` = JSON, `0x53` = binary `homekit.bin`), ensuring zero-re-pair drop-in compatibility with existing car vaults and bench test rigs. Default JSON schema (`0600`):
+`cprxd` persists accessory Ed25519 identity, paired HAP controllers, most recently used Bluetooth MAC (`last_bt_mac`), and per-peer Bluetooth metadata (`bt_peers`: MAC-to-controller mapping, learned outbound `rfcomm_channel`, and recency sequence) in ONE atomic `PairingStore` file (`--homekit` / `CPRX_HOMEKIT`, default `/var/lib/cprxd/homekit.bin`, mode `0600`). It auto-detects the on-disk format by first byte (`'{'` = unified UTF-8 JSON v1; `0x53` = legacy `102 + 49 * N`-byte binary `homekit.bin`) and performs a one-time automatic migration of any legacy fragmented sidecar files (`bt-last.txt`, `bt-rfcomm-channels.txt`, `bt-controller-map.txt`), unlinking them only after the unified atomic write succeeds (and deferring persistence/cleanup cleanly on early-boot `EROFS`). Unified JSON v1 schema (`0600`):
 
 ```json
 {
@@ -553,6 +553,15 @@ After `POST /pair-verify` M4 completes, **Control RTSP TCP**, **Reverse Event TC
       "id": "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
       "ltpk_hex": "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
     }
+  ],
+  "last_bt_mac": "02:11:22:33:44:55",
+  "bt_peers": [
+    {
+      "bt_mac": "02:11:22:33:44:55",
+      "controller_id": "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
+      "rfcomm_channel": 19,
+      "last_used_seq": 1
+    }
   ]
 }
 ```
@@ -562,9 +571,10 @@ After `POST /pair-verify` M4 completes, **Control RTSP TCP**, **Reverse Event TC
 2. `device_id`: Lowercase hyphenated RFC 4122 UUIDv4 string (advertised in mDNS `pi` TXT record and used as `AccessoryPairingID` in Pair-Setup M6 / Pair-Verify M2).
 3. `ed25519_seed_hex`: 64 lowercase hex characters (raw 32-byte RFC 8032 Ed25519 private seed). **NEVER log this field.**
 4. `ed25519_public_hex`: 64 lowercase hex characters (32-byte Ed25519 public key; MUST match key derived from `ed25519_seed_hex`; advertised in mDNS `pk` TXT record).
-5. `paired_controllers`: Array of `{ "id": "<UUID>", "ltpk_hex": "<64 hex chars>" }`.
-6. **Atomic durability:** Serialize completely in memory, write to `<path>.tmp` with mode `0600`, `fsync()` the file, atomically `rename(<path>.tmp, <path>)`, and `fsync()` the parent directory. Never truncate the live key file in place.
-7. **Cold initialization:** If the file does not exist, generate a fresh CSPRNG UUIDv4 + Ed25519 32-byte seed and save immediately. If the file exists but is corrupt/unreadable, back it up as `<path>.corrupt` before regenerating so keys are never silently lost.
+5. `paired_controllers`: Array of `{ "id": "<UUID>", "ltpk_hex": "<64 hex chars>" }` (capped at `32` peers).
+6. `last_bt_mac` & `bt_peers`: Optional unified Bluetooth peer metadata (`last_bt_mac` omitted when `None`; `bt_peers` omitted when empty; each entry holds canonical uppercase `bt_mac` plus optional `controller_id`, `rfcomm_channel` in `1..=30`, and `last_used_seq`).
+7. **Atomic durability & symlink refusal:** Serialize completely in memory, skip writes when unchanged, write to `<path>.tmp` with mode `0600` + `O_NOFOLLOW`, `fsync()` the file, atomically `rename(<path>.tmp, <path>)`, and `fsync()` the parent directory. Never truncate the live key file in place or follow symlinks.
+8. **Cold initialization & read-only tolerance:** If the file does not exist, generate a fresh CSPRNG UUIDv4 + Ed25519 32-byte seed and save immediately (or defer flush cleanly on early-boot `EROFS`). If the file exists but is corrupt/unreadable, back it up as `<path>.corrupt` before regenerating so keys are never silently lost.
 
 ---
 
@@ -582,9 +592,9 @@ Standard RTSP/1.0 framing (`\r\n`-delimited headers, `CSeq` echoed identically i
 | `OPTIONS *` | Either | Empty | `Public: ANNOUNCE, SETUP, RECORD, PAUSE, FLUSH, TEARDOWN, OPTIONS, POST, GET, PUT, GET_PARAMETER, SET_PARAMETER` |
 | `GET /info` (or `POST /info`) | Encrypted | Optional qualifier bplist | Full Receiver Capability Binary Plist (§8.2) |
 | `SETUP rtsp://...` | Encrypted | Initial Setup or Stream Setup bplist (§8.3) | `eventPort`, `timingPort`, or `streams[]` response bplist |
-| `RECORD rtsp://...` | Encrypted | Empty | `200 OK` — session becomes live |
-| `FLUSH rtsp://...` | Encrypted | Empty (headers `RTP-Info`) | `200 OK` — flush audio jitter ring |
-| `TEARDOWN rtsp://...` | Encrypted | Optional `streams[]` bplist (per-stream or full session if empty) | `200 OK` — tear down specified stream(s) or entire session |
+| `RECORD rtsp://...` | Encrypted | Empty | `200 OK` (session becomes live) |
+| `FLUSH rtsp://...` | Encrypted | Empty (headers `RTP-Info`) | `200 OK` (flush audio jitter ring) |
+| `TEARDOWN rtsp://...` | Encrypted | Optional `streams[]` bplist (per-stream or full session if empty) | `200 OK` (tear down specified stream(s) or entire session) |
 | `POST /feedback` | Encrypted | Optional stats bplist | `200 OK` + optional empty bplist (resets keepalive watchdog) |
 | `POST /command` | Encrypted | `{ "type": "<cmd>", "params": { ... } }` bplist (§8.4) | `{ "status": 0, ... }` bplist |
 
@@ -598,10 +608,10 @@ Exact top-level binary plist keys returned by `cprxd` for the `800×480 @ 60 Hz`
   "macAddress": "<AA:BB:CC:DD:EE:FF>",           // wlan0 uppercase MAC
   "features": <u64>,                             // Same 64-bit mask as mDNS features
   "statusFlags": <u32>,                          // Same as mDNS flags (e.g. 4)
-  "model": "cprxd,1",
+  "model": "CarPlay",
   "name": "<CPRX_NAME or CarPlay>",
-  "sourceVersion": "366.0",
-  "protocolVersion": "1.1",
+  "sourceVersion": "320.20",
+  "protocolVersion": "1.0",
   "vv": 2,
   "pi": "<accessory UUID>",
   "pk": <32-byte raw Ed25519 pubkey data>,
@@ -613,7 +623,7 @@ Exact top-level binary plist keys returned by `cprxd` for the `800×480 @ 60 Hz`
   "keepAliveLowPower": true,
   "keepAliveSendStatsAsBody": true,
   "extendedFeatures": ["vocoderInfo", "enhancedRequestCarUI"],
-  "oemIconLabel": "<label, default 'Home' or CPRX_OEM_ICON_LABEL>",
+  "oemIconLabel": "<label, default 'Car' or CPRX_OEM_ICON_LABEL>",
   "oemIconVisible": true,
   "oemIcons": [
     { "widthPixels": 120, "heightPixels": 120, "prerendered": true, "imageData": <PNG bytes> },
@@ -639,17 +649,17 @@ Exact top-level binary plist keys returned by `cprxd` for the `800×480 @ 60 Hz`
 }
 ```
 
-#### `audioFormats` Array Entries & GPL-3.0 Codec Matrix (CRITICAL — ZERO `fdk-aac`!)
+#### `audioFormats` Array Entries & GPL-3.0 Codec Matrix (CRITICAL: ZERO `fdk-aac`)
 
 **GPL-3.0 License Constraint:** Fraunhofer **`fdk-aac` is GPL-3.0 incompatible** and MUST NOT be linked into `cprxd`. Fortunately, **iOS Wireless CarPlay (`iOS 15.8.8` through `iOS 26`) works natively and completely cleanly WITHOUT `fdk-aac` or `AAC-ELD`** using a 100% GPL-3.0-compatible codec stack:
 
-1. **L16 PCM (Zero dependencies — instant Phase 1 bring-up):** Supported by iOS for `MainAudio` (`100`: `media`, `alert`, `default`, `telephony`, `speechRecognition`) and `AltAudio` (`101`), at `44.1/48 kHz` stereo and `16/24/48 kHz` mono. Ideal for immediate bring-up; costs `1.536 Mbps` for uncompressed `48 kHz` stereo media over 2.4 GHz Wi-Fi.
-2. **Opus (Pure-Rust BSD-3-Clause `opus-pure` or `libopus` — 100% GPL-3.0 compatible):** Apple's **preferred** low-latency Wireless CarPlay voice/prompt codec on iOS 15–26 (`16 kHz`, `24 kHz`, `48 kHz` mono, bits `28..30`) for `AltAudio` (`101`), Siri `speechRecognition` duplex (downlink + uplink mic!), `telephony` duplex, and `alert` prompts at ~24–48 kbps with built-in packet-loss concealment (PLC). Eliminates `AAC-ELD` / `fdk-aac` completely!
-3. **AAC-LC (Pure-Rust MPL-2.0 `symphonia-codec-aac` — 100% GPL-3.0 compatible):** Advertised on `MainHighAudio` (`102`, `44.1 kHz` / `48 kHz` stereo, bits `22..23`) so iOS streams wireless music at ~128–256 kbps instead of `1.536 Mbps` uncompressed PCM, freeing >1.2 Mbps of 2.4 GHz Wi-Fi airtime for 60 fps H.264 video!
+1. **L16 PCM (Zero dependencies; instant Phase 1 bring-up):** Supported by iOS for `MainAudio` (`100`: `media`, `alert`, `default`, `telephony`, `speechRecognition`) and `AltAudio` (`101`), at `44.1/48 kHz` stereo and `16/24/48 kHz` mono. Ideal for immediate bring-up; costs `1.536 Mbps` for uncompressed `48 kHz` stereo media over 2.4 GHz Wi-Fi.
+2. **Opus (Pure-Rust BSD-3-Clause `opus-pure` or `libopus`; 100% GPL-3.0 compatible):** Apple's **preferred** low-latency Wireless CarPlay voice/prompt codec on iOS 15–26 (`16 kHz`, `24 kHz`, `48 kHz` mono, bits `28..30`) for `AltAudio` (`101`), Siri `speechRecognition` duplex (downlink + uplink mic!), `telephony` duplex, and `alert` prompts at ~24–48 kbps with built-in packet-loss concealment (PLC). Eliminates `AAC-ELD` / `fdk-aac` completely!
+3. **AAC-LC (Pure-Rust MPL-2.0 `symphonia-codec-aac`; 100% GPL-3.0 compatible):** Advertised on `MainHighAudio` (`102`, `44.1 kHz` / `48 kHz` stereo, bits `22..23`) so iOS streams wireless music at ~128–256 kbps instead of `1.536 Mbps` uncompressed PCM, freeing >1.2 Mbps of 2.4 GHz Wi-Fi airtime for 60 fps H.264 video!
 
 **CRITICAL iOS `APEndpointCarPlay` Parsing Rules (Live-Silicon Verified):**
 - `audioFormats[]` **MUST** be split into explicit per-`(type, audioType)` entries (9 entries total when `MainHighAudio 102` AAC-LC is enabled, 8 entries without `102`).
-- Each entry **MUST** advertise **at most ONE compressed codec family** alongside L16 PCM — combining both `Opus` and `AAC-LC` in the same `(type, audioType)` entry triggers iOS `mediaserverd` error `"Multiple compression formats specified"` and aborts ALL audio stream registration (`starkPort = 0`)!
+- Each entry **MUST** advertise **at most ONE compressed codec family** alongside L16 PCM: combining both `Opus` and `AAC-LC` in the same `(type, audioType)` entry triggers iOS `mediaserverd` error `"Multiple compression formats specified"` and aborts ALL audio stream registration (`starkPort = 0`)!
 - **Omit `"audioInputFormats"` completely** on output-only entries (never emit `0`).
 - **Omit `"inputLatencyMicros"` completely** on output-only `audioLatencies[]` entries.
 
@@ -662,7 +672,7 @@ Exact top-level binary plist keys returned by `cprxd` for the `800×480 @ 60 Hz`
 | 5 | `100` (`MainAudio`) | `"media"` | *(omit)* | `PCM_48K\|44.1K_STEREO` (`0x8800`) |
 | 6 | `100` (`MainAudio`) | `"telephony"` | `PCM_16K\|24K\|32K_MONO \| OPUS_16K\|24K_MONO` (`0x30000150`) | `PCM_16K\|24K\|32K_MONO \| OPUS_16K\|24K_MONO` (`0x30000150`) |
 | 7 | `100` (`MainAudio`) | `"speechRecognition"` | `PCM_16K\|24K_MONO \| OPUS_16K\|24K_MONO` (`0x30000050`) | `PCM_16K\|24K_MONO \| OPUS_16K\|24K_MONO` (`0x30000050`) |
-| 8 | `101` (`AltAudio`) | `"default"` | *(omit)* | `PCM_48K\|44.1K_STEREO \| OPUS_16K\|24K\|48K_MONO` (`0x70008800`) |
+| 8 | `101` (`AltAudio`) | `"default"` | *(omit)* | `PCM_48K\|44.1K_STEREO \| OPUS_48K_MONO` (`0x40008800`) |
 | 9 | `102` (`MainHighAudio`) | `"media"` | *(omit)* | `AAC_LC_48K\|44.1K_STEREO` (`0x00C00000`) *(omit entry if AAC-LC disabled)* |
 
 **Complete `AudioFormat` Wire Bitmask Reference (`1 << bit`):**
@@ -689,21 +699,21 @@ Exact top-level binary plist keys returned by `cprxd` for the `800×480 @ 60 Hz`
 | 31 | `0x8000_0000` | AAC-ELD 44100 Hz Mono | Reference only (**DO NOT link `fdk-aac`**) |
 | 32 | `0x1_0000_0000` | AAC-ELD 48000 Hz Mono | Reference only (**DO NOT link `fdk-aac`**) |
 
-*(Note: Ensure every `audioLatencies` entry references a `stream_type` present in `audioFormats[]` — prune any `type 102` latency entry whenever `type 102` is omitted from `audioFormats[]`!)*
+*(Note: Ensure every `audioLatencies` entry references a `stream_type` present in `audioFormats[]`; prune any `type 102` latency entry whenever `type 102` is omitted from `audioFormats[]`!)*
 
 #### `audioLatencies` Array Entries
 
 Each entry is `{ "type": <u8>, "audioType"?: "<string>", "inputLatencyMicros"?: <u64>, "outputLatencyMicros": <u64> }`:
 - Advertise all 9 matching entries (omitting `"inputLatencyMicros"` on output-only entries, and omitting `"audioType"` on the base fallback entries):
-  1. `(100, None)` — `inputLatencyMicros: 0`, `outputLatencyMicros: 0`
-  2. `(100, "default")` — `inputLatencyMicros: 0`, `outputLatencyMicros: 0`
-  3. `(100, "media")` — `outputLatencyMicros: 0` *(omit `inputLatencyMicros`)*
-  4. `(100, "telephony")` — `inputLatencyMicros: 0`, `outputLatencyMicros: 0`
-  5. `(100, "speechRecognition")` — `inputLatencyMicros: 0`, `outputLatencyMicros: 0`
-  6. `(100, "alert")` — `outputLatencyMicros: 0` *(omit `inputLatencyMicros`)*
-  7. `(101, None)` — `outputLatencyMicros: 0` *(omit `inputLatencyMicros`)*
-  8. `(101, "default")` — `outputLatencyMicros: 0` *(omit `inputLatencyMicros`)*
-  9. `(102, "media")` — `outputLatencyMicros: 0` *(omit `inputLatencyMicros`; omit entire entry if `MainHighAudio 102` is disabled)*
+  1. `(100, None)`: `inputLatencyMicros: 0`, `outputLatencyMicros: 0`
+  2. `(100, "default")`: `inputLatencyMicros: 0`, `outputLatencyMicros: 0`
+  3. `(100, "media")`: `outputLatencyMicros: 0` *(omit `inputLatencyMicros`)*
+  4. `(100, "telephony")`: `inputLatencyMicros: 0`, `outputLatencyMicros: 0`
+  5. `(100, "speechRecognition")`: `inputLatencyMicros: 0`, `outputLatencyMicros: 0`
+  6. `(100, "alert")`: `outputLatencyMicros: 0` *(omit `inputLatencyMicros`)*
+  7. `(101, None)`: `outputLatencyMicros: 0` *(omit `inputLatencyMicros`)*
+  8. `(101, "default")`: `outputLatencyMicros: 0` *(omit `inputLatencyMicros`)*
+  9. `(102, "media")`: `outputLatencyMicros: 0` *(omit `inputLatencyMicros`; omit entire entry if `MainHighAudio 102` is disabled)*
 
 ### 8.3 `SETUP` Requests & Responses
 
@@ -733,7 +743,7 @@ and expect `200 OK` with binary plist `{ "status": 0 }` (or `{ "status": 0, "par
 | `requestUI` | Both | `url` (`Option<String>`: `""`, `"maps:"`, `"nowplaying:"`, `"mobilephone:"`, `"sms:"`) | Acc → iOS: launch CarPlay app/surface. **iOS → Acc**: driver tapped the OEM Return Icon inside CarPlay! |
 | `setNightMode` | Acc → iOS | `nightMode` (`bool`) | Switch CarPlay light/dark appearance |
 | `setLimitedUI` | Acc → iOS | `limitedUI` (`bool`) | Toggle driving keyboard/list restrictions |
-| `hidSendReport` | Acc → iOS | **Flattened top-level (NO `"params"` wrapper!)**: `"uuid"` (`String`), `"hidReport"` (`Data`) | Transmit raw USB HID input report (§9) — sole AirPlay `/command` without `"params"` sub-dictionary |
+| `hidSendReport` | Acc → iOS | **Flattened top-level (NO `"params"` wrapper!)**: `"uuid"` (`String`), `"hidReport"` (`Data`) | Transmit raw USB HID input report (§9; sole AirPlay `/command` without `"params"` sub-dictionary) |
 | `hidSetInputMode` | iOS → Acc | `uuid` (`String`), `hidInputMode` (`u8`: `0`=Default, `1`=Character, `2`=Scrolling, `3`=ScrollingWithCharacters, `4`=DialPad) | Forwarded as `ContinuityEvent::HidSetInputMode` |
 | `duckAudio` | iOS → Acc | `durationMs` (`f64`), `volume` (`f64`, e.g. `0.2`) | Ramp media gain down to `volume` over `durationMs`; also signals Nav/Alert ducking (§11.2) |
 | `unduckAudio` | iOS → Acc | `durationMs` (`f64`) | Ramp media gain back to `1.0` over `durationMs` |
@@ -896,7 +906,7 @@ C0
 
 - **1-Byte Input Report Values (Array index):** `0x00` = Release, `0x01` = Hook Switch / Answer (`0x20`), `0x02` = Flash (`0x21`), `0x03` = Drop / Hangup (`0x26`), `0x04` = Phone Mute (`0x2F`), `0x05..0x0E` = Digits `0..9`, `0x0F` = `*`, `0x10` = `#`, `0x11` = Delete (`0x07/0x2A`). Always follow press with `[0x00]` release.
 
-*(Note: Siri Voice Command can be triggered either via AirPlay `/command requestSiri` `ButtonDown (2)` -> `ButtonUp (3)` — preferred on CarPlay — or via Consumer Usage `0x00CF`.)*
+*(Note: Siri Voice Command can be triggered either via AirPlay `/command requestSiri` `ButtonDown (2)` -> `ButtonUp (3)` (preferred on CarPlay) or via Consumer Usage `0x00CF`.)*
 
 ---
 
@@ -910,7 +920,7 @@ Every Screen TCP message starts with an **unencrypted 128-byte header**:
 
 | Offset | Size | Field | Type | Description |
 |---:|---:|---|---|---|
-| `0..4` | 4 | `bodySize` | `u32 LE` | Payload byte length immediately following the 128-byte header (hard cap: reject `> 4 MiB` = `4,194,304` B). **For ChaCha20-Poly1305 encrypted `VideoFrame` (`opcode == 0`), `bodySize` ALREADY INCLUDES the trailing 16-byte Poly1305 tag — read exactly `bodySize` bytes (`>= 16`), where ciphertext is `[0 .. bodySize - 16]` and tag is `[bodySize - 16 .. bodySize]`!** |
+| `0..4` | 4 | `bodySize` | `u32 LE` | Payload byte length immediately following the 128-byte header (hard cap: reject `> 4 MiB` = `4,194,304` B). **For ChaCha20-Poly1305 encrypted `VideoFrame` (`opcode == 0`), `bodySize` ALREADY INCLUDES the trailing 16-byte Poly1305 tag: read exactly `bodySize` bytes (`>= 16`), where ciphertext is `[0 .. bodySize - 16]` and tag is `[bodySize - 16 .. bodySize]`!** |
 | `4` | 1 | `opcode` | `u8` | `0` = `VideoFrame` (H.264 AVCC slice/IDR), `1` = `VideoConfig` (AVCC `AVCDecoderConfigurationRecord` SPS+PPS), `2` = `KeepAlive`, `3` = `ForceKeyFrame`, `4` = `Ignore`, `5` = `KeepAliveWithBody` |
 | `5..8` | 3 | `smallParam` | `[u8; 3]` | `smallParam[0]` = flags (`bit 0` ShowHUD, `bit 1` RespectTimestamps, `bit 2` Encrypted, `bit 3` UseFormatDescription, `bit 5` Suspended, `bit 6` ClearScreen, `bit 7` InterestingFrame); `[1..3]` reserved |
 | `8..16` | 8 | `params[0]` | `u64 LE` | For `opcode == 0` (`VideoFrame`): presentation timestamp (`NTP u64`, 32.32 fixed-point) |
@@ -937,10 +947,9 @@ After Pair-Verify, **only `opcode == 0` (`VideoFrame`) payloads are encrypted** 
    - Cache all SPS and PPS NAL units in Annex-B form (`00 00 00 01 <SPS> 00 00 00 01 <PPS>`).
 2. **On `opcode == 0` (`VideoFrame`):**
    - Decrypt payload in-place using ChaCha20-Poly1305.
-   - Notify the Video-Frame 60 Hz Touch PLL (`observe_frame(now_mono_us)`) immediately upon frame arrival!
    - Walk length-prefixed AVCC NAL units (`nal_len = read_be_uint(nal_size_len)` followed by `nal_len` bytes) and replace each length prefix with the 4-byte Annex-B start code `00 00 00 01`.
    - Whenever any NAL in the frame is an IDR slice (`(nal_hdr & 0x1F) == 5`), OR on the very first frame after opening/reconnecting the VPU stream socket, **prepend the cached Annex-B `SPS + PPS` bytes** before the frame's NAL units.
-   - Write `[frame_len: u32 LE][Annex-B bytes]` directly to `--vpu-sock` (see `IPC_V1.md §2`).
+   - Write `[frame_len: u32 LE][Annex-B bytes]` directly to `--vpu-sock` (see `IPC_V1.md §2`; touch input uses 0 ms direct passthrough with zero video-frame PLL).
 3. **Socket Tuning:**
    - Set `IP_TOS = 0x80` (`IPV6_TCLASS = 0x80`, **WMM `AC_VI`**).
    - Leave `SO_RCVBUF` **unlocked** by default so Linux TCP Dynamic Right-Sizing scales smoothly under 2.4 GHz burstiness (`CPRX_SCREEN_RCVBUF` overrides only when explicitly set `> 0`).
@@ -948,7 +957,7 @@ After Pair-Verify, **only `opcode == 0` (`VideoFrame`) payloads are encrypted** 
 
 ---
 
-## 11. RTP Audio Streams, GPL-3.0 Codecs, Spoken Nav Classification, Bose L/R Split & ALSA Mixer
+## 11. RTP Audio Streams, GPL-3.0 Codecs, Spoken Nav Classification, L/R Split & ALSA Mixer
 
 ### 11.1 RTP Packet Format, Payload Types & ChaCha20-Poly1305 Encryption
 
@@ -973,7 +982,7 @@ All CarPlay audio streams (`MainAudio 100`, `AltAudio 101`, `MainHighAudio 102`,
 
 **ChaCha20-Poly1305 Wire Rules (HAP Encrypted Audio):**
 - **Minimum packet length:** `12 + 16 + 8 = 36` bytes.
-- **AAD (8 bytes):** Bytes **`[4..12]`** of the RTP header (`timestamp || ssrc` — **NOT** bytes `0..4`!).
+- **AAD (8 bytes):** Bytes **`[4..12]`** of the RTP header (`timestamp || ssrc`, **NOT** bytes `0..4`!).
 - **Nonce (12 bytes):** `[0x00, 0x00, 0x00, 0x00] || packet[len-8 .. len]` (the trailing 8-byte little-endian nonce transmitted explicitly inside every UDP datagram so packet loss/reordering never desynchronizes decryption!).
 - **Tag (16 bytes):** `packet[len-24 .. len-8]`.
 - **Key:**
@@ -986,7 +995,7 @@ All CarPlay audio streams (`MainAudio 100`, `AltAudio 101`, `MainHighAudio 102`,
 |---|---|---|---|
 | **L16 PCM** (RFC 3551) | Raw interleaved signed **16-bit BIG-ENDIAN** PCM samples (`L_be, R_be, ...` or mono `S_be, ...`). Zero framing header. | Downlink: `payload_bytes / (2 * channels)` frames. Uplink TX: pack up to **`352` frames/packet** (`704` B mono). | **CRITICAL:** Byte-swap (`swap_bytes()` / ARMv7 NEON `vrev16q_u8`) between wire BE and ARMv7 LE ALSA `S16_LE`! |
 | **Opus** (RFC 6716, Pure-Rust BSD-3-Clause `opus-pure`) | **1 raw Opus packet per RTP datagram** (direct TOC byte + payload; no extra wrapper header). | `20 ms` (`spf = 320` @ 16 kHz, `480` @ 24 kHz, `960` @ 48 kHz; downlink always decodes natively at `48,000 Hz` via Opus's built-in SILK/CELT resampler). | Supports native 48 kHz PLC on lost packets (`decode(None, ...)`). Preferred by iOS 15–26 for `AltAudio`, Siri duplex, Telephony, Alerts! |
-| **AAC-LC** (ISO 14496-3, MPL-2.0 `symphonia-codec-aac`) | **Raw AAC-LC Access Unit (`Transport::Raw`)** OR **RFC 3640 `AAC-hbr` AU-header framed** RTP payload — **NO ADTS header!** | `1024` frames/packet (`44.1 kHz` or `48 kHz` stereo). | Configure decoder out-of-band with 2-byte ISO 14496-3 `AudioSpecificConfig`: **`[0x11, 0x90]`** for 48 kHz stereo, **`[0x12, 0x10]`** for 44.1 kHz stereo. `MainHighAudio (102)` binds UDP `controlPort`, runs a bounded `16`-slot / `100 ms` sequence reorder buffer, sends AirPlay RTCP Retransmit Requests (`PT = 0xD5`: `[0x80, 0xD5, 0x00, 0x01, first_seq_be, count_be]`) to `peer_control_port` (or peer-IP-verified `controlPort` sender learned from `0xD4`/`0xD6` when `SETUP` omits `controlPort`) with 1 bounded `30 ms` retry, recovers RTCP Retransmit Responses (`PT = 0xD6`: 4-byte outer header `[0x80, 0xD6, len_words_be]` + encapsulated encrypted RTP packet `[0x00, 0x00, seq_be, ts_be, ssrc_be, ciphertext, tag16, nonce8_le]` — iOS zeroes `inner[0..2]` while preserving `AAD = inner[4..12]` and standard `[0x80, <PT>]` inner headers are also accepted), and conceals `1..=3` unrecovered packets with a `64`-sample smooth fade-out so RF loss never drains the ring. |
+| **AAC-LC** (ISO 14496-3, MPL-2.0 `symphonia-codec-aac`) | **Raw AAC-LC Access Unit (`Transport::Raw`)** OR **RFC 3640 `AAC-hbr` AU-header framed** RTP payload (**NO ADTS header**) | `1024` frames/packet (`44.1 kHz` or `48 kHz` stereo). | Configure decoder out-of-band with 2-byte ISO 14496-3 `AudioSpecificConfig`: **`[0x11, 0x90]`** for 48 kHz stereo, **`[0x12, 0x10]`** for 44.1 kHz stereo. `MainHighAudio (102)` binds UDP `controlPort`, runs a bounded `16`-slot / `100 ms` sequence reorder buffer, sends AirPlay RTCP Retransmit Requests (`PT = 0xD5`: `[0x80, 0xD5, 0x00, 0x01, first_seq_be, count_be]`) to `peer_control_port` (or peer-IP-verified `controlPort` sender learned from `0xD4`/`0xD6` when `SETUP` omits `controlPort`) with 1 bounded `30 ms` retry, recovers RTCP Retransmit Responses (`PT = 0xD6`: 4-byte outer header `[0x80, 0xD6, len_words_be]` + encapsulated encrypted RTP packet `[0x00, 0x00, seq_be, ts_be, ssrc_be, ciphertext, tag16, nonce8_le]`; iOS zeroes `inner[0..2]` while preserving `AAD = inner[4..12]` and standard `[0x80, <PT>]` inner headers are also accepted), and conceals `1..=3` unrecovered packets with a `64`-sample smooth fade-out so RF loss never drains the ring. |
 
 **Uplink Microphone (`MainAudio 100` with `input == true`):**
 - Capture from ALSA `hw:0,0` (`48 kHz` stereo → mono downsample to negotiated `16 kHz` or `24 kHz`), encode to **Opus** (preferred) or **L16 BE PCM**, encrypt with `DataStream-Input-Encryption-Key`, set RTP `PT = 100` (`0x64`), and transmit over UDP to iPhone's `dataPort`.
@@ -997,9 +1006,9 @@ All CarPlay audio streams (`MainAudio 100`, `AltAudio 101`, `MainHighAudio 102`,
 
 On real iOS CarPlay (iOS 17–26, Apple Maps / Google Maps / Waze), spoken turn-by-turn navigation prompts do **NOT** always use `StreamType::AltAudio (101)`. Depending on whether music is playing and which navigation app is active, iOS delivers spoken prompts in any of **three** wire patterns:
 
-1. **`StreamType::AltAudio` (`101`)** — used primarily when `MainHighAudio` (`102`) music is concurrently playing; iOS also sends `duckAudio` before and `unduckAudio` after.
-2. **`StreamType::MainAudio` (`100`) with `audioType == "alert"`** — used for alert chimes and some map apps.
-3. **`StreamType::MainAudio` (`100`) with `audioType == "default"` and `input == false`** (output-only!) — used by Apple Maps when music is paused/stopped! (Siri uses `speechRecognition` with `input == true`; Phone calls use `telephony` with `input == true`.)
+1. **`StreamType::AltAudio` (`101`):** Used primarily when `MainHighAudio` (`102`) music is concurrently playing; iOS also sends `duckAudio` before and `unduckAudio` after.
+2. **`StreamType::MainAudio` (`100`) with `audioType == "alert"`:** Used for alert chimes and some map apps.
+3. **`StreamType::MainAudio` (`100`) with `audioType == "default"` and `input == false` (output-only):** Used by Apple Maps when music is paused/stopped! (Siri uses `speechRecognition` with `input == true`; Phone calls use `telephony` with `input == true`.)
 
 Therefore, the receiver MUST compute `is_spoken_nav_prompt` as follows:
 - Classify an open audio stream as `is_alt_prompt = true` if and only if:
@@ -1008,10 +1017,10 @@ Therefore, the receiver MUST compute `is_spoken_nav_prompt` as follows:
 - Track two boolean sources:
   1. `live_alt_stream`: true while any `is_alt_prompt` stream is open AND actively receiving PCM frames (cleared on `TEARDOWN`, `PAUSE`, or **`2.5 s`** of zero incoming RTP audio frames).
   2. `duck_active`: set true on incoming AirPlay `duckAudio` (with `volume < 0.99`), cleared on `unduckAudio`, session disconnect, OR a **`25.0 s`** safety watchdog if iOS drops an `unduckAudio`.
-- **Preemption Rule (CRITICAL):** If a **Siri (`speechRecognition`)** or **Phone Call (`telephony`)** stream is active (or `modes.speech` / `modes.phone_call` is active), suppress `AltAudioState` to `false` so Bose / vehicle audio switches cleanly to `Siri` or `PhoneCall` instead of `Navigation`!
+- **Preemption Rule (CRITICAL):** If a **Siri (`speechRecognition`)** or **Phone Call (`telephony`)** stream is active (or `modes.speech` / `modes.phone_call` is active), suppress `AltAudioState` to `false`, purge buffered `Media` PCM (and drop stale ALSA DMA when `AltPrompt` is empty), and drop trailing pre-`TEARDOWN` `Media` RTP packets so the vehicle audio path switches cleanly to `Siri` or `PhoneCall` instead of `Navigation` or trailing music!
 - **Edge Emission:** Compute `effective_alt = !siri_or_call_active && (live_alt_stream || duck_active)`. Whenever `effective_alt` changes, immediately emit `ContinuityEvent::AltAudioState { active: effective_alt }` on `control.sock` so the host UI / vehicle amplifier can switch to independent Navigation volume.
 
-### 11.3 Shared 48 kHz Stereo ALSA Mixer & Bose L/R Navigation Channel Split
+### 11.3 Shared 48 kHz Stereo ALSA Mixer & External-Amplifier L/R Navigation Channel Split
 
 All active downlink CarPlay streams (`MainHighAudio`, `MainAudio`, `AltAudio`) resample to **48,000 Hz, 16-bit signed LE (`S16_LE`), 2-channel stereo** (with Opus streams decoded natively at `48,000 Hz` to eliminate linear upsampling aliasing) and mix inside a single real-time ALSA playback thread writing to `hw:0,0` (`10 ms` / `480`-frame periods, `6` periods = `60 ms` hardware DMA ring with `20 ms` `start_threshold`, `SCHED_FIFO` prio `50` with `nice -15` fallback, opening `hw:0,0` lazily when audio is live and releasing cleanly on silence/disconnect if shared). The `Media` lane uses a **`2,000 ms` (`96,000`-frame)** ring buffer to absorb `MainHighAudio (102)` `JBL = 1000 ms` `420–450 ms` burst/quiet sawtooths with `1,000 ms` headroom and zero trims, prefilling **`550 ms` (`26,400` frames)** (`600 ms` steady target, wide `±250 ms` bit-exact deadband `350..850 ms`) for `stream_type = 102` and **`70 ms` (`3,360` frames)** (`100 ms` steady target, `±40 ms` deadband `60..140 ms`) for `stream_type = 100`, with slow EMA-smoothed (`tau ≈ 5 s`) proportional clock-drift tracking capped at inaudible `±1,000 ppm` (`±0.10%`) so `420 ms` bursts stay bit-exact `1.0000×` (`drift_ppm = 0`) while genuine multi-minute crystal drift corrects smoothly. `AltPrompt` (navigation/alerts) bypasses drift control, stays bounded at **`400 ms` (`19,200` frames)**, and applies an **`80 ms` (`3,840`-frame)** jitter prefill (matching iOS negotiated `80 ms` `latency_ms` so `50–80 ms` 2.4 GHz Wi-Fi jitter bursts produce `alt_underruns = 0`), force-priming short `< 80 ms` chimes immediately on stream close or after `80 ms` quiet while tracking mid-stream `alt_underruns`. `Voice` (Siri/telephony) stays at **`0 ms`** prefill for snappy full-duplex latency. Resolved ALSA parameters and scheduler policy are logged once per open (`ALSA_PLAYBACK_OPEN`), `Media`/`AltPrompt` ring depth/drift/underruns/alt_underruns/trims/`alt_max_ms` emit rate-limited `AUDIO_RING_STATS` (plus `CARPLAY_CLOSE_AUDIO` with `rtp_ooo`/`rtp_lost`/`rtp_rtx_tx`/`rtp_rtx_ok` and `alt_underruns` for `AltPrompt`, and `SESSION_DISCONNECTED` summary), `CARPLAY_AUDIO_DUCK` records `hw_split_bypass=<bool>`, and `EPIPE`/`ESTRPIPE` XRUN recoveries are counted atomically (`alsa_xruns`) with rate-limited `ALSA_PLAYBACK_XRUN` error reporting.
 
@@ -1056,13 +1065,16 @@ After Initial `SETUP` returns `timingPort`, the receiver runs an NTP-style UDP t
 
 ### 12.2 Sync Cadence, RTT Outlier Rejection & Watchdog
 
-- **Initial Burst:** Send `5` probes spaced `50 ms` apart to achieve fast clock lock (<300 ms).
-- **Steady State:** Send 1 probe every `1000 ms ± 50 ms` random jitter.
+- **Lock Burst:** Send `5` probes spaced `40 ms` apart (`TIMESYNC_DEFAULT_LOCK_BURST_PROBES = 5`, `TIMESYNC_DEFAULT_LOCK_BURST_MS = 40`) to achieve fast initial clock lock.
+- **Startup & Transition Boosts:** Probe every `80 ms` during the `4 s` startup window (`CPRX_TIMESYNC_STARTUP_MS = 80`) and during `3 s` keep-awake boosts triggered on Screen open, interactive touch/knob input, or speech activation (`CPRX_TIMESYNC_BOOST_MS = 80`).
+- **Active Screen & Duplex Speech:** Probe every `120 ms` while `MainScreen` is owned by the Controller (`CPRX_TIMESYNC_SCREEN_MS = 120`) or while duplex speech/telephony is active (`TIMESYNC_DEFAULT_SPEECH_MS = 120`).
+- **Idle Steady State:** Probe every `500 ms` (`CPRX_TIMESYNC_STEADY_MS = 500`) when neither screen nor speech is active and no boost is armed.
+- **Unacknowledged Probe Backoff:** Automatically back off to `250 ms` when `1` consecutive `0xD2` probe is unacknowledged and `500 ms` when `>= 2` consecutive probes are unacknowledged, resuming full cadence immediately on receipt of a valid `0xD3` reply.
 - **Offset & RTT Calculation:** Upon receiving `0xD3` at local monotonic time `t4`:
   - `rtt_ns = (t4 - t1) - (t3 - t2)`
   - `offset_ns = ((t2 - t1) + (t3 - t4)) / 2`
-- **Outlier Rejection:** Reject samples whose `rtt_ns` exceeds `2×` the rolling minimum RTT (or `> 25 ms` once locked) so 2.4 GHz Wi-Fi contention spikes never pull the media clock off phase; smooth accepted offsets with a gentle EWMA/PLL (`alpha <= 0.125`).
-- **Keepalive & Stall Policy:** If no `0xD3` response arrives for **`12,000 ms`**, log a diagnostic stall notice and relax probe cadence to `2,000 ms` without tearing down the session while RTSP Control, `keepAlivePort`, Screen TCP, or Reverse Event channels remain active. Only declare `timesync_timeout` teardown if **both** TimeSync has been silent for **`>= 30,000 ms`** AND no other session channel observed peer activity within the preceding **`25,000 ms`**.
+- **Outlier Rejection:** Reject samples whose `rtt_ns` exceeds `max(2 × min_rtt_ns, 4 ms)` or `> 25 ms` once locked so 2.4 GHz Wi-Fi contention spikes never pull the media clock off phase; smooth accepted offsets with a `1/8` (`0.125`) EWMA filter (`offset += (sample.offset - offset) / 8`).
+- **Keepalive & Stall Policy:** If no `0xD3` response arrives for **`12,000 ms`**, log a diagnostic stall notice and relax probe cadence to **`2,000 ms`** (`TIMESYNC_DEFAULT_STALLED_MS = 2_000`) without tearing down the session while RTSP Control, `keepAlivePort`, Screen TCP, or Reverse Event channels remain active. Only declare `timesync_timeout` teardown if **both** TimeSync has been silent for **`>= 30,000 ms`** AND no other session channel observed peer activity within the preceding **`25,000 ms`**.
 
 ---
 

@@ -25,7 +25,7 @@ aeharding/cprxd (this repo)        Standalone head-unit-agnostic GPL-3.0 Wireles
 ```
 
 - `mzd-kit` owns `/run/mzd/*` (`0750`, L1-binds-all, pure zero-JSON binary C-ABI + `camera.shm` + `mzdd`-owned `/run/mzd/healthy` + sole sysfs `bt_coex_state`).
-- `cprxd` stays strictly head-unit-agnostic & quarantined at `/run/cprxd/{control,hid}.sock` (`cprxd` binds both `0660`; connects to `--vpu-sock /run/mzd/vpu-stream.sock` as a client when layered onto `mzd-kit`).
+- `cprxd` stays strictly head-unit-agnostic & quarantined at `/run/cprxd/{control,hid,gps}.sock` (`cprxd` binds all three `0660`; connects to `--vpu-sock /run/mzd/vpu-stream.sock` as a client when layered onto `mzd-kit`).
 - `greenlight` is the pure Guest UI/OS consuming pinned `mzd-kit-base` + optional `cprxd` `mzd-pack` sidecar layer (`--vpu-sock /run/mzd/vpu-stream.sock --bose-split`).
 
 ## Architecture
@@ -36,7 +36,7 @@ aeharding/cprxd (this repo)        Standalone head-unit-agnostic GPL-3.0 Wireles
 - **`cprx-rtsp`**: Clean-room RFC 6762/6763 mDNS responder (`_airplay._tcp` + `_carplay-ctrl._tcp` browser), active IPv4-first `_carplay-ctrl._tcp` HTTP/1.1 `GET /ctrl-int/1/connect` inviter with `fe80::` Happy-Eyeballs fallback, zero-bloat `bplist00` codec, dual-stack RTSP/1.0 server (`AC_VO` `0xC0`, iOS 15/18/26 `txtAirPlay`, `PAUSE`, `FLUSHBUFFERED`, `GET_PARAMETER volume`), Apple RTCP TimeSync (`0xD2`/`0xD3`), and `AC_BE` (`0x00`, opt-in `AC_VO`) Reverse Event TCP channel (stop-and-wait mid-drag touch default with bounded rotary/edge pipelining).
 - **`cprx-media`**: Zero-alloc NEON Screen H.264 AVCC→Annex-B pipeline (`--vpu-sock`, `AC_VI` `0x80`, unlocked TCP DRS), encrypted RTP Audio RX/TX (`100`/`101`/`102` + duplex uplink mic `AC_BE` `0x00`), 100% GPL-3.0-compatible codecs (ARMv7 NEON `vrev16.8` L16 BE PCM + MPL-2.0 `symphonia-codec-aac` AAC-LC + BSD-3-Clause pure-Rust `opus-pure`), real-time 48 kHz stereo mixer with dB→linear ducking, spoken-navigation `AltAudioState` classifier, opt-in `--bose-split` 20 ms L/R split, and direct Linux kernel ALSA PCM ioctl driver (`/dev/snd/pcmC<card>D<dev>{p,c}`).
 - **`cprx-hid`**: Configurable-geometry USB HID 1.11 descriptors (5 devices, default `800×480`), zero-latency direct 4-slot multi-touch passthrough with pre-Up velocity flush, pipelined rotary knob coalescer, ordered deadline-driven synthetic HID pulse queue, and symlink-safe Unix `SOCK_DGRAM` (`/run/cprxd/hid.sock`, `0660`) HID bridge.
-- **`cprxd`**: Main sidecar daemon binding `/run/cprxd/{control,hid}.sock` (`0660`, symlink-safe), emitting `RadioPriority` / `SessionState` / `ModesChanged` / `AltAudioState` / `DiagDump`, handling `SetPairingMode` / `ForgetDevice` / `ClearPairings` / `DumpDiag`, and maintaining a bounded 64 KiB in-memory flight recorder (`SIGUSR1`).
+- **`cprxd`**: Main sidecar daemon binding `/run/cprxd/{control,hid,gps}.sock` (`0660`, symlink-safe), emitting `RadioPriority` / `SessionState` / `ModesChanged` / `AltAudioState` / `DiagDump`, handling `SetPairingMode` / `ForgetDevice` / `ClearPairings` / `DumpDiag`, and maintaining a bounded 64 KiB in-memory flight recorder (`SIGUSR1`).
 
 ## Building & Testing
 
@@ -84,16 +84,22 @@ cargo install --locked --path cprxd-0.4.5/crates/cprxd
 ```text
 cprxd [OPTIONS]
   -h, --help                     Print usage and exit
-  -V, --version                  Print version and runtime NEON status
+  -V, --version                  Print version, NEON, and BlueZ D-Bus status
   --self-test                    Run NEON ChaCha20-Poly1305 + MFi 2.0C self-tests
   --self-test-neon               Run ChaCha20-Poly1305 vector & throughput self-test
   --self-test-mfi                Run MFi 2.0C I2C certificate & signing self-test
   --run-dir <dir>                Runtime socket directory (default /run/cprxd, mode 0750)
   --control-sock <path>          Unix SOCK_STREAM control socket (default <run-dir>/control.sock)
   --hid-sock <path>              Unix SOCK_DGRAM HID socket (default <run-dir>/hid.sock)
-  --vpu-sock <path>              H.264 Annex-B video sink socket (e.g. /run/mzd/vpu-stream.sock)
+  --gps-sock <path>              Unix SOCK_DGRAM NMEA GPS socket (default <run-dir>/gps.sock)
+  --vpu-sock <path>              H.264 Annex-B video sink socket (default <run-dir>/vpu-stream.sock)
   --width <px> / --height <px>   Display geometry (default 800x480)
-  --bose-split / --no-bose-split Enable/disable 20 ms Bose L-nav / R-media split (default off)
+  --bose-split / --no-bose-split Enable/disable 20 ms L-nav / R-media split (default off)
+  --start-audio-output-unready   Start with audio_output_ready=false until IPC set_audio_output_ready(true)
+  --telephony-aec <on|off>       Enable/disable pure-Rust telephony echo canceller (default on)
+  --no-telephony-aec             Disable telephony echo canceller
+  --homekit <path>               Persistent HAP identity & pairing store (.bin or .json)
+  --mfi-cert-cache <path|none>   Verified factory MFi DER cert cache (default <homekit-dir>/mfi-cert.bin)
   --sim                          Run standalone simulated CarPlay daemon (no phone/BT/Wi-Fi/MFi)
   --sim-script <path>            Run line-oriented scenario script in --sim mode
   --sim-auto-attach              Auto-attach simulated phone 100 ms after first control client
@@ -103,9 +109,9 @@ Full CLI flags, `CPRX_*` environment variables, NDJSON `v1` schemas, and golden 
 
 ## Specifications & Fixtures
 
-- [docs/IPC_V1.md](docs/IPC_V1.md) — Sidecar IPC v1 & Runtime ABI Specification
-- [docs/WIRE_SPEC.md](docs/WIRE_SPEC.md) — Clean-Room Wireless CarPlay Wire Protocol Specification
-- [fixtures/](fixtures/) — Golden `v1` IPC NDJSON and sanitized iOS 15/18/26 wire test vectors
+- [docs/IPC_V1.md](docs/IPC_V1.md): Sidecar IPC v1 & Runtime ABI Specification
+- [docs/WIRE_SPEC.md](docs/WIRE_SPEC.md): Clean-Room Wireless CarPlay Wire Protocol Specification
+- [fixtures/](fixtures/): Golden `v1` IPC NDJSON and sanitized iOS 15/18/26 wire test vectors
 
 ## License
 

@@ -16,12 +16,12 @@ CPRX_PASS="MyCarPlayPsk1234" ./target/release/cprxd \
 ## How the 3 Repos Snap Together
 
 ```text
-aeharding/mzd-kit                  Reusable Mazda Gen-1 platform: boot/, bsp/, mzdd/, sdk/ (mzd-vm, mzd-pack)
+OpenMZD/mzd-kit                    Reusable Mazda Gen-1 platform: boot/, bsp/, mzdd/, sdk/ (mzd-vm, mzd-pack)
         │  pinned mzd-kit-base + binary /run/mzd/* API (0750, L1-binds-all)
         ▼
-aeharding/greenlight               Flagship daily-driver infotainment OS (pure Guest UI; zero board/kernel dup)
+OpenMZD/greenlight                 Flagship daily-driver infotainment OS (pure Guest UI; zero board/kernel dup)
         ▲  optional pinned mzd-pack sidecar layer (/run/cprxd/{control,hid}.sock)
-aeharding/cprxd (this repo)        Standalone head-unit-agnostic GPL-3.0 Wireless CarPlay receiver (zero Mazda deps)
+OpenMZD/cprxd (this repo)          Standalone head-unit-agnostic GPL-3.0 Wireless CarPlay receiver (zero Mazda deps)
 ```
 
 - `mzd-kit` owns `/run/mzd/*` (`0750`, L1-binds-all, pure zero-JSON binary C-ABI + `camera.shm` + `mzdd`-owned `/run/mzd/healthy` + sole sysfs `bt_coex_state`).
@@ -59,25 +59,25 @@ Each GitHub Release publishes standalone, stripped host simulator binaries along
 
 ```bash
 # Apple Silicon macOS (verified via cprxd-sim-macos-arm64.sha256):
-curl -fsSLO https://github.com/aeharding/cprxd/releases/latest/download/cprxd-sim-macos-arm64
-curl -fsSLO https://github.com/aeharding/cprxd/releases/latest/download/cprxd-sim-macos-arm64.sha256
+curl -fsSLO https://github.com/OpenMZD/cprxd/releases/latest/download/cprxd-sim-macos-arm64
+curl -fsSLO https://github.com/OpenMZD/cprxd/releases/latest/download/cprxd-sim-macos-arm64.sha256
 shasum -a 256 -c cprxd-sim-macos-arm64.sha256
 chmod +x cprxd-sim-macos-arm64
 ./cprxd-sim-macos-arm64 --sim --run-dir /tmp/cprxd-sim --sim-auto-attach
 
 # Linux x86_64 (verified via SHA256SUMS, alongside ARMv7 release assets):
-curl -fsSLO https://github.com/aeharding/cprxd/releases/latest/download/cprxd-sim-linux-x86_64
-curl -fsSLO https://github.com/aeharding/cprxd/releases/latest/download/SHA256SUMS
+curl -fsSLO https://github.com/OpenMZD/cprxd/releases/latest/download/cprxd-sim-linux-x86_64
+curl -fsSLO https://github.com/OpenMZD/cprxd/releases/latest/download/SHA256SUMS
 grep ' cprxd-sim-linux-x86_64$' SHA256SUMS | sha256sum -c -
 chmod +x cprxd-sim-linux-x86_64
 ./cprxd-sim-linux-x86_64 --sim --run-dir /tmp/cprxd-sim --sim-auto-attach
 
 # Or build from a GitHub release tarball on any host architecture:
-curl -fsSL https://github.com/aeharding/cprxd/archive/refs/tags/v0.4.8.tar.gz | tar -xz
+curl -fsSL https://github.com/OpenMZD/cprxd/archive/refs/tags/v0.4.8.tar.gz | tar -xz
 cargo install --locked --path cprxd-0.4.8/crates/cprxd
 ```
 
-> **Note on `cargo install --git`:** Because `aeharding/cprxd` uses Git's SHA-256 object format, `cargo install --git https://github.com/aeharding/cprxd.git cprxd` is not yet supported by Cargo's `libgit2` backend. Use the prebuilt `cprxd-sim-*` release binary or the GitHub `.tar.gz` archive above instead.
+> **Note on `cargo install --git`:** Because `OpenMZD/cprxd` uses Git's SHA-256 object format, `cargo install --git https://github.com/OpenMZD/cprxd.git cprxd` is not yet supported by Cargo's `libgit2` backend. Use the prebuilt `cprxd-sim-*` release binary or the GitHub `.tar.gz` archive above instead.
 
 ## CLI Options
 

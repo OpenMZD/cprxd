@@ -1,6 +1,6 @@
 # `cprxd`: Engineering & Clean-Room Invariants (`AGENTS.md`)
 
-All contributors and automated tools working in `aeharding/cprxd` **must** obey every rule in this file without exception.
+All contributors and automated tools working in `OpenMZD/cprxd` **must** obey every rule in this file without exception.
 
 ---
 

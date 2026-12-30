@@ -95,7 +95,7 @@ Phase 5: Active Session & Clean Teardown
     requestUI, duckAudio, unduckAudio, disableBluetooth, forceKeyFrame, iAPSendMessage).
   - In-session Wi-Fi iAP2 tunneled via `iAPSendMessage` carries LocationInformation (NMEA),
     RouteGuidanceUpdate/ManeuverUpdate, and CallStateUpdate.
-  - TEARDOWN (or socket EOF / keepalive timeout) -> close streams, emit SessionState(connected=false),
+  - TEARDOWN (or socket EOF / keepalive timeout) -> close streams, emit SessionState(connected=false, session_id=N),
     close VPU stream socket, silence ALSA rings, reset touch/pulse/knob state, return to listen state.
 ```
 

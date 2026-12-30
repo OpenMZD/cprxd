@@ -10,6 +10,7 @@ mod actions;
 mod driver;
 mod dsl;
 mod ingress;
+mod modes;
 mod state;
 
 #[cfg(test)]

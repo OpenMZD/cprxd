@@ -220,16 +220,15 @@ impl RtspCallbacks for DaemonRtspCallbacks {
             return;
         }
         log::inc_sessions_connected();
-        let (peer_ip, bt_mac) = self.state.mark_active_session_live(session_id);
+        let (peer_ip, bt_mac) = self
+            .state
+            .mark_active_session_live(session_id, device_name.clone());
         cprx_life!(
             "SESSION_CONNECTED",
             "session_id={session_id} device={device_name:?} wireless=true peer_ip={peer_ip:?} bt_mac={bt_mac:?}"
         );
         self.state.try_persist_mfi_cert_cache();
         self.state.try_flush_pending_store();
-        if let Ok(mut g) = self.state.live_device_name.lock() {
-            *g = device_name.clone();
-        }
         self.state.clear_logged_modes();
         self.state.reset_route_guidance_log();
         self.state.mark_hid_session_reset();
@@ -256,6 +255,7 @@ impl RtspCallbacks for DaemonRtspCallbacks {
                 wireless: true,
                 peer_ip,
                 bt_mac,
+                session_id,
             });
         // Defer Wi-Fi iAP2 (`start_wifi_iap2`) until AFTER `SCREEN_FIRST_IDR` (with a 600 ms
         // deadline fallback serviced by `cprx-control`'s `poll(2)` loop if Screen stream doesn't
@@ -326,9 +326,6 @@ impl RtspCallbacks for DaemonRtspCallbacks {
             ring.media_drift_ppm,
             ring.media_ring_ms
         );
-        if let Ok(mut g) = self.state.live_device_name.lock() {
-            *g = None;
-        }
         self.state.clear_logged_modes();
         self.state.reset_route_guidance_log();
         let was_loc_active = self.state.location.take_active_and_reset();
@@ -371,6 +368,7 @@ impl RtspCallbacks for DaemonRtspCallbacks {
                 wireless: true,
                 peer_ip: None,
                 bt_mac: None,
+                session_id,
             });
     }
 

@@ -340,6 +340,7 @@ fn post_creds_pause_durations_120s_target_affinity_and_session_state_peer_meta()
             wireless: true,
             peer_ip: Some(ip),
             bt_mac: None,
+            session_id: 1,
         } if name == "Phone B" && ip == "198.51.100.102"
     )));
 
@@ -356,15 +357,17 @@ fn post_creds_pause_durations_120s_target_affinity_and_session_state_peer_meta()
             wireless: true,
             peer_ip: Some(ip),
             bt_mac: Some(mac),
+            session_id: 1,
         } if name == "Phone B" && ip == "198.51.100.102" && mac == phone_b
     )));
-    let replay = st.initial_control_events_inner(true);
+    let replay = st.initial_control_events_inner(Some(1));
     assert!(replay.iter().any(|e| matches!(
         e,
         ContinuityEvent::SessionState {
             connected: true,
             peer_ip: Some(ip),
             bt_mac: Some(mac),
+            session_id: 1,
             ..
         } if ip == "198.51.100.102" && mac == phone_b
     )));
@@ -379,6 +382,7 @@ fn post_creds_pause_durations_120s_target_affinity_and_session_state_peer_meta()
             wireless: true,
             peer_ip: None,
             bt_mac: None,
+            session_id: 1,
         }
     )));
 

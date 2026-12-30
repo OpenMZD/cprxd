@@ -60,6 +60,17 @@ impl ActiveSessionControl {
             .unwrap_or(false)
     }
 
+    /// Returns the monotonic `session_id` (`>= 1`) of the currently live (`RECORD` completed,
+    /// not stopped) RTSP session, or `None` when idle or still pre-`RECORD`.
+    pub fn live_session_id(&self) -> Option<u64> {
+        self.inner.lock().ok().and_then(|g| {
+            g.active
+                .as_ref()
+                .filter(|a| !a.stop.is_stopped() && a.live && a.session_id >= 1)
+                .map(|a| a.session_id)
+        })
+    }
+
     pub fn is_audio_output_ready(&self) -> bool {
         self.inner
             .lock()

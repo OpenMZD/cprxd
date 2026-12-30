@@ -53,6 +53,7 @@ fn assert_initial_disconnected_snapshot(reader: &mut BufReader<UnixStream>) {
     let e2 = read_event(reader);
     assert_eq!(e2["event"]["type"], "session_state");
     assert_eq!(e2["event"]["connected"], false);
+    assert_eq!(e2["event"]["session_id"], 0);
     let e3 = read_event(reader);
     assert_eq!(e3["event"]["type"], "modes_changed");
     assert_eq!(e3["event"]["snapshot"]["carplay_connected"], false);
@@ -65,6 +66,7 @@ fn assert_scripted_mid_session_events(seen: &[serde_json::Value]) {
             && e["event"]["device_name"] == "Road Test Phone"
             && e["event"]["bt_mac"] == "02:AA:BB:CC:DD:01"
             && e["event"]["peer_ip"] == "192.0.2.10"
+            && e["event"]["session_id"] == 1
     }));
     assert!(seen.iter().any(|e| {
         e["event"]["type"] == "call_state"
@@ -219,10 +221,11 @@ fn sim_script_full_lifecycle_control_hid_vpu_and_cleanup() {
             && e["event"]["snapshot"]["reverse_active"] == false
     }));
     assert!(tail.iter().any(|e| e["event"]["type"] == "diag_dump"));
-    assert!(
-        tail.iter()
-            .any(|e| { e["event"]["type"] == "session_state" && e["event"]["connected"] == false })
-    );
+    assert!(tail.iter().any(|e| {
+        e["event"]["type"] == "session_state"
+            && e["event"]["connected"] == false
+            && e["event"]["session_id"] == 1
+    }));
 
     let stats = sim_handle.join().unwrap();
     assert_eq!(stats.keyframe_requests, 1);

@@ -64,6 +64,7 @@ fn assert_reattach_clears_phone_a_substates(reader: &mut BufReader<UnixStream>) 
             && ev["event"]["connected"] == true
             && ev["event"]["device_name"] == "Phone B"
         {
+            assert_eq!(ev["event"]["session_id"], 2);
             let modes_ev = read_event(reader);
             assert_eq!(modes_ev["event"]["type"], "modes_changed");
             assert_eq!(modes_ev["event"]["snapshot"]["carplay_connected"], true);
@@ -90,6 +91,7 @@ fn assert_second_client_clean_phone_b_snapshot(control_sock: &Path) {
     let c2_sess = read_event(&mut reader2);
     assert_eq!(c2_sess["event"]["type"], "session_state");
     assert_eq!(c2_sess["event"]["device_name"], "Phone B");
+    assert_eq!(c2_sess["event"]["session_id"], 2);
     assert_eq!(read_event(&mut reader2)["event"]["type"], "modes_changed");
     send_cmd(&mut writer2, r#"{"type":"set_night_mode","enabled":false}"#);
     assert_eq!(

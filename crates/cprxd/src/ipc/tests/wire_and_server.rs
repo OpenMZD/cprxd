@@ -272,6 +272,7 @@ fn golden_session_and_hud_events() -> Vec<(u64, ContinuityEvent)> {
                 wireless: true,
                 peer_ip: None,
                 bt_mac: None,
+                session_id: 1,
             },
         ),
         (
@@ -282,6 +283,7 @@ fn golden_session_and_hud_events() -> Vec<(u64, ContinuityEvent)> {
                 wireless: true,
                 peer_ip: None,
                 bt_mac: None,
+                session_id: 1,
             },
         ),
         (
@@ -736,5 +738,52 @@ fn ipc_error_log_rate_limiter_bounds_storms_and_reports_suppressed_count() {
     assert_eq!(
         lim.record(t0 + Duration::from_secs(2), IPC_ERR_LOG_INTERVAL),
         Some(0)
+    );
+}
+
+#[test]
+fn session_state_requires_monotonic_session_id_without_legacy_fallback() {
+    let ev_idle = ContinuityEvent::SessionState {
+        connected: false,
+        device_name: None,
+        wireless: true,
+        peer_ip: None,
+        bt_mac: None,
+        session_id: 0,
+    };
+    let line_idle = ContinuityEnvelope::event(10, ev_idle.clone())
+        .to_ndjson_line()
+        .unwrap();
+    assert!(line_idle.contains("\"session_id\":0"), "line={line_idle}");
+    let v_idle: serde_json::Value = serde_json::from_str(&line_idle).unwrap();
+    assert_eq!(
+        serde_json::from_value::<ContinuityEvent>(v_idle["event"].clone()).unwrap(),
+        ev_idle
+    );
+
+    let ev_live = ContinuityEvent::SessionState {
+        connected: true,
+        device_name: Some("Phone".into()),
+        wireless: true,
+        peer_ip: Some("192.0.2.10".into()),
+        bt_mac: Some("02:00:00:00:00:01".into()),
+        session_id: 7,
+    };
+    let line_live = ContinuityEnvelope::event(20, ev_live.clone())
+        .to_ndjson_line()
+        .unwrap();
+    assert!(line_live.contains("\"session_id\":7"), "line={line_live}");
+    let v_live: serde_json::Value = serde_json::from_str(&line_live).unwrap();
+    assert_eq!(
+        serde_json::from_value::<ContinuityEvent>(v_live["event"].clone()).unwrap(),
+        ev_live
+    );
+
+    // Latest-only lockstep ABI: missing session_id must fail closed (zero legacy fallback).
+    let missing =
+        r#"{"type":"session_state","connected":true,"device_name":"Legacy","wireless":true}"#;
+    assert!(
+        serde_json::from_str::<ContinuityEvent>(missing).is_err(),
+        "session_state missing required session_id must be rejected"
     );
 }

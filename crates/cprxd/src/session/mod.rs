@@ -125,7 +125,6 @@ pub struct SharedRuntimeState {
     pub(in crate::session) media: MediaRuntimeState,
     pub(in crate::session) telemetry: SessionTelemetryState,
     pub(in crate::session) active_session: Mutex<ActiveSessionTracker>,
-    pub(in crate::session) live_device_name: Mutex<Option<String>>,
     pub(in crate::session) timers: Mutex<SessionTimers>,
     phone_time: Mutex<PhoneTimeTracker>,
     mfi_provider: Mutex<Option<Arc<dyn cprx_mfi::MfiProvider>>>,
@@ -181,7 +180,6 @@ impl SharedRuntimeState {
             media: MediaRuntimeState::new(init_nav_split),
             telemetry: SessionTelemetryState::default(),
             active_session: Mutex::new(ActiveSessionTracker::default()),
-            live_device_name: Mutex::new(None),
             timers: Mutex::new(SessionTimers::default()),
             phone_time: Mutex::new(PhoneTimeTracker::default()),
             mfi_provider: Mutex::new(None),
@@ -296,25 +294,28 @@ impl SharedRuntimeState {
     }
 
     pub fn initial_control_events(&self) -> Vec<ContinuityEvent> {
-        self.initial_control_events_inner(self.session_ctl.is_active())
+        self.initial_control_events_inner(self.session_ctl.live_session_id())
     }
 
     pub(super) fn initial_control_events_inner(
         &self,
-        session_active: bool,
+        live_session_id: Option<u64>,
     ) -> Vec<ContinuityEvent> {
         let mut evs = vec![ContinuityEvent::RadioPriority {
             wifi_priority: self.policy.is_wifi_priority(),
         }];
-        if session_active {
-            let device_name = self.live_device_name.lock().ok().and_then(|g| g.clone());
-            let (peer_ip, bt_mac) = self.active_session_peer_meta();
+        if let Some(expected_sid) = live_session_id.filter(|&id| id >= 1)
+            && let Some(active_peer) = self
+                .active_session_peer()
+                .filter(|p| p.live && p.session_id == expected_sid)
+        {
             evs.push(ContinuityEvent::SessionState {
                 connected: true,
-                device_name,
+                device_name: active_peer.device_name,
                 wireless: true,
-                peer_ip,
-                bt_mac,
+                peer_ip: Some(active_peer.peer_ip.to_string()),
+                bt_mac: active_peer.bt_mac,
+                session_id: active_peer.session_id,
             });
             if let Some(loc_ev) = self.location.active_replay_event() {
                 evs.push(loc_ev);

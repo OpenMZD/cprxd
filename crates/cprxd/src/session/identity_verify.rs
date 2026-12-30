@@ -13,7 +13,7 @@ use cprx_rtsp::server::DisableBluetoothAction;
 use std::net::IpAddr;
 use std::time::{Duration, Instant};
 
-/// Immutable-per-session authenticated peer identity owning `SessionState.bt_mac`.
+/// Immutable-per-session authenticated peer identity owning `SessionState` peer fields.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ActiveSessionPeer {
     pub session_id: u64,
@@ -21,6 +21,7 @@ pub struct ActiveSessionPeer {
     pub peer_ip: IpAddr,
     pub bt_mac: Option<String>,
     pub bt_mac_verified: bool,
+    pub device_name: Option<String>,
     pub live: bool,
 }
 
@@ -53,15 +54,21 @@ impl ActiveSessionTracker {
             peer_ip,
             bt_mac,
             bt_mac_verified,
+            device_name: None,
             live: false,
         });
     }
 
-    pub(super) fn on_live(&mut self, session_id: u64) -> Option<ActiveSessionPeer> {
+    pub(super) fn on_live(
+        &mut self,
+        session_id: u64,
+        device_name: Option<String>,
+    ) -> Option<ActiveSessionPeer> {
         let active = self.active.as_mut()?;
         if session_id != 0 && active.session_id != 0 && active.session_id != session_id {
             return None;
         }
+        active.device_name = device_name;
         active.live = true;
         Some(active.clone())
     }
@@ -257,13 +264,17 @@ impl SharedRuntimeState {
         }
     }
 
-    /// Marks `session_id` live and returns `(peer_ip, bt_mac)` for `SESSION_CONNECTED`.
-    pub fn mark_active_session_live(&self, session_id: u64) -> (Option<String>, Option<String>) {
+    /// Marks `session_id` live with `device_name` and returns `(peer_ip, bt_mac)` for `SESSION_CONNECTED`.
+    pub fn mark_active_session_live(
+        &self,
+        session_id: u64,
+        device_name: Option<String>,
+    ) -> (Option<String>, Option<String>) {
         let peer = self
             .active_session
             .lock()
             .ok()
-            .and_then(|mut g| g.on_live(session_id));
+            .and_then(|mut g| g.on_live(session_id, device_name));
         match peer {
             Some(p) => (Some(p.peer_ip.to_string()), p.bt_mac),
             None => self.active_session_peer_meta(),
@@ -323,7 +334,6 @@ impl SharedRuntimeState {
         if let Some((peer, true)) = updated
             && peer.live
         {
-            let device_name = self.live_device_name.lock().ok().and_then(|g| g.clone());
             cprx_life!(
                 "SESSION_IDENTITY_UPDATED",
                 "session_id={} controller_id={} peer_ip={} bt_mac={:?}",
@@ -334,10 +344,11 @@ impl SharedRuntimeState {
             );
             self.continuity_out.push(ContinuityEvent::SessionState {
                 connected: true,
-                device_name,
+                device_name: peer.device_name,
                 wireless: true,
                 peer_ip: Some(peer.peer_ip.to_string()),
                 bt_mac: peer.bt_mac,
+                session_id: peer.session_id,
             });
         }
     }

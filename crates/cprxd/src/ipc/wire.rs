@@ -131,6 +131,10 @@ pub enum ContinuityEvent {
         /// Mapped Bluetooth peer MAC of the active CarPlay session if known (omitted when unknown/disconnected).
         #[serde(skip_serializing_if = "Option::is_none")]
         bt_mac: Option<String>,
+        /// Monotonic per-process RTSP session identifier (`0` strictly when idle before any
+        /// session; `>= 1` across every live connect, identity refresh, attach replay, and
+        /// matching disconnect).
+        session_id: u64,
     },
     ModesChanged {
         snapshot: ModeStateSnapshot,

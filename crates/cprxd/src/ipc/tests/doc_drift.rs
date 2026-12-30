@@ -267,6 +267,7 @@ fn build_all_rich_events() -> [ContinuityEvent; 14] {
             wireless: true,
             peer_ip: Some("192.0.2.10".into()),
             bt_mac: Some("02:00:00:00:00:01".into()),
+            session_id: 1,
         },
         ContinuityEvent::ModesChanged {
             snapshot: ModeStateSnapshot {

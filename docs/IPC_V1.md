@@ -41,7 +41,7 @@
    - Display presentation, touch/knob hardware capture, and platform power/camera switching remain owned by the host compositor/supervisor.
    - `cprxd` **never** writes radio sysfs directly; instead it emits `RadioPriority { wifi_priority: true | false }` over `/run/cprxd/control.sock` so a single platform supervisor owns hardware Wi-Fi/BT TDM coexistence (deprecated `--bt-coex-path` is accepted as a compatibility no-op).
 3. **Walk-away / graceful disconnect hygiene:** Whenever a phone disconnects (`TEARDOWN`, TCP EOF, timing timeout, `DisconnectSession`, `ForgetDevice` targeting the active peer / unqualified / last remaining controller, or `ClearPairings`; forgetting an unrelated peer leaves an active session uninterrupted), `cprxd`:
-   - Emits `TimeObservation { source, valid: false, observed_mono_ms }` for every previously active phone-time source, `SessionState { connected: false, wireless: true }`, `AltAudioState { active: false }` (if active), and `RadioPriority { wifi_priority: false }` (if prioritized).
+   - Emits `TimeObservation { source, valid: false, observed_mono_ms }` for every previously active phone-time source, `SessionState { connected: false, wireless: true, session_id }`, `AltAudioState { active: false }` (if active), and `RadioPriority { wifi_priority: false }` (if prioritized).
    - Immediately closes its `--vpu-sock` connection (sending EOF to the video decoder).
    - Silences and releases ALSA rings, resets the touch tracker, synthetic pulse queue, and knob coalescer, and stays ready for the next phone without exiting.
 4. **Crash-restart idempotency:** Host clients detect EOF on `control.sock` and `vpu-stream.sock`, clear CarPlay overlays/audio/radio priority/phone time, and reconnect to `/run/cprxd/control.sock` once `cprxd` restarts. On accept, `cprxd` immediately sends `Hello` followed by current `RadioPriority`, plus `SessionState`, active `LocationControl`, and any active `TimeObservation` snapshots if a session is live.
@@ -263,9 +263,9 @@ Internally tagged by `"kind"` in **`camelCase`** inside `send_hid.action`:
 1. **`hello`:** Emitted immediately on every accepted client connection.  
    `{"v":1,"ts_ms":100,"event":{"type":"hello","rx_version":"cprxd-0.4.8","capabilities":["modes","night_mode","hid","hud","call_state","location","alt_audio","oem_icons","radio_priority","pairing_control","diag"]}}`
    - `rx_version` (`string`), `capabilities` (`string[]`).
-2. **`session_state`:** `{ "connected": bool, "device_name"?: string, "wireless": bool, "peer_ip"?: string, "bt_mac"?: string }` (`device_name`, `peer_ip`, and `bt_mac` are omitted when `None` / disconnected).  
-   - Connected: `{"v":1,"ts_ms":200,"event":{"type":"session_state","connected":true,"device_name":"Test Phone","wireless":true}}`
-   - Disconnected: `{"v":1,"ts_ms":201,"event":{"type":"session_state","connected":false,"wireless":true}}`
+2. **`session_state`:** `{ "connected": bool, "device_name"?: string, "wireless": bool, "peer_ip"?: string, "bt_mac"?: string, "session_id": u64 }` (`device_name`, `peer_ip`, and `bt_mac` are omitted when `None` / disconnected; `session_id` is a required monotonic per-process `u64` session identifier always serialized on the wire, `0` strictly for idle replay before any session and `>= 1` across every live connect, live identity refresh, attach replay, and matching disconnect).  
+   - Connected: `{"v":1,"ts_ms":200,"event":{"type":"session_state","connected":true,"device_name":"Test Phone","wireless":true,"session_id":1}}`
+   - Disconnected: `{"v":1,"ts_ms":201,"event":{"type":"session_state","connected":false,"wireless":true,"session_id":1}}`
 3. **`modes_changed`:** `{ "snapshot": ModeStateSnapshot }` (full schema in [§3.4.1](#341-modestatesnapshot-schema)).  
    `{"v":1,"ts_ms":300,"event":{"type":"modes_changed","snapshot":{"carplay_connected":true,"screen_owner":"controller","screen_permanent_owner":"controller","screen_borrowed":false,"main_audio_owner":"controller","main_audio_permanent_owner":"controller","main_audio_borrowed":false,"turn_by_turn":null,"phone_call":null,"speech":null,"reverse_active":false}}}`  
    On OEM Return Icon tap in hot-screen mode (`CPRX_OEM_RETURN_TAKE_SCREEN=0`), overrides only `screen_owner` to `"accessory"` while preserving active `phone_call`, `turn_by_turn`, `speech`, and `main_audio`.
@@ -521,8 +521,8 @@ Arguments support single quotes (`'...'`) and double quotes (`"..."` with `\"` /
 |---|---|---|
 | `wait-client` | `[timeout_ms]` (default `30000`, `0` = wait forever) | Pauses script until a `control.sock` client connects (exits non-zero on timeout) |
 | `sleep` | `<ms>` | Waits `<ms>` ms while continuing to service `control.sock`, `hid.sock`, and signals |
-| `attach` | `[device_name] [bt_mac]` | Touches `carplay-incoming`, sends synthetic `--vpu-sock` IDR if connected, emits `radio_priority(true)`, `session_state(connected=true)`, `modes_changed` (`controller`) |
-| `disconnect` | *(none)* | Closes `--vpu-sock` (EOF), clears active call/guidance/alt-audio/location, emits `session_state(connected=false)`, `modes_changed` (`accessory`), `radio_priority(false)` |
+| `attach` | `[device_name] [bt_mac]` | Touches `carplay-incoming`, sends synthetic `--vpu-sock` IDR if connected, emits `radio_priority(true)`, `session_state(connected=true, session_id=N)`, `modes_changed` (`controller`) |
+| `disconnect` | *(none)* | Closes `--vpu-sock` (EOF), clears active call/guidance/alt-audio/location, emits `session_state(connected=false, session_id=N)`, `modes_changed` (`accessory`), `radio_priority(false)` |
 | `pairing` | `<on\|off>` | Mirrors `set_pairing_mode` (`on` disconnects any live session & clears `wifi_priority`) |
 | `call` | `<idle\|dialing\|incoming\|ringing\|active\|holding\|held\|disconnecting> [caller]` | Emits `call_state` + updated `modes_changed` (`phone_call`) |
 | `alt-audio` | `<on\|off>` | Emits `alt_audio_state` |

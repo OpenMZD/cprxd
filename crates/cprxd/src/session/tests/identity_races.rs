@@ -47,7 +47,24 @@ fn stale_lower_session_id_callbacks_cannot_clobber_newer_session_and_emit_stale_
     cb.on_pair_verify_ok(2, CID_P17, ip_p17);
     cb.on_session_live(2, Some("Phone 17".into()), ReverseEventSender::new());
     st.touch_carplay_incoming();
-    let _ = st.continuity_out.drain_all();
+    let live2 = st.continuity_out.drain_all();
+    assert!(live2.iter().any(|e| matches!(
+        e,
+        crate::ipc::ContinuityEvent::SessionState {
+            connected: true,
+            session_id: 2,
+            ..
+        }
+    )));
+    let replay2 = st.initial_control_events_inner(Some(2));
+    assert!(replay2.iter().any(|e| matches!(
+        e,
+        crate::ipc::ContinuityEvent::SessionState {
+            connected: true,
+            session_id: 2,
+            ..
+        }
+    )));
 
     // Lagging Session 1 callbacks (session_id=1 < latest_session_id=2) MUST all be no-ops
     // across ActiveSessionTracker AND ConnectionPolicy, emitting explicit *_STALE markers.
@@ -68,6 +85,18 @@ fn stale_lower_session_id_callbacks_cannot_clobber_newer_session_and_emit_stale_
     assert!(st.policy.is_wifi_priority());
     assert!(st.cfg.run_dir.join("carplay-incoming").exists());
     assert!(st.continuity_out.drain_all().is_empty());
+
+    // Matching teardown for Session 2 emits SessionState(connected=false, session_id=2).
+    cb.on_session_ended(2, "teardown");
+    let ended2 = st.continuity_out.drain_all();
+    assert!(ended2.iter().any(|e| matches!(
+        e,
+        crate::ipc::ContinuityEvent::SessionState {
+            connected: false,
+            session_id: 2,
+            ..
+        }
+    )));
 
     let snap = log::snapshot_diag(0, 0);
     for tag in [
@@ -338,6 +367,93 @@ fn same_phone_post_ack_wifi_creds_between_pair_setup_m6_and_pair_verify_does_not
     let disk_final = PairingStore::load_existing(&st.cfg.homekit_path).unwrap();
     assert_eq!(disk_final.controller_for_mac(MAC_SE), Some(CID_SE));
     assert!(disk_final.is_controller_mac_verified(CID_SE));
+
+    stop.store(true, Ordering::SeqCst);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn initial_control_events_never_emits_zero_prerecord_or_mismatched_session_id() {
+    let ip_se = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 103));
+    let ip_p17 = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 128));
+    let (dir, st, stop) = make_test_state_with("init-replay-guard", |dir, _cfg, store| {
+        let pk_se = gen_pk(dir, "kse.bin");
+        let pk_17 = gen_pk(dir, "k17.bin");
+        store.upsert_controller(CID_SE.into(), pk_se).unwrap();
+        store.upsert_controller(CID_P17.into(), pk_17).unwrap();
+        store.bind_unmapped_controller_mac(MAC_SE, CID_SE).unwrap();
+        store
+            .bind_unmapped_controller_mac(MAC_P17, CID_P17)
+            .unwrap();
+    });
+    let cb = DaemonRtspCallbacks {
+        state: Arc::clone(&st),
+    };
+
+    // 1) No active_peer yet: idle, session_id=0, and even live_session_id=Some(1) MUST NEVER
+    //    emit SessionState { connected: true, session_id: 0 }.
+    for candidate in [None, Some(0), Some(1)] {
+        let evs = st.initial_control_events_inner(candidate);
+        assert_eq!(evs.len(), 1);
+        assert!(matches!(
+            evs[0],
+            crate::ipc::ContinuityEvent::RadioPriority { .. }
+        ));
+    }
+
+    // 2) Pre-RECORD window (Pair-Verify completed, active_peer.live == false): MUST omit live replay.
+    cb.on_verified_session_peer(1, CID_SE, ip_se);
+    cb.on_pair_verify_ok(1, CID_SE, ip_se);
+    let pre_record = st.initial_control_events_inner(Some(1));
+    assert_eq!(pre_record.len(), 1);
+    assert!(matches!(
+        pre_record[0],
+        crate::ipc::ContinuityEvent::RadioPriority { .. }
+    ));
+
+    // 3) Live Session 1 replays exact session_id=1 + device_name + peer_ip + bt_mac;
+    //    mismatched live_session_id=Some(2) (replacement window before on_verified_session_peer(2))
+    //    MUST NOT leak stale Session 1 identity!
+    cb.on_session_live(1, Some("Phone SE".into()), ReverseEventSender::new());
+    let live1 = st.initial_control_events_inner(Some(1));
+    assert!(live1.iter().any(|e| matches!(
+        e,
+        crate::ipc::ContinuityEvent::SessionState {
+            connected: true,
+            device_name: Some(name),
+            peer_ip: Some(ip),
+            bt_mac: Some(mac),
+            session_id: 1,
+            ..
+        } if name == "Phone SE" && ip == "198.51.100.103" && mac == MAC_SE
+    )));
+    let mismatch = st.initial_control_events_inner(Some(2));
+    assert_eq!(mismatch.len(), 1);
+    assert!(matches!(
+        mismatch[0],
+        crate::ipc::ContinuityEvent::RadioPriority { .. }
+    ));
+
+    // 4) Session 2 replaces Session 1: pre-RECORD hides replay, RECORD publishes exact Session 2.
+    cb.on_verified_session_peer(2, CID_P17, ip_p17);
+    cb.on_pair_verify_ok(2, CID_P17, ip_p17);
+    assert_eq!(st.initial_control_events_inner(Some(2)).len(), 1);
+    cb.on_session_live(2, Some("Phone 17".into()), ReverseEventSender::new());
+    let live2 = st.initial_control_events_inner(Some(2));
+    assert!(live2.iter().any(|e| matches!(
+        e,
+        crate::ipc::ContinuityEvent::SessionState {
+            connected: true,
+            device_name: Some(name),
+            peer_ip: Some(ip),
+            bt_mac: Some(mac),
+            session_id: 2,
+            ..
+        } if name == "Phone 17" && ip == "198.51.100.128" && mac == MAC_P17
+    )));
+
+    // 5) Real initial_control_events() with idle session_ctl omits live replay.
+    assert_eq!(st.initial_control_events().len(), 1);
 
     stop.store(true, Ordering::SeqCst);
     let _ = std::fs::remove_dir_all(&dir);

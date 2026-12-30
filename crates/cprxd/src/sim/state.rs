@@ -7,13 +7,10 @@ use super::ingress::SimLocationState;
 use crate::config::EnvConfig;
 use crate::cprx_life;
 use crate::ipc::{
-    BorrowReason, CallDirection, CallStatus, CarPlayCallState, CarPlayManeuverType,
-    CarPlayRouteGuidance, CarPlayRouteState, ContinuityEvent, ControlServer, Entity,
-    MainAudioModeSnapshot, ModeChangeRequest, ModeStateSnapshot, ModeTransferType,
-    ResourceTransfer, ScreenModeSnapshot,
+    CallStatus, CarPlayCallState, CarPlayRouteGuidance, ContinuityEvent, ControlServer,
+    ModeStateSnapshot,
 };
 use crate::log;
-use cprx_iap2::control::LocationMask;
 use std::fs;
 use std::io::Write;
 use std::os::unix::net::UnixStream;
@@ -21,7 +18,6 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 const DEFAULT_PEER_IP: &str = "192.0.2.10";
-const DEFAULT_CALL_UUID: &str = "00000000-0000-4000-8000-000000000001";
 
 /// Minimal valid H.264 Annex-B SPS (NAL 7) + PPS (NAL 8) + IDR (NAL 5) test frame.
 pub(super) const SYNTHETIC_H264_IDR: &[u8] = &[
@@ -39,6 +35,7 @@ pub(super) struct SimOptions {
 }
 
 pub(super) struct SimActivePeer {
+    pub(super) session_id: u64,
     pub(super) device_name: String,
     pub(super) bt_mac: String,
     pub(super) vpu_stream: Option<UnixStream>,
@@ -47,6 +44,8 @@ pub(super) struct SimActivePeer {
 pub(super) struct SimState {
     pub(super) opts: SimOptions,
     pub(super) active_peer: Option<SimActivePeer>,
+    pub(super) next_session_id: u64,
+    pub(super) last_ended_session_id: u64,
     pub(super) last_device_name: String,
     pub(super) last_bt_mac: String,
     pub(super) paired_macs: Vec<String>,
@@ -71,6 +70,8 @@ impl SimState {
                 oem_return_take_screen: cfg.options.oem_return_take_screen,
             },
             active_peer: None,
+            next_session_id: 1,
+            last_ended_session_id: 0,
             last_device_name: DEFAULT_DEVICE_NAME.into(),
             last_bt_mac: DEFAULT_BT_MAC.into(),
             paired_macs: Vec::new(),
@@ -93,70 +94,6 @@ impl SimState {
         self.active_peer.as_ref().map(|p| p.bt_mac.as_str())
     }
 
-    pub(super) fn base_modes(connected: bool, audio_output_ready: bool) -> ModeStateSnapshot {
-        let screen_owner = if connected {
-            Entity::Controller
-        } else {
-            Entity::Accessory
-        };
-        let audio_owner = if connected && audio_output_ready {
-            Entity::Controller
-        } else {
-            Entity::Accessory
-        };
-        ModeStateSnapshot {
-            carplay_connected: connected,
-            screen: ScreenModeSnapshot {
-                screen_owner,
-                screen_permanent_owner: screen_owner,
-                screen_borrowed: false,
-            },
-            main_audio: MainAudioModeSnapshot {
-                main_audio_owner: audio_owner,
-                main_audio_permanent_owner: audio_owner,
-                main_audio_borrowed: false,
-            },
-            turn_by_turn: None,
-            phone_call: None,
-            speech: None,
-            reverse_active: false,
-        }
-    }
-
-    pub(super) fn idle_call() -> CarPlayCallState {
-        CarPlayCallState {
-            status: CallStatus::Idle,
-            call_uuid: None,
-            display_name: None,
-            started_mono_ms: None,
-            direction: None,
-            muted: false,
-        }
-    }
-
-    pub(super) fn empty_guidance(
-        route_state: CarPlayRouteState,
-        maneuver: CarPlayManeuverType,
-    ) -> CarPlayRouteGuidance {
-        CarPlayRouteGuidance {
-            route_state,
-            maneuver,
-            distance_to_maneuver_m: None,
-            distance_units: None,
-            road_name: None,
-            current_road_name: None,
-            destination_name: None,
-            speed_limit_kph: None,
-            eta_seconds: None,
-            distance_display: None,
-            maneuver_state: None,
-            driving_side_left: None,
-            junction_type: None,
-            junction_exit_angle_deg: None,
-            maneuver_raw_code: None,
-        }
-    }
-
     pub(super) fn session_event(&self) -> ContinuityEvent {
         match &self.active_peer {
             Some(peer) => ContinuityEvent::SessionState {
@@ -165,6 +102,7 @@ impl SimState {
                 wireless: true,
                 peer_ip: Some(DEFAULT_PEER_IP.into()),
                 bt_mac: Some(peer.bt_mac.clone()),
+                session_id: peer.session_id,
             },
             None => ContinuityEvent::SessionState {
                 connected: false,
@@ -172,6 +110,7 @@ impl SimState {
                 wireless: true,
                 peer_ip: None,
                 bt_mac: None,
+                session_id: self.last_ended_session_id,
             },
         }
     }
@@ -255,48 +194,6 @@ impl SimState {
         server.broadcast_event(log::mono_ms(), &evt);
     }
 
-    pub(super) fn emit_modes(&self, server: &mut ControlServer) {
-        self.emit(
-            server,
-            ContinuityEvent::ModesChanged {
-                snapshot: self.modes.clone(),
-            },
-        );
-    }
-
-    fn clear_session_substates(&mut self, server: &mut ControlServer) {
-        if self.alt_audio_active {
-            self.alt_audio_active = false;
-            self.emit(server, ContinuityEvent::AltAudioState { active: false });
-        }
-        if self.call.status != CallStatus::Idle {
-            self.call = Self::idle_call();
-            self.emit(
-                server,
-                ContinuityEvent::CallState {
-                    call: self.call.clone(),
-                },
-            );
-        }
-        if self.guidance.take().is_some() {
-            self.emit(
-                server,
-                ContinuityEvent::RouteGuidance {
-                    guidance: Self::empty_guidance(
-                        CarPlayRouteState::NotSet,
-                        CarPlayManeuverType::NoTurn,
-                    ),
-                },
-            );
-        }
-        if self.location.reset_and_was_active() {
-            self.emit(
-                server,
-                SimLocationState::location_event(false, LocationMask::default()),
-            );
-        }
-    }
-
     pub(super) fn attach(
         &mut self,
         server: &mut ControlServer,
@@ -317,7 +214,10 @@ impl SimState {
         {
             self.paired_macs.push(bt_mac.clone());
         }
+        let session_id = self.next_session_id;
+        self.next_session_id = self.next_session_id.saturating_add(1).max(1);
         self.active_peer = Some(SimActivePeer {
+            session_id,
             device_name,
             bt_mac,
             vpu_stream: None,
@@ -327,7 +227,7 @@ impl SimState {
         log::inc_sessions_connected();
         self.touch_carplay_incoming();
         self.write_synthetic_vpu_keyframe();
-        cprx_life!("SESSION_CONNECTED", "sim=true");
+        cprx_life!("SESSION_CONNECTED", "sim=true session_id={session_id}");
         self.emit(
             server,
             ContinuityEvent::RadioPriority {
@@ -339,13 +239,17 @@ impl SimState {
     }
 
     pub(super) fn disconnect(&mut self, server: &mut ControlServer, reason: &str) {
-        let was_connected = self.active_peer.take().is_some();
+        let ended_session_id = self.active_peer.take().map(|p| p.session_id);
         self.clear_carplay_incoming();
         self.clear_session_substates(server);
         self.modes = Self::base_modes(false, self.audio_output_ready);
         self.wifi_priority = false;
-        if was_connected {
-            cprx_life!("SESSION_DISCONNECTED", "sim=true reason={reason}");
+        if let Some(id) = ended_session_id {
+            self.last_ended_session_id = id;
+            cprx_life!(
+                "SESSION_DISCONNECTED",
+                "sim=true session_id={id} reason={reason}"
+            );
         }
         self.emit(server, self.session_event());
         self.emit_modes(server);
@@ -355,110 +259,6 @@ impl SimState {
                 wifi_priority: false,
             },
         );
-    }
-
-    fn apply_resource_transfer(
-        owner: &mut Entity,
-        perm: &mut Entity,
-        borrowed: &mut bool,
-        tr: ResourceTransfer,
-    ) {
-        match tr.transfer {
-            ModeTransferType::Take => {
-                *owner = tr.entity;
-                *perm = tr.entity;
-                *borrowed = false;
-            }
-            ModeTransferType::Borrow => {
-                *owner = tr.entity;
-                *borrowed = *owner != *perm;
-            }
-            ModeTransferType::Unborrow => {
-                *owner = *perm;
-                *borrowed = false;
-            }
-        }
-    }
-
-    pub(super) fn apply_mode_change(&mut self, req: &ModeChangeRequest) {
-        if let Some(tr) = req.screen {
-            Self::apply_resource_transfer(
-                &mut self.modes.screen.screen_owner,
-                &mut self.modes.screen.screen_permanent_owner,
-                &mut self.modes.screen.screen_borrowed,
-                tr,
-            );
-            self.modes.reverse_active = tr.transfer == ModeTransferType::Borrow
-                && tr.reason == Some(BorrowReason::ReverseCamera);
-        }
-        if let Some(tr) = req.main_audio {
-            if !self.audio_output_ready {
-                self.modes.main_audio = MainAudioModeSnapshot {
-                    main_audio_owner: Entity::Accessory,
-                    main_audio_permanent_owner: Entity::Accessory,
-                    main_audio_borrowed: false,
-                };
-            } else {
-                Self::apply_resource_transfer(
-                    &mut self.modes.main_audio.main_audio_owner,
-                    &mut self.modes.main_audio.main_audio_permanent_owner,
-                    &mut self.modes.main_audio.main_audio_borrowed,
-                    tr,
-                );
-            }
-        }
-        if let Some(tbt) = req.turn_by_turn {
-            self.modes.turn_by_turn = tbt;
-        }
-        if let Some(call) = req.phone_call {
-            self.modes.phone_call = call;
-        }
-        if let Some(sp) = req.speech {
-            self.modes.speech = sp;
-        }
-    }
-
-    pub(super) fn set_call(
-        &mut self,
-        server: &mut ControlServer,
-        status: CallStatus,
-        caller: Option<String>,
-    ) {
-        self.call = if status == CallStatus::Idle {
-            Self::idle_call()
-        } else {
-            CarPlayCallState {
-                status,
-                call_uuid: Some(DEFAULT_CALL_UUID.into()),
-                display_name: caller.or_else(|| self.call.display_name.clone()),
-                started_mono_ms: if status == CallStatus::Active {
-                    Some(self.call.started_mono_ms.unwrap_or_else(log::mono_ms))
-                } else {
-                    None
-                },
-                direction: Some(match status {
-                    CallStatus::Dialing => CallDirection::Outgoing,
-                    CallStatus::Incoming => CallDirection::Incoming,
-                    CallStatus::Active
-                    | CallStatus::Holding
-                    | CallStatus::Disconnecting
-                    | CallStatus::Idle => self.call.direction.unwrap_or(CallDirection::Incoming),
-                }),
-                muted: false,
-            }
-        };
-        self.modes.phone_call = if status == CallStatus::Idle {
-            None
-        } else {
-            Some(Entity::Controller)
-        };
-        self.emit(
-            server,
-            ContinuityEvent::CallState {
-                call: self.call.clone(),
-            },
-        );
-        self.emit_modes(server);
     }
 
     pub(super) fn finish_shutdown(mut self) -> SimRunStats {

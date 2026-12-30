@@ -2,7 +2,9 @@
 //! DSL parser, bind error UX, early drop cleanup, and unit location forwarder tests for `--sim`.
 
 use super::{mk_nmea, sim_cfg, temp_sim_dir};
-use crate::ipc::{CallStatus, CarPlayManeuverType, CarPlayRouteState, ControlServer};
+use crate::ipc::{
+    CallStatus, CarPlayManeuverType, CarPlayRouteState, ContinuityEvent, ControlServer,
+};
 use crate::sim::driver::SimDriver;
 use crate::sim::dsl::{DEFAULT_BT_MAC, SimAction, parse_sim_line, parse_sim_script};
 use crate::sim::state::SimState;
@@ -359,6 +361,85 @@ fn sim_location_forwarder_rate_limit_mask_rejection_and_reset_unit() {
     assert_eq!(state.location.mask, LocationMask::default());
     state.handle_ipc_location(&[gngga], t0 + Duration::from_millis(700));
     assert_eq!(state.stats.location_tx_batches, 4);
+
+    drop(srv);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn sim_state_monotonic_session_ids_across_sequential_sessions_and_reattach() {
+    let dir = temp_sim_dir("sid");
+    let cfg = sim_cfg(&dir);
+    let mut state = SimState::new(&cfg);
+    let mut srv = ControlServer::bind(&cfg.control_sock).unwrap();
+
+    // Idle attach replay before any session emits session_id == 0 unconditionally.
+    assert!(state.initial_control_events().iter().any(|e| matches!(
+        e,
+        ContinuityEvent::SessionState {
+            connected: false,
+            session_id: 0,
+            ..
+        }
+    )));
+
+    // Session 1 connect -> replay -> disconnect matches 1.
+    state.attach(&mut srv, "Phone A".into(), "02:00:00:00:00:0A".into());
+    assert!(matches!(
+        state.session_event(),
+        ContinuityEvent::SessionState {
+            connected: true,
+            session_id: 1,
+            ..
+        }
+    ));
+    assert!(state.initial_control_events().iter().any(|e| matches!(
+        e,
+        ContinuityEvent::SessionState {
+            connected: true,
+            session_id: 1,
+            ..
+        }
+    )));
+    state.disconnect(&mut srv, "test_end");
+    assert!(matches!(
+        state.session_event(),
+        ContinuityEvent::SessionState {
+            connected: false,
+            session_id: 1,
+            ..
+        }
+    ));
+
+    // Session 2 connect -> direct reattach to Session 3 -> disconnect matches 3.
+    state.attach(&mut srv, "Phone B".into(), "02:00:00:00:00:0B".into());
+    assert!(matches!(
+        state.session_event(),
+        ContinuityEvent::SessionState {
+            connected: true,
+            session_id: 2,
+            ..
+        }
+    ));
+    state.attach(&mut srv, "Phone C".into(), "02:00:00:00:00:0C".into());
+    assert!(matches!(
+        state.session_event(),
+        ContinuityEvent::SessionState {
+            connected: true,
+            session_id: 3,
+            ..
+        }
+    ));
+    assert_eq!(state.last_ended_session_id, 2);
+    state.disconnect(&mut srv, "final_end");
+    assert!(matches!(
+        state.session_event(),
+        ContinuityEvent::SessionState {
+            connected: false,
+            session_id: 3,
+            ..
+        }
+    ));
 
     drop(srv);
     let _ = fs::remove_dir_all(&dir);

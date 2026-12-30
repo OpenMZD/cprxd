@@ -90,10 +90,63 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Compute ARMv7 Cross-Compile Image Tag
+        id: armhf_img
+        run: |
+          DOCKERFILE_SHA="$(sha256sum scripts/Dockerfile.armhf | awk '{print $1}' | cut -c1-12)"
+          printf 'tag=cprxd-armhf:%s\n' "$DOCKERFILE_SHA" >> "$GITHUB_OUTPUT"
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Build & Cache ARMv7 Cross-Compile Image
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: scripts
+          file: scripts/Dockerfile.armhf
+          load: true
+          tags: ${{ steps.armhf_img.outputs.tag }}
+          cache-from: type=gha,scope=cprxd-armhf
+          cache-to: type=gha,scope=cprxd-armhf,mode=max,ignore-error=true
+
+      - name: Cache ARMv7 Cargo Registry
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ${{ runner.temp }}/cprxd-armhf-cache/registry
+            ${{ runner.temp }}/cprxd-armhf-cache/git
+          key: cprxd-armhf-registry-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            cprxd-armhf-registry-
+
+      - name: Cache ARMv7 Cargo Target
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/cprxd-armhf-cache/target
+          key: cprxd-armhf-target-${{ hashFiles('scripts/Dockerfile.armhf', 'scripts/build-armhf-repro.sh', 'Cargo.toml', 'crates/*/Cargo.toml', 'Cargo.lock') }}
+
       - name: Run ARMv7 Clippy, Reproducible Build, ABI Gate (<3.0 MiB, GLIBC<=2.34, 0 libatomic) & Layer Check
         run: |
-          OUT_DIR="$(mktemp -d "${RUNNER_TEMP:-/tmp}/cprxd-ci-armhf.XXXXXX")"
-          trap 'rm -rf "$OUT_DIR"' EXIT
+          CACHE_ROOT="${RUNNER_TEMP:?RUNNER_TEMP must be set}/cprxd-armhf-cache"
+          OUT_DIR="$(mktemp -d "${RUNNER_TEMP}/cprxd-ci-armhf.XXXXXX")"
+          mkdir -p "$CACHE_ROOT/registry" "$CACHE_ROOT/git" "$CACHE_ROOT/target"
+
+          cleanup() {
+            local rc=$?
+            rm -rf "$OUT_DIR"
+            docker volume rm -f mzd-cargo-registry mzd-cargo-git cprxd-cargo-target-armhf >/dev/null 2>&1 || true
+            if [ -d "$CACHE_ROOT" ]; then
+              sudo chown -R "$(id -u):$(id -g)" "$CACHE_ROOT" || true
+            fi
+            return "$rc"
+          }
+          trap cleanup EXIT
+
+          docker volume rm -f mzd-cargo-registry mzd-cargo-git cprxd-cargo-target-armhf >/dev/null 2>&1 || true
+          docker volume create --driver local --opt type=none --opt o=bind --opt device="$CACHE_ROOT/registry" mzd-cargo-registry >/dev/null
+          docker volume create --driver local --opt type=none --opt o=bind --opt device="$CACHE_ROOT/git" mzd-cargo-git >/dev/null
+          docker volume create --driver local --opt type=none --opt o=bind --opt device="$CACHE_ROOT/target" cprxd-cargo-target-armhf >/dev/null
+
           ./scripts/build-armhf.sh \
-            --ci --clean --clippy --layer --no-hook \
+            --clippy --layer --no-hook \
             --out-dir "$OUT_DIR"

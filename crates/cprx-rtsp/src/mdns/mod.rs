@@ -24,10 +24,11 @@ pub use discovery::{
     MDNS_BOOST_WINDOW, MDNS_BOOSTED_QUERY_INTERVAL, MDNS_BURST_SCHEDULE_MS,
     MDNS_CTRL_ANNOUNCE_THROTTLE, MDNS_NEIGH_BOOST_WINDOW, MDNS_NEIGH_BURST_COOLDOWN,
     MDNS_STALE_REFRESH_COOLDOWN, MDNS_STEADY_QUERY_INTERVAL, MDNS_TRACE_MAX_PER_CYCLE,
-    MdnsDiscoveryMode, MdnsDiscoveryState, MdnsNeighborOutcome, MdnsPeriodicAction,
-    MdnsPeriodicKind, MdnsSocketFlags, format_mdns_trace_neigh_active,
-    format_mdns_trace_rx_ctrl_peer, format_mdns_trace_rx_query, format_mdns_trace_trigger,
-    format_mdns_trace_tx, mdns_addr_refresh_interval, mdns_poll_timeout_ms,
+    MdnsDiscoveryMode, MdnsDiscoveryState, MdnsIfaceRefreshPlan, MdnsNeighborOutcome,
+    MdnsPeriodicAction, MdnsPeriodicKind, MdnsSocketAction, MdnsSocketFlags,
+    format_mdns_trace_neigh_active, format_mdns_trace_rx_ctrl_peer, format_mdns_trace_rx_query,
+    format_mdns_trace_trigger, format_mdns_trace_tx, mdns_addr_refresh_interval,
+    mdns_poll_timeout_ms, plan_mdns_iface_refresh,
 };
 pub use netlink::{NetlinkRouteWake, parse_netlink_route_events};
 #[cfg(target_os = "linux")]

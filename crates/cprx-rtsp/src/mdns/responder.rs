@@ -4,9 +4,10 @@
 use super::cache::MdnsPeerCache;
 use super::control::{MdnsControl, wait_for_initial_iface};
 use super::discovery::{
-    MDNS_BOOST_WINDOW, MdnsDiscoveryState, MdnsSocketFlags, format_mdns_trace_neigh_active,
-    format_mdns_trace_rx_ctrl_peer, format_mdns_trace_rx_query, format_mdns_trace_trigger,
-    format_mdns_trace_tx, mdns_addr_refresh_interval, mdns_poll_timeout_ms,
+    MDNS_BOOST_WINDOW, MdnsDiscoveryState, MdnsSocketAction, MdnsSocketFlags,
+    format_mdns_trace_neigh_active, format_mdns_trace_rx_ctrl_peer, format_mdns_trace_rx_query,
+    format_mdns_trace_trigger, format_mdns_trace_tx, mdns_addr_refresh_interval,
+    mdns_poll_timeout_ms, plan_mdns_iface_refresh,
 };
 use super::netlink::NetlinkRouteWake;
 use super::sockets::{
@@ -258,12 +259,31 @@ where
         }
         self.last_addr_refresh = Instant::now();
         let fresh = query_iface(&self.cfg.iface);
-        let if_changed = fresh.if_index > 0 && fresh.if_index != self.cur_if_index;
-        let v6_changed = fresh.ipv6_link_local != self.cur_ipv6;
-        let v4_changed = fresh.ipv4 != self.cur_ipv4;
-        if !(if_changed || v4_changed || v6_changed) {
+        self.apply_iface_refresh(
+            fresh,
+            |iface, idx, v4| bind_mdns_v4(iface, idx, v4).ok(),
+            |iface, idx| bind_mdns_v6(iface, idx).ok(),
+        );
+    }
+
+    fn apply_iface_refresh<FV4, FV6>(&mut self, fresh: IfaceNetInfo, bind_v4: FV4, bind_v6: FV6)
+    where
+        FV4: FnOnce(&str, u32, Ipv4Addr) -> Option<UdpSocket>,
+        FV6: FnOnce(&str, u32) -> Option<UdpSocket>,
+    {
+        let plan = plan_mdns_iface_refresh(
+            self.cur_if_index,
+            self.cur_ipv4,
+            self.cur_ipv6,
+            self.sock_v4.is_some(),
+            self.sock_v6.is_some(),
+            &fresh,
+        );
+        if !plan.any_action() {
             return;
         }
+        let had_v4 = self.sock_v4.is_some();
+        let had_v6 = self.sock_v6.is_some();
         if fresh.if_index > 0 {
             self.cur_if_index = fresh.if_index;
             self.mcast_v6 = SocketAddr::V6(SocketAddrV6::new(
@@ -276,13 +296,32 @@ where
         self.cur_ipv4 = fresh.ipv4;
         self.peer_cache.set_local_ipv4(fresh.ipv4_subnet());
         self.cur_ipv6 = fresh.ipv6_link_local;
-        if (self.sock_v4.is_none() || if_changed)
-            && let Some(v4) = self.cur_ipv4
-        {
-            self.sock_v4 = bind_mdns_v4(&self.cfg.iface, self.cur_if_index, v4).ok();
+        // Drop old multicast sockets before rebinding so kernel multicast group refcounts drop
+        // 1 -> 0 -> 1 and trigger a fresh IGMP/MLD join for the new address/interface.
+        match plan.v4 {
+            MdnsSocketAction::Keep => {}
+            MdnsSocketAction::Drop => self.sock_v4 = None,
+            MdnsSocketAction::Rebind => {
+                self.sock_v4 = None;
+                if let Some(v4) = self.cur_ipv4 {
+                    self.sock_v4 = bind_v4(&self.cfg.iface, self.cur_if_index, v4);
+                }
+            }
         }
-        if (self.sock_v6.is_none() || v6_changed || if_changed) && self.cur_ipv6.is_some() {
-            self.sock_v6 = bind_mdns_v6(&self.cfg.iface, self.cur_if_index).ok();
+        match plan.v6 {
+            MdnsSocketAction::Keep => {}
+            MdnsSocketAction::Drop => self.sock_v6 = None,
+            MdnsSocketAction::Rebind => {
+                self.sock_v6 = None;
+                if self.cur_ipv6.is_some() {
+                    self.sock_v6 = bind_v6(&self.cfg.iface, self.cur_if_index);
+                }
+            }
+        }
+        let recovered_sock =
+            (!had_v4 && self.sock_v4.is_some()) || (!had_v6 && self.sock_v6.is_some());
+        if !plan.addr_or_if_changed && !recovered_sock {
+            return;
         }
         if (self.is_idle)() {
             self.send_announce(false);
@@ -423,4 +462,154 @@ where
     }
 
     ctl
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicUsize;
+
+    fn test_service_cfg() -> MdnsServiceConfig {
+        MdnsServiceConfig {
+            iface: "wlan0".into(),
+            instance_name: "TestCarPlay".into(),
+            host_label: "test-host".into(),
+            port: 7000,
+            device_id_mac: "02:11:22:33:44:55".into(),
+            features: 0,
+            flags: 0,
+            model: "cprxd-1".into(),
+            srcvers: "366.0".into(),
+            protovers: "1.1".into(),
+            pi_uuid: "00000000-0000-4000-8000-000000000001".into(),
+            pk_hex: "00".repeat(32),
+        }
+    }
+
+    fn iface_info(if_index: u32, ipv4: Option<Ipv4Addr>, ipv6: Option<Ipv6Addr>) -> IfaceNetInfo {
+        IfaceNetInfo {
+            iface: "wlan0".into(),
+            if_index,
+            mac: [0x02, 0x11, 0x22, 0x33, 0x44, 0x55],
+            ipv4,
+            ipv4_netmask: ipv4.map(|_| Ipv4Addr::new(255, 255, 255, 0)),
+            ipv6_link_local: ipv6,
+        }
+    }
+
+    #[test]
+    fn apply_iface_refresh_rebinds_ipv4_on_same_ifindex_drops_before_rebind_and_recovers() {
+        let initial_sock_v4 = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let exclusive_port = initial_sock_v4.local_addr().unwrap().port();
+        let initial_sock_v6 = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let ap_ip = Ipv4Addr::new(198, 51, 100, 1);
+        let sta_ip = Ipv4Addr::new(203, 0, 113, 42);
+        let ll_v6 = Ipv6Addr::new(0xfe80, 0, 0, 0, 0x0211, 0x22ff, 0xfe33, 0x4455);
+        let now = Instant::now();
+        let announced = Arc::new(AtomicUsize::new(0));
+        let announced_cb = Arc::clone(&announced);
+
+        let mut rt = ResponderRuntime {
+            cfg: test_service_cfg(),
+            ctl: MdnsControl::new(),
+            cur_if_index: 3,
+            cur_ipv4: Some(ap_ip),
+            cur_ipv6: Some(ll_v6),
+            sock_v4: Some(initial_sock_v4),
+            sock_v6: Some(initial_sock_v6),
+            mcast_v4: SocketAddr::V4(SocketAddrV4::new(MDNS_MCAST_V4, MDNS_PORT)),
+            mcast_v6: SocketAddr::V6(SocketAddrV6::new(MDNS_MCAST_V6, MDNS_PORT, 0, 3)),
+            query_pkt: build_carplay_ctrl_query(),
+            nl_sock: None,
+            sched: MdnsDiscoveryState::new(now),
+            peer_cache: MdnsPeerCache::default(),
+            last_reannounce: now,
+            last_addr_refresh: now,
+            is_idle: || false,
+            on_announced: move |_: &IfaceNetInfo| {
+                announced_cb.fetch_add(1, Ordering::Relaxed);
+            },
+            on_ctrl_peer: |_: CarPlayCtrlPeer| {},
+            on_trace: Arc::new(Mutex::new(Box::new(|_| {}))),
+        };
+
+        // 1) IPv4 changes on identical if_index=3: old sock_v4 must be closed BEFORE bind_v4 runs
+        //    (re-binding the exclusive loopback port proves drop-before-bind), while sock_v6 stays.
+        let mut bound_v4: Vec<(u32, Ipv4Addr)> = Vec::new();
+        let mut v6_binds = 0usize;
+        rt.apply_iface_refresh(
+            iface_info(3, Some(sta_ip), Some(ll_v6)),
+            |_iface, idx, ip| {
+                bound_v4.push((idx, ip));
+                Some(
+                    UdpSocket::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, exclusive_port))
+                        .expect("old sock_v4 must already be dropped before rebind"),
+                )
+            },
+            |_iface, _idx| {
+                v6_binds += 1;
+                None
+            },
+        );
+        assert_eq!(bound_v4, vec![(3, sta_ip)]);
+        assert_eq!(v6_binds, 0);
+        assert_eq!(rt.cur_ipv4, Some(sta_ip));
+        assert!(rt.sock_v4.is_some());
+        assert!(rt.sock_v6.is_some());
+        assert_eq!(announced.load(Ordering::Relaxed), 1);
+
+        // 2) Flushing IPv4 (Some -> None) drops sock_v4 cleanly without attempting a bind.
+        let mut flush_binds = 0usize;
+        rt.apply_iface_refresh(
+            iface_info(3, None, Some(ll_v6)),
+            |_, _, _| {
+                flush_binds += 1;
+                None
+            },
+            |_, _| {
+                v6_binds += 1;
+                None
+            },
+        );
+        assert_eq!(flush_binds, 0);
+        assert_eq!(v6_binds, 0);
+        assert!(rt.sock_v4.is_none());
+        assert_eq!(rt.cur_ipv4, None);
+        assert_eq!(announced.load(Ordering::Relaxed), 2);
+
+        // 3) Restoring AP IPv4 where bind transiently fails -> retries silently without spam,
+        //    then announces cleanly once bind succeeds.
+        rt.apply_iface_refresh(
+            iface_info(3, Some(ap_ip), Some(ll_v6)),
+            |_, _, _| None,
+            |_, _| None,
+        );
+        assert!(rt.sock_v4.is_none());
+        assert_eq!(rt.cur_ipv4, Some(ap_ip));
+        assert_eq!(announced.load(Ordering::Relaxed), 3);
+
+        let mut retry_attempts = 0usize;
+        rt.apply_iface_refresh(
+            iface_info(3, Some(ap_ip), Some(ll_v6)),
+            |_, _, _| {
+                retry_attempts += 1;
+                None
+            },
+            |_, _| None,
+        );
+        assert_eq!(retry_attempts, 1);
+        assert_eq!(announced.load(Ordering::Relaxed), 3);
+
+        rt.apply_iface_refresh(
+            iface_info(3, Some(ap_ip), Some(ll_v6)),
+            |_, idx, ip| {
+                bound_v4.push((idx, ip));
+                UdpSocket::bind("127.0.0.1:0").ok()
+            },
+            |_, _| None,
+        );
+        assert_eq!(bound_v4, vec![(3, sta_ip), (3, ap_ip)]);
+        assert!(rt.sock_v4.is_some());
+        assert_eq!(announced.load(Ordering::Relaxed), 4);
+    }
 }

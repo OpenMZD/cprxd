@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Typed `MdnsDiscoveryMode` state machine, burst/throttle scheduling, and trace formatters.
 
+use crate::netinfo::IfaceNetInfo;
+use std::net::{Ipv4Addr, Ipv6Addr};
 use std::time::{Duration, Instant};
 
 /// Bounded peer-triggered / post-handoff mDNS announce+query burst offsets after `t = 0` (`[150, 500]` ms).
@@ -434,5 +436,65 @@ pub const fn mdns_addr_refresh_interval(has_ipv4: bool) -> Duration {
         Duration::from_millis(50)
     } else {
         Duration::from_secs(1)
+    }
+}
+
+/// Typed per-family socket action computed on interface address refresh.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MdnsSocketAction {
+    /// Existing socket (or absence of one) stays valid.
+    Keep,
+    /// Address disappeared: drop the stale multicast socket.
+    Drop,
+    /// Address/interface changed or socket missing: drop any old socket and bind a fresh one.
+    Rebind,
+}
+
+/// Socket rebind and teardown plan computed when interface index or addresses refresh.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MdnsIfaceRefreshPlan {
+    pub addr_or_if_changed: bool,
+    pub v4: MdnsSocketAction,
+    pub v6: MdnsSocketAction,
+}
+
+impl MdnsIfaceRefreshPlan {
+    pub const fn any_action(self) -> bool {
+        self.addr_or_if_changed
+            || !matches!(self.v4, MdnsSocketAction::Keep)
+            || !matches!(self.v6, MdnsSocketAction::Keep)
+    }
+}
+
+/// Computes which mDNS multicast sockets must be dropped or rebound after `query_iface()`.
+///
+/// Rebinds `sock_v4` on `v4_changed` (matching `sock_v6`'s `v6_changed` semantics) as well as
+/// `if_changed` or a missing socket so an IPv4 address swap on the same `if_index` cleanly
+/// refreshes `IP_ADD_MEMBERSHIP` and `IP_MULTICAST_IF`.
+pub fn plan_mdns_iface_refresh(
+    cur_if_index: u32,
+    cur_ipv4: Option<Ipv4Addr>,
+    cur_ipv6: Option<Ipv6Addr>,
+    has_sock_v4: bool,
+    has_sock_v6: bool,
+    fresh: &IfaceNetInfo,
+) -> MdnsIfaceRefreshPlan {
+    let if_changed = fresh.if_index > 0 && fresh.if_index != cur_if_index;
+    let v4_changed = fresh.ipv4 != cur_ipv4;
+    let v6_changed = fresh.ipv6_link_local != cur_ipv6;
+    let v4 = match fresh.ipv4 {
+        Some(_) if !has_sock_v4 || v4_changed || if_changed => MdnsSocketAction::Rebind,
+        None if has_sock_v4 => MdnsSocketAction::Drop,
+        _ => MdnsSocketAction::Keep,
+    };
+    let v6 = match fresh.ipv6_link_local {
+        Some(_) if !has_sock_v6 || v6_changed || if_changed => MdnsSocketAction::Rebind,
+        None if has_sock_v6 => MdnsSocketAction::Drop,
+        _ => MdnsSocketAction::Keep,
+    };
+    MdnsIfaceRefreshPlan {
+        addr_or_if_changed: if_changed || v4_changed || v6_changed,
+        v4,
+        v6,
     }
 }

@@ -385,3 +385,114 @@ fn mdns_poll_and_refresh_cadence_avoid_ipv4_only_spin_while_preserving_no_ipv4_a
     }
     assert_eq!(mdns_addr_refresh_interval(false), Duration::from_millis(50));
 }
+
+#[test]
+fn plan_mdns_iface_refresh_rebinds_ipv4_on_same_ifindex_and_handles_flush_and_retry() {
+    use crate::netinfo::IfaceNetInfo;
+    use std::net::{Ipv4Addr, Ipv6Addr};
+
+    let ap_ip = Ipv4Addr::new(198, 51, 100, 1);
+    let sta_ip = Ipv4Addr::new(203, 0, 113, 42);
+    let ll_v6 = Ipv6Addr::new(0xfe80, 0, 0, 0, 0x0211, 0x22ff, 0xfe33, 0x4455);
+    let mk = |if_index, ipv4, ipv6| IfaceNetInfo {
+        iface: "wlan0".into(),
+        if_index,
+        mac: [0x02, 0x11, 0x22, 0x33, 0x44, 0x55],
+        ipv4,
+        ipv4_netmask: ipv4.map(|_| Ipv4Addr::new(255, 255, 255, 0)),
+        ipv6_link_local: ipv6,
+    };
+
+    // 1) Steady state: no socket rebind or drop.
+    let steady = plan_mdns_iface_refresh(
+        3,
+        Some(ap_ip),
+        Some(ll_v6),
+        true,
+        true,
+        &mk(3, Some(ap_ip), Some(ll_v6)),
+    );
+    assert!(!steady.any_action());
+    assert_eq!(
+        steady,
+        MdnsIfaceRefreshPlan {
+            addr_or_if_changed: false,
+            v4: MdnsSocketAction::Keep,
+            v6: MdnsSocketAction::Keep,
+        }
+    );
+
+    // 2) IPv4 address swap on identical if_index=3: rebinds sock_v4 only, leaves sock_v6 intact.
+    let swap = plan_mdns_iface_refresh(
+        3,
+        Some(ap_ip),
+        Some(ll_v6),
+        true,
+        true,
+        &mk(3, Some(sta_ip), Some(ll_v6)),
+    );
+    assert!(swap.any_action());
+    assert_eq!(
+        swap,
+        MdnsIfaceRefreshPlan {
+            addr_or_if_changed: true,
+            v4: MdnsSocketAction::Rebind,
+            v6: MdnsSocketAction::Keep,
+        }
+    );
+
+    // 3) IPv4 flush (Some -> None) on same if_index=3: drops stale sock_v4 cleanly.
+    let flushed = plan_mdns_iface_refresh(
+        3,
+        Some(sta_ip),
+        Some(ll_v6),
+        true,
+        true,
+        &mk(3, None, Some(ll_v6)),
+    );
+    assert_eq!(
+        flushed,
+        MdnsIfaceRefreshPlan {
+            addr_or_if_changed: true,
+            v4: MdnsSocketAction::Drop,
+            v6: MdnsSocketAction::Keep,
+        }
+    );
+
+    // 4) Restoring IPv4 (None -> Some) on same if_index=3: rebinds sock_v4 cleanly.
+    let restored = plan_mdns_iface_refresh(
+        3,
+        None,
+        Some(ll_v6),
+        false,
+        true,
+        &mk(3, Some(ap_ip), Some(ll_v6)),
+    );
+    assert_eq!(
+        restored,
+        MdnsIfaceRefreshPlan {
+            addr_or_if_changed: true,
+            v4: MdnsSocketAction::Rebind,
+            v6: MdnsSocketAction::Keep,
+        }
+    );
+
+    // 5) Missing sock_v4 after transient bind failure retries even without another addr change.
+    let retry = plan_mdns_iface_refresh(
+        3,
+        Some(ap_ip),
+        Some(ll_v6),
+        false,
+        true,
+        &mk(3, Some(ap_ip), Some(ll_v6)),
+    );
+    assert!(retry.any_action());
+    assert_eq!(
+        retry,
+        MdnsIfaceRefreshPlan {
+            addr_or_if_changed: false,
+            v4: MdnsSocketAction::Rebind,
+            v6: MdnsSocketAction::Keep,
+        }
+    );
+}

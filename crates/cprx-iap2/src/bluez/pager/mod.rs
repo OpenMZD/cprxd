@@ -1,67 +1,19 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Bounded exponential-backoff Bluetooth pager, candidate selection, and refused RFCOMM cache.
 
-use super::{
-    CONNECTED_SETTLE_DELAY, PAGE_IN_PROGRESS_MAX_BURST, PAGER_BACKOFF_SECS, PAGER_MAX_ATTEMPTS,
-    SELF_CONNECTED_ECHO_WINDOW,
+mod classify;
+
+pub use classify::{
+    PageAttemptOutcome, RefusedRfcommCache, classify_dbus_page_error, classify_page_error,
+    collect_paging_candidates, is_connection_refused_dbus_error, is_connection_refused_error,
 };
-use crate::bt_cache::parse_mac;
+
+use super::{
+    CONNECTED_SETTLE_DELAY, PAGE_IN_PROGRESS_BACKOFF_SECS, PAGER_BACKOFF_SECS, PAGER_MAX_ATTEMPTS,
+    SELF_CONNECTED_ECHO_WINDOW, STALE_ACL_MAX_DISCONNECTS_PER_CYCLE, STALE_ACL_REFUSED_THRESHOLD,
+    STALE_ACL_RETRY_DELAY,
+};
 use std::time::{Duration, Instant};
-
-/// Classification of one outbound `Device1.ConnectProfile(IAP2_PHONE_UUID)` or direct RFCOMM attempt.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PageAttemptOutcome {
-    Ok,
-    InProgress,
-    AuthFailed,
-    ConnectionRefusedOrUnsupported,
-    UnknownObject,
-    OtherError,
-}
-
-/// Classifies a BlueZ `ConnectProfile` D-Bus error string into a backoff category.
-pub fn classify_page_error(msg: &str) -> PageAttemptOutcome {
-    if msg.contains("InProgress") || msg.contains("busy") || msg.contains("Busy") {
-        PageAttemptOutcome::InProgress
-    } else if msg.contains("Authentication")
-        || msg.contains("Permission denied")
-        || msg.contains("Operation not permitted")
-        || msg.contains("Invalid exchange")
-        || msg.contains("EBADE")
-        || msg.contains("NotPermitted")
-        || msg.contains("NotAuthorized")
-        || msg.contains("Key rejected")
-        || msg.contains("br-connection-key-missing")
-    {
-        PageAttemptOutcome::AuthFailed
-    } else if msg.contains("DoesNotExist")
-        || msg.contains("NotSupported")
-        || msg.contains("Connection refused")
-        || msg.contains("refused")
-        || msg.contains("Protocol not available")
-        || msg.contains("br-connection-profile-unavailable")
-        || msg.contains("Cannot allocate memory")
-        || msg.contains("ENOMEM")
-    {
-        PageAttemptOutcome::ConnectionRefusedOrUnsupported
-    } else if msg.contains("UnknownObject") {
-        PageAttemptOutcome::UnknownObject
-    } else {
-        PageAttemptOutcome::OtherError
-    }
-}
-
-/// Classifies a BlueZ `ConnectProfile` D-Bus error using both the D-Bus error name
-/// (e.g. `org.bluez.Error.NotPermitted`) and the message body, since `dbus::Error`'s
-/// `Display` implementation prints only `message()` and omits `name()`.
-pub fn classify_dbus_page_error(name: Option<&str>, message: Option<&str>) -> PageAttemptOutcome {
-    match (name, message) {
-        (Some(n), Some(m)) => classify_page_error(&format!("{n}: {m}")),
-        (Some(n), None) => classify_page_error(n),
-        (None, Some(m)) => classify_page_error(m),
-        (None, None) => PageAttemptOutcome::OtherError,
-    }
-}
 
 #[derive(Debug, Clone)]
 struct OutboundPageTrack {
@@ -87,6 +39,9 @@ pub struct BtPagerState {
     gen_id: u32,
     event_triggered: bool,
     last_page: Option<OutboundPageTrack>,
+    refused_acl_peer: Option<String>,
+    refused_acl_streak: u8,
+    stale_acl_disconnects: u8,
 }
 
 impl BtPagerState {
@@ -99,6 +54,9 @@ impl BtPagerState {
             gen_id: 0,
             event_triggered: false,
             last_page: None,
+            refused_acl_peer: None,
+            refused_acl_streak: 0,
+            stale_acl_disconnects: 0,
         }
     }
 
@@ -138,6 +96,9 @@ impl BtPagerState {
         self.next_page_at = now + delay;
         self.gen_id = self.gen_id.wrapping_add(1);
         self.event_triggered = false;
+        self.refused_acl_peer = None;
+        self.refused_acl_streak = 0;
+        self.stale_acl_disconnects = 0;
         if self.last_page.as_ref().is_some_and(|lp| !lp.in_flight) {
             self.last_page = None;
         }
@@ -150,6 +111,18 @@ impl BtPagerState {
         self.event_triggered = true;
     }
 
+    /// Returns the target MAC of an actively in-flight outbound page (or one that finished within
+    /// [`SELF_CONNECTED_ECHO_WINDOW`] while a kernel `5.12 s` page could still be settling) so a
+    /// pairing window or targeted disconnect can cancel the pending BR/EDR connection cleanly.
+    pub fn active_or_recent_page_mac(&self, now: Instant) -> Option<String> {
+        let lp = self.last_page.as_ref()?;
+        let active_or_recent = lp.in_flight
+            || lp
+                .finished_at
+                .is_some_and(|t| now.saturating_duration_since(t) < SELF_CONNECTED_ECHO_WINDOW);
+        active_or_recent.then(|| lp.peer_mac.clone())
+    }
+
     /// Clears pre-pairing outbound page echo tracking and advances `gen_id` when a new pairing
     /// window opens (adapter `Discoverable` edge or explicit `SetPairingMode(true)`).
     ///
@@ -160,6 +133,9 @@ impl BtPagerState {
     /// `PostSspGrace` windows once `HoldMode` opens).
     pub fn on_pairing_started(&mut self) {
         self.last_page = None;
+        self.refused_acl_peer = None;
+        self.refused_acl_streak = 0;
+        self.stale_acl_disconnects = 0;
         self.gen_id = self.gen_id.wrapping_add(1);
     }
 
@@ -305,17 +281,21 @@ impl BtPagerState {
         let delay = match outcome {
             PageAttemptOutcome::Ok => {
                 self.in_progress_streak = 0;
+                self.refused_acl_peer = None;
+                self.refused_acl_streak = 0;
+                self.stale_acl_disconnects = 0;
                 self.attempts = self.attempts.saturating_add(1).min(PAGER_MAX_ATTEMPTS);
                 step_delay.max(Duration::from_secs(2))
             }
             PageAttemptOutcome::InProgress => {
-                if self.in_progress_streak < PAGE_IN_PROGRESS_MAX_BURST {
+                let burst_idx = usize::from(self.in_progress_streak);
+                if let Some(&secs) = PAGE_IN_PROGRESS_BACKOFF_SECS.get(burst_idx) {
                     self.in_progress_streak += 1;
-                    Duration::from_millis(500)
+                    Duration::from_secs(secs)
                 } else {
                     self.in_progress_streak = 0;
                     self.attempts = self.attempts.saturating_add(1).min(PAGER_MAX_ATTEMPTS);
-                    step_delay
+                    step_delay.max(Duration::from_secs(3))
                 }
             }
             PageAttemptOutcome::AuthFailed => {
@@ -350,76 +330,67 @@ impl BtPagerState {
         self.next_page_at = now + delay;
         Some(delay)
     }
-}
 
-/// Builds the ordered, deduplicated Bluetooth peer paging candidate list while strictly rejecting
-/// malformed MACs and our own local `hci0` adapter MAC (e.g., when a supervisor exports `CPRX_BT_MAC`
-/// with the local adapter address for `GET /info` `bluetoothIDs`).
-pub fn collect_paging_candidates(
-    adapter_mac: &str,
-    last_connected: Option<&str>,
-    bt_last: Option<&str>,
-    explicit_bt_mac: Option<&str>,
-    bonded_peers: &[String],
-) -> Vec<String> {
-    let mut candidates: Vec<String> = Vec::new();
-    let adapter_upper = adapter_mac.to_ascii_uppercase();
-    let mut push_unique = |mac: &str| {
-        let up = mac.to_ascii_uppercase();
-        if parse_mac(&up).is_some() && up != adapter_upper && !candidates.iter().any(|m| m == &up) {
-            candidates.push(up);
+    /// Evaluates whether a `ConnectionRefused` (`ECONNREFUSED` / `br-connection-refused`) outcome
+    /// on an open peer ACL should trigger one bounded stale-ACL disconnect before the next retry.
+    ///
+    /// Returns `true` at most [`STALE_ACL_MAX_DISCONNECTS_PER_CYCLE`] times per paging cycle
+    /// once [`STALE_ACL_REFUSED_THRESHOLD`] consecutive eligible refusals occur for the same peer
+    /// while attempts remain, shortening `next_page_at` to `now + STALE_ACL_RETRY_DELAY` (`2 s`)
+    /// so the fresh-ACL retry runs promptly once the disconnect completes.
+    pub fn evaluate_stale_acl_disconnect(
+        &mut self,
+        launched_gen: u32,
+        now: Instant,
+        peer_mac: &str,
+        connection_refused: bool,
+        eligible_acl_connected: bool,
+    ) -> bool {
+        self.evaluate_stale_acl_disconnect_with_threshold(
+            launched_gen,
+            now,
+            peer_mac,
+            connection_refused,
+            eligible_acl_connected,
+            STALE_ACL_REFUSED_THRESHOLD,
+        )
+    }
+
+    /// Evaluates stale-ACL `ECONNREFUSED` self-heal using an explicit consecutive-refusal
+    /// `threshold` (`1` when [`super::state::PeerLinkMap`] knows `0x5703` was sent on the open
+    /// ACL, or [`STALE_ACL_REFUSED_THRESHOLD`] (`2`) for external/freshly-bonded ACLs).
+    pub fn evaluate_stale_acl_disconnect_with_threshold(
+        &mut self,
+        launched_gen: u32,
+        now: Instant,
+        peer_mac: &str,
+        connection_refused: bool,
+        eligible_acl_connected: bool,
+        threshold: u8,
+    ) -> bool {
+        if launched_gen != self.gen_id {
+            return false;
         }
-    };
-    if let Some(m) = last_connected {
-        push_unique(m);
-    }
-    if let Some(m) = bt_last {
-        push_unique(m);
-    }
-    if let Some(m) = explicit_bt_mac {
-        push_unique(m);
-    }
-    for m in bonded_peers {
-        push_unique(m);
-    }
-    candidates
-}
-
-/// Bounded in-memory guard recording `(peer_mac, rfcomm_channel)` pairs that returned
-/// `ECONNREFUSED` (`ChannelRefused`) during direct `BTPROTO_RFCOMM` dial.
-/// Prevents re-dialing a stale cached channel if `bt-rfcomm-channels.txt` could not be pruned
-/// on disk yet (e.g., early read-only boot `EROFS`); cleared for `peer_mac` as soon as BlueZ
-/// `Profile1.NewConnection` learns a fresh channel or on `ClearPairings` / `ForgetDevice`.
-#[derive(Debug, Default)]
-pub struct RefusedRfcommCache {
-    entries: Vec<(String, u8)>,
-}
-
-impl RefusedRfcommCache {
-    const MAX_ENTRIES: usize = 16;
-
-    pub fn record_refused(&mut self, peer_mac: &str, channel: u8) {
-        let up = peer_mac.to_ascii_uppercase();
-        if self.entries.iter().any(|(m, c)| m == &up && *c == channel) {
-            return;
+        if !(connection_refused && eligible_acl_connected) {
+            self.refused_acl_streak = 0;
+            return false;
         }
-        if self.entries.len() >= Self::MAX_ENTRIES {
-            self.entries.remove(0);
+        let up = peer_mac.to_ascii_uppercase();
+        if self.refused_acl_peer.as_deref() != Some(up.as_str()) {
+            self.refused_acl_peer = Some(up);
+            self.refused_acl_streak = 0;
         }
-        self.entries.push((up, channel));
-    }
-
-    pub fn is_refused(&self, peer_mac: &str, channel: u8) -> bool {
-        let up = peer_mac.to_ascii_uppercase();
-        self.entries.iter().any(|(m, c)| m == &up && *c == channel)
-    }
-
-    pub fn clear_peer(&mut self, peer_mac: &str) {
-        let up = peer_mac.to_ascii_uppercase();
-        self.entries.retain(|(m, _)| m != &up);
-    }
-
-    pub fn clear_all(&mut self) {
-        self.entries.clear();
+        self.refused_acl_streak = self.refused_acl_streak.saturating_add(1);
+        let eff_threshold = threshold.max(1);
+        if self.refused_acl_streak >= eff_threshold
+            && self.stale_acl_disconnects < STALE_ACL_MAX_DISCONNECTS_PER_CYCLE
+            && !self.is_exhausted()
+        {
+            self.stale_acl_disconnects += 1;
+            self.refused_acl_streak = 0;
+            self.next_page_at = now + STALE_ACL_RETRY_DELAY;
+            return true;
+        }
+        false
     }
 }

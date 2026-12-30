@@ -3,13 +3,14 @@
 
 use super::control::BluezControl;
 use super::dbus_ops::{bluez_has_owner, probe_and_configure_adapter, register_bluez_profiles};
-use super::disconnect::dispatch_async_disconnect;
+use super::disconnect::dispatch_pending_disconnect;
 use super::handlers::{
     register_method_call_handler, register_owner_watcher, register_properties_watcher,
 };
 use super::page_worker::maybe_launch_page_attempt;
 use super::policy::AdapterPairingTracker;
-use super::shared::{BluezConfig, BluezShared, BtStatusEvent, DisconnectRequest};
+use super::shared::{BluezConfig, BluezShared, BtStatusEvent};
+use super::state::PendingDisconnect;
 use super::{
     HCI_WAIT_WARN_INITIAL, HCI_WAIT_WARN_INTERVAL, dbus_connect_retry_interval,
     late_bluez_suppress_wait_or_page,
@@ -103,9 +104,9 @@ fn wait_for_adapter_ready(
         let now = Instant::now();
         if now >= next_hci_warn_at {
             let paused = shared
-                .pause_paging
+                .state
                 .lock()
-                .map(|p| p.is_paused(now))
+                .map(|st| st.is_paging_paused(now))
                 .unwrap_or(false);
             if !late_bluez_suppress_wait_or_page(
                 shared.wifi_carplay_active.load(Ordering::Relaxed),
@@ -159,7 +160,7 @@ impl LoopTickState {
         &mut self,
         conn: &Connection,
         adapter_path: &str,
-        shared: &BluezShared,
+        shared: &Arc<BluezShared>,
         pairing_tracker: &Mutex<AdapterPairingTracker>,
         rereg_seq: &AtomicU32,
         now: Instant,
@@ -182,10 +183,7 @@ impl LoopTickState {
                 .and_then(|mut tr| tr.update(Some(new_disc), Some(new_pair)));
             if let Some(active) = adapter_pairing_edge {
                 if active {
-                    shared.cancel_post_creds_rfcomm_hold();
-                    if let Ok(mut pg) = shared.pager.lock() {
-                        pg.on_pairing_started();
-                    }
+                    shared.on_pairing_started();
                 }
                 shared.emit(BtStatusEvent::AdapterPairingWindow { active });
             }
@@ -194,8 +192,8 @@ impl LoopTickState {
                 shared.emit(BtStatusEvent::HciReady {
                     adapter_mac: new_mac,
                 });
-                if let Ok(mut pg) = shared.pager.lock() {
-                    pg.reset_and_arm(now, Duration::from_millis(300));
+                if let Ok(mut st) = shared.state.lock() {
+                    st.reset_pager_for_idle(now, Duration::from_millis(300));
                 }
                 self.completed_rereg_seq = target_rereg_seq;
                 self.rereg_wait_start = None;
@@ -224,35 +222,33 @@ impl LoopTickState {
         let wifi_now = shared.wifi_carplay_active.load(Ordering::Relaxed);
         if wifi_now != self.prev_wifi_active {
             self.prev_wifi_active = wifi_now;
-            if !wifi_now && let Ok(mut pg) = shared.pager.lock() {
-                pg.reset_and_arm(Instant::now(), Duration::from_millis(300));
+            if !wifi_now && let Ok(mut st) = shared.state.lock() {
+                st.reset_pager_for_idle(Instant::now(), Duration::from_millis(300));
             }
         }
     }
 }
 
-pub(super) fn take_pending_disconnect_targets(shared: &BluezShared) -> Vec<String> {
-    let pending: Vec<DisconnectRequest> = shared
-        .disconnect_req
+pub(super) fn take_pending_disconnect_requests(shared: &BluezShared) -> Vec<PendingDisconnect> {
+    let fallback_cached = shared.cfg.peer_cache.last_bt_mac();
+    shared
+        .state
         .lock()
-        .map(|mut g| std::mem::take(&mut *g))
-        .unwrap_or_default();
-    let mut targets = Vec::with_capacity(pending.len());
-    for req in pending {
-        let target_mac = shared.resolve_target_mac(req.target_mac);
-        if req.clear_cache {
-            shared.clear_last_connected_mac_if_matches(req.clear_scope.as_deref());
-        }
-        if let Some(mac) = target_mac {
-            targets.push(mac);
-        }
-    }
-    targets
+        .map(|mut st| st.take_pending_disconnects(fallback_cached))
+        .unwrap_or_default()
+}
+
+#[cfg(test)]
+pub(super) fn take_pending_disconnect_targets(shared: &BluezShared) -> Vec<String> {
+    take_pending_disconnect_requests(shared)
+        .into_iter()
+        .map(|pending| pending.peer_mac)
+        .collect()
 }
 
 fn drain_disconnect_requests(shared: &Arc<BluezShared>) {
-    for mac in take_pending_disconnect_targets(shared) {
-        dispatch_async_disconnect(shared, mac);
+    for pending in take_pending_disconnect_requests(shared) {
+        dispatch_pending_disconnect(shared, pending);
     }
 }
 
@@ -269,10 +265,7 @@ fn run_bluez_loop(shared: Arc<BluezShared>) {
 
     let pairing_tracker = Arc::new(Mutex::new(AdapterPairingTracker::new(init_disc, init_pair)));
     if init_disc {
-        shared.cancel_post_creds_rfcomm_hold();
-        if let Ok(mut pg) = shared.pager.lock() {
-            pg.on_pairing_started();
-        }
+        shared.on_pairing_started();
         shared.emit(BtStatusEvent::AdapterPairingWindow { active: true });
     }
     if let Ok(mut g) = shared.adapter_mac_state.lock() {

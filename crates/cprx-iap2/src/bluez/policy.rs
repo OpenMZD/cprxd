@@ -203,3 +203,47 @@ impl PagingPause {
         true
     }
 }
+
+/// Whether an outbound page was launched as a background reconnect or an explicit/inbound wake.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PageLaunchKind {
+    Background,
+    EventTriggered,
+}
+
+/// Policy gate snapshot for deciding whether an in-flight `cprx-bt-page` worker should abort.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PagePolicyGate {
+    Allowed,
+    ExplicitPairingActive,
+    Suppressed,
+}
+
+/// Runtime busy/stop snapshot for deciding whether an in-flight `cprx-bt-page` worker should abort.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PageRuntimeState {
+    Idle,
+    BusyOrStopping,
+}
+
+/// Evaluates whether an active `cprx-bt-page` worker must abort before or during direct RFCOMM /
+/// `ConnectProfile` connection setup.
+///
+/// Aborts unconditionally on daemon stop, active Wi-Fi CarPlay, active RFCOMM, paging suppression,
+/// or any pairing-start abort epoch bump after launch (`current_abort_epoch !=
+/// launched_abort_epoch`). Non-event-triggered background pages also abort immediately whenever
+/// explicit pairing is active (while preserving event-triggered pages launched *after* pairing
+/// started for a newly bonded peer).
+pub const fn should_abort_page_worker(
+    runtime: PageRuntimeState,
+    policy_gate: PagePolicyGate,
+    launch_kind: PageLaunchKind,
+    launched_abort_epoch: u32,
+    current_abort_epoch: u32,
+) -> bool {
+    matches!(runtime, PageRuntimeState::BusyOrStopping)
+        || matches!(policy_gate, PagePolicyGate::Suppressed)
+        || current_abort_epoch != launched_abort_epoch
+        || (matches!(launch_kind, PageLaunchKind::Background)
+            && matches!(policy_gate, PagePolicyGate::ExplicitPairingActive))
+}

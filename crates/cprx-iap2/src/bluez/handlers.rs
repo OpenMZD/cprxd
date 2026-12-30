@@ -109,47 +109,45 @@ fn handle_device_properties_changed(
     let Some(mut arr) = iter.recurse(ArgType::Array) else {
         return;
     };
-    let mut saw_connected = false;
+    let mut connected_val: Option<bool> = None;
     let mut saw_services_resolved = false;
     while let Some(mut entry) = arr.recurse(ArgType::DictEntry) {
         let key = entry.read::<&str>().unwrap_or("");
-        if (key == "Connected" || key == "ServicesResolved")
-            && let Some(mut var) = entry.recurse(ArgType::Variant)
-            && var.get::<bool>() == Some(true)
+        if let Some(mut var) = entry.recurse(ArgType::Variant)
+            && let Some(val) = var.get::<bool>()
         {
-            if key == "ServicesResolved" {
+            if key == "Connected" {
+                connected_val = Some(val);
+            } else if key == "ServicesResolved" && val {
                 saw_services_resolved = true;
-            } else {
-                saw_connected = true;
             }
         }
         if !arr.next() {
             break;
         }
     }
-    if !(saw_connected || saw_services_resolved) {
-        return;
-    }
 
     let peer_mac = msg.path().and_then(|p| device_path_to_mac(&p));
-    if let Some(ref mac) = peer_mac
-        && let Ok(mut ad) = shared.acl_disconnected.lock()
-    {
-        ad.on_acl_connected(mac);
+    if connected_val == Some(false) && !saw_services_resolved {
+        if let Some(ref mac) = peer_mac
+            && let Ok(mut st) = shared.state.lock()
+        {
+            st.on_device_disconnected(mac);
+        }
+        return;
     }
-    if shared.wifi_carplay_active.load(Ordering::Relaxed)
-        || shared.active_rfcomm.load(Ordering::Relaxed)
-    {
+    if !(connected_val == Some(true) || saw_services_resolved) {
         return;
     }
 
     let now = Instant::now();
-    let self_induced = shared
-        .pager
+    let wifi_active = shared.wifi_carplay_active.load(Ordering::Relaxed);
+    let proceed = shared
+        .state
         .lock()
-        .map(|pg| pg.is_self_induced_connected_signal(now, peer_mac.as_deref()))
+        .map(|mut st| st.observe_device_connected(peer_mac.as_deref(), now, wifi_active))
         .unwrap_or(false);
-    if self_induced {
+    if !proceed {
         return;
     }
 
@@ -162,35 +160,14 @@ fn handle_device_properties_changed(
         return;
     }
 
-    let wake_pager = shared
-        .pause_paging
-        .lock()
-        .map(|mut p| p.should_wake_on_device_connected(peer_mac.as_deref(), now))
-        .unwrap_or(true);
-    if wake_pager {
-        let woken = shared
-            .pager
-            .lock()
-            .map(|mut pg| {
-                pg.on_device_connected_signal_for_peer(
-                    now,
-                    peer_mac.as_deref(),
-                    saw_services_resolved,
-                )
-            })
-            .unwrap_or(false);
-        if woken
-            && let Some(mac) = peer_mac
-            && let Ok(mut g) = shared.last_connected_mac.lock()
-        {
-            *g = Some(mac);
-        }
+    if let Ok(mut st) = shared.state.lock() {
+        let _ = st.apply_device_connected_wake(peer_mac.as_deref(), saw_services_resolved, now);
     }
 }
 
 fn handle_adapter_properties_changed(
     iter: &mut Iter<'_>,
-    shared: &BluezShared,
+    shared: &Arc<BluezShared>,
     pairing_tracker: &Mutex<AdapterPairingTracker>,
 ) {
     let Some(mut arr) = iter.recurse(ArgType::Array) else {
@@ -224,10 +201,7 @@ fn handle_adapter_properties_changed(
     };
     if let Some(active) = adapter_pairing_edge {
         if active {
-            shared.cancel_post_creds_rfcomm_hold();
-            if let Ok(mut pg) = shared.pager.lock() {
-                pg.on_pairing_started();
-            }
+            shared.on_pairing_started();
         }
         shared.emit(BtStatusEvent::AdapterPairingWindow { active });
     }
@@ -352,8 +326,8 @@ fn accept_profile_fd(
         && let Some(valid_mac) = normalize_mac(&peer_mac).filter(|m| m != "00:00:00:00:00:00")
         && let Some(ch) = crate::bt_mgmt::linux::get_rfcomm_peer_channel(dup_fd)
     {
-        if let Ok(mut rc) = shared.refused_rfcomm.lock() {
-            rc.clear_peer(&valid_mac);
+        if let Ok(mut st) = shared.state.lock() {
+            st.clear_refused_rfcomm_peer(&valid_mac);
         }
         if let Err(e) = shared.cfg.peer_cache.set_rfcomm_channel(&valid_mac, ch) {
             shared.emit(BtStatusEvent::Error(format!(
@@ -364,7 +338,7 @@ fn accept_profile_fd(
     #[cfg(not(target_os = "linux"))]
     let _ = is_client_profile;
 
-    let Some(active_guard) = shared.try_claim_active_rfcomm() else {
+    let Some(active_guard) = shared.try_claim_active_rfcomm(&peer_mac) else {
         // SAFETY: `dup_fd` was just created by `fcntl(F_DUPFD_CLOEXEC)` above and is exclusively
         // owned here because another RFCOMM worker already holds `active_rfcomm`.
         unsafe {

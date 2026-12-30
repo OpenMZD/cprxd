@@ -4,5 +4,8 @@
 mod auth_storm;
 mod pager_and_dbus;
 mod policy;
+mod stale_acl_and_pairing_cancel;
+#[cfg(all(target_os = "linux", feature = "bluez-dbus"))]
+mod stale_acl_linux;
 #[cfg(all(target_os = "linux", feature = "bluez-dbus"))]
 mod unpaired_hold;

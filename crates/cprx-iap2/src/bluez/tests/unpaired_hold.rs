@@ -268,7 +268,7 @@ fn unpaired_rfcomm_worker_holds_open_skips_sync_disconnect_and_exits_on_cancel()
     shared.bluez_online.store(true, Ordering::SeqCst);
     let ctl = super::super::control::BluezControl::new(Arc::clone(&shared));
     let active_guard = shared
-        .try_claim_active_rfcomm()
+        .try_claim_active_rfcomm(peer_mac)
         .expect("fresh active_rfcomm claim");
     dbus_impl::spawn_rfcomm_worker(
         worker_sock.into_raw_fd(),
@@ -318,7 +318,11 @@ fn bluez_control_methods_bump_rfcomm_cancel_epoch_and_scope_request_disconnect()
     let mac_b = "AA:BB:CC:DD:EE:02";
     let shared = make_test_shared(false, Arc::new(|_| {}));
     shared.bluez_online.store(true, Ordering::SeqCst);
-    *shared.last_connected_mac.lock().unwrap() = Some(mac_a.to_string());
+    shared
+        .state
+        .lock()
+        .unwrap()
+        .set_last_connected_mac(Some(mac_a.to_string()));
     let ctl = super::super::control::BluezControl::new(Arc::clone(&shared));
 
     let epoch = || shared.rfcomm_cancel_epoch.load(Ordering::Acquire);
@@ -407,7 +411,7 @@ fn pre_creds_target_mismatch_cancels_unpaired_hold_immediately_and_releases_acti
     let ctl = super::super::control::BluezControl::new(Arc::clone(&shared));
     *ctl_slot.lock().unwrap() = Some(ctl.clone());
     let active_guard = shared
-        .try_claim_active_rfcomm()
+        .try_claim_active_rfcomm(phone_a)
         .expect("fresh active_rfcomm claim");
     dbus_impl::spawn_rfcomm_worker(
         worker_sock.into_raw_fd(),
@@ -437,7 +441,7 @@ fn pre_creds_target_mismatch_cancels_unpaired_hold_immediately_and_releases_acti
         Duration::from_millis(500)
     ));
     assert!(
-        shared.try_claim_active_rfcomm().is_some(),
+        shared.try_claim_active_rfcomm(phone_b).is_some(),
         "Phone B must be able to claim active_rfcomm immediately after mismatch exit"
     );
 }
@@ -492,7 +496,7 @@ fn peer_becoming_hap_paired_between_spawn_and_wifi_creds_uses_fast_close_and_syn
         }),
     );
     let active_guard = shared
-        .try_claim_active_rfcomm()
+        .try_claim_active_rfcomm(peer_mac)
         .expect("fresh active_rfcomm claim");
     dbus_impl::spawn_rfcomm_worker(
         worker_sock.into_raw_fd(),

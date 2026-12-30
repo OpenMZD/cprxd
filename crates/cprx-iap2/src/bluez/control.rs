@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Thin `BluezControl` transport handle for paging schedules, pauses, and ACL disconnects.
 //!
-//! All pairing/suppression/target-pinning policy lives in `BtTransportPolicy`; `BluezControl`
-//! executes strictly transport-level actions against the shared BlueZ runtime.
+//! All pairing/suppression/target-pinning policy lives in `BtTransportPolicy`; all mutable
+//! transport lifecycle state lives inside `BluezShared::state` (`BtTransportState`).
 
-use super::disconnect::dispatch_async_disconnect;
-use super::shared::{BluezShared, DisconnectRequest};
+use super::disconnect::dispatch_pending_disconnect;
+use super::shared::BluezShared;
 use crate::bt_cache::normalize_mac;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -28,8 +28,8 @@ impl BluezControl {
             .store(active, Ordering::SeqCst);
         if active {
             self.shared.cancel_post_creds_rfcomm_hold();
-            if let Ok(mut p) = self.shared.pause_paging.lock() {
-                p.clear();
+            if let Ok(mut st) = self.shared.state.lock() {
+                st.set_wifi_active_clear_pause();
             }
         }
     }
@@ -42,37 +42,28 @@ impl BluezControl {
 
     /// Defers the next outbound BT page attempt by at least `dur` without altering policy.
     pub fn defer_paging(&self, dur: Duration) {
-        if let Ok(mut pg) = self.shared.pager.lock() {
-            pg.defer_at_least(Instant::now(), dur);
+        if let Ok(mut st) = self.shared.state.lock() {
+            st.defer_paging(Instant::now(), dur);
         }
     }
 
-    /// Invalidates pre-pairing outbound page echo tracking and advances pager generation when an
-    /// explicit pairing window opens so pre-pairing in-flight/failed pages cannot suppress or
-    /// clobber a fresh re-pair.
+    /// Invalidates pre-pairing outbound page echo tracking, advances pager generation, aborts any
+    /// in-flight direct RFCOMM dial, and cancels any active/recent kernel BR/EDR page when an
+    /// explicit pairing window opens so pre-pairing pages cannot suppress a fresh re-pair or
+    /// block `hci_sync` during `Discoverable=true`.
     pub fn on_pairing_started(&self) {
-        self.shared.cancel_post_creds_rfcomm_hold();
-        if let Ok(mut pg) = self.shared.pager.lock() {
-            pg.on_pairing_started();
-        }
+        self.shared.on_pairing_started();
     }
 
     /// Clears any generic paging pause after exiting pairing mode and re-arms outbound paging
-    /// when idle and not suppressed by `BtTransportPolicy`.
+    /// after [`super::PAIRING_EXIT_SETTLE_DELAY`] (`1,500 ms`) when idle and not suppressed by
+    /// `BtTransportPolicy`.
     pub fn resume_after_pairing_exit(&self) {
         let now = Instant::now();
-        let cleared_pause = self
-            .shared
-            .pause_paging
-            .lock()
-            .map(|mut p| p.clear_generic(now))
-            .unwrap_or(true);
-        if cleared_pause
-            && !self.shared.cfg.policy.is_paging_suppressed(now)
-            && !self.shared.wifi_carplay_active.load(Ordering::Relaxed)
-            && let Ok(mut pg) = self.shared.pager.lock()
-        {
-            pg.reset_and_arm(now, Duration::from_millis(300));
+        let policy_suppressed = self.shared.cfg.policy.is_paging_suppressed(now);
+        let wifi_active = self.shared.wifi_carplay_active.load(Ordering::Relaxed);
+        if let Ok(mut st) = self.shared.state.lock() {
+            let _ = st.resume_after_pairing_exit(now, policy_suppressed, wifi_active);
         }
     }
 
@@ -81,29 +72,16 @@ impl BluezControl {
         let now = Instant::now();
         let valid_target = target_mac.as_deref().and_then(normalize_mac);
         self.shared.cancel_post_creds_rfcomm_hold();
-        if let Ok(mut p) = self.shared.pause_paging.lock() {
-            p.clear();
-        }
-        if let Some(m) = valid_target {
-            if let Ok(mut ad) = self.shared.acl_disconnected.lock() {
-                ad.on_acl_connected(&m);
-            }
-            if let Ok(mut g) = self.shared.last_connected_mac.lock() {
-                *g = Some(m);
-            }
-        } else if let Ok(mut ad) = self.shared.acl_disconnected.lock() {
-            ad.clear();
-        }
-        if let Ok(mut pg) = self.shared.pager.lock() {
-            pg.reset_and_arm_triggered(now, Duration::ZERO);
+        if let Ok(mut st) = self.shared.state.lock() {
+            st.trigger_connect(valid_target, now);
         }
     }
 
     /// Temporarily pauses outbound BT paging (monotonic extension; never shortens an active
     /// longer post-creds handoff pause).
     pub fn pause_paging_for(&self, dur: Duration) {
-        if let Ok(mut g) = self.shared.pause_paging.lock() {
-            g.pause_generic(Instant::now(), dur);
+        if let Ok(mut st) = self.shared.state.lock() {
+            st.pause_paging_generic(Instant::now(), dur);
         }
     }
 
@@ -111,20 +89,16 @@ impl BluezControl {
     /// `20 s` paired), deferring `BtPagerState` and guarding the pause against same-MAC
     /// `Device1.Connected` / `ServicesResolved` churn while `"Use CarPlay?"` is displayed.
     pub fn pause_paging_for_post_creds(&self, peer_mac: Option<&str>, dur: Duration) {
-        let now = Instant::now();
-        if let Ok(mut g) = self.shared.pause_paging.lock() {
-            g.pause_for_post_creds(peer_mac, now, dur);
-        }
-        if let Ok(mut pg) = self.shared.pager.lock() {
-            pg.defer_at_least(now, dur);
+        if let Ok(mut st) = self.shared.state.lock() {
+            st.pause_paging_for_post_creds(peer_mac, Instant::now(), dur);
         }
     }
 
     /// Clears any generic outbound BT paging pause while preserving any active
     /// post-`WifiCredentialsSent` handoff pause.
     pub fn clear_paging_pause(&self) {
-        if let Ok(mut g) = self.shared.pause_paging.lock() {
-            let _ = g.clear_generic(Instant::now());
+        if let Ok(mut st) = self.shared.state.lock() {
+            let _ = st.clear_generic_paging_pause(Instant::now());
         }
     }
 
@@ -141,64 +115,35 @@ impl BluezControl {
                 Some(valid)
             }
         };
-        let targets_active_rfcomm = match norm_mac.as_deref() {
-            None => true,
-            Some(target) => self
-                .shared
-                .last_connected_mac
-                .lock()
-                .ok()
-                .and_then(|g| g.clone())
-                .is_none_or(|active| active == target),
-        };
-        if targets_active_rfcomm {
-            self.shared.cancel_post_creds_rfcomm_hold();
-        }
-        let resolved_before_clear = self.shared.resolve_target_mac(norm_mac.clone());
+        let fallback_cached = self.shared.cfg.peer_cache.last_bt_mac();
         if clear_cache {
             self.shared
                 .cfg
                 .peer_cache
                 .clear_last_bt_mac_if_matches(norm_mac.as_deref());
-            if let Some(ref peer) = resolved_before_clear
-                && let Ok(mut rc) = self.shared.refused_rfcomm.lock()
-            {
-                rc.clear_peer(peer);
-            }
-            self.shared
-                .clear_last_connected_mac_if_matches(norm_mac.as_deref());
-            // Pause briefly so a forgotten phone is never re-paged before Disconnect completes.
-            self.pause_paging_for(Duration::from_secs(2));
         }
-        // If `dbus-daemon` / `bluetoothd` have not come online yet (early deferred boot),
-        // fire immediate kernel `MGMT_OP_DISCONNECT` directly without waiting for BlueZ.
-        if !self.shared.bluez_online.load(Ordering::Acquire) {
-            if let Some(target_mac) = resolved_before_clear {
-                dispatch_async_disconnect(&self.shared, target_mac);
-            }
+        let now = Instant::now();
+        let bluez_online = self.shared.bluez_online.load(Ordering::Acquire);
+        let Ok(plan) = self.shared.state.lock().map(|mut st| {
+            st.request_disconnect(norm_mac, fallback_cached, clear_cache, bluez_online, now)
+        }) else {
             return;
+        };
+        if plan.cancel_rfcomm_hold {
+            self.shared.cancel_post_creds_rfcomm_hold();
         }
-        if let Ok(mut guard) = self.shared.disconnect_req.lock() {
-            let req = DisconnectRequest {
-                target_mac: resolved_before_clear,
-                clear_scope: norm_mac,
-                clear_cache,
-            };
-            if let Some(existing) = guard
-                .iter_mut()
-                .find(|r| r.target_mac == req.target_mac && r.clear_scope == req.clear_scope)
-            {
-                existing.clear_cache |= req.clear_cache;
-            } else {
-                guard.push(req);
-            }
+        if plan.abort_pages {
+            self.shared.abort_in_flight_pages();
+        }
+        for pending in plan.immediate_disconnects {
+            dispatch_pending_disconnect(&self.shared, pending);
         }
     }
 
     /// Resolves the best known BT peer MAC (`explicit -> last_connected_mac -> peer_cache`)
     /// without mutating transport state.
     pub fn resolve_peer_mac(&self, explicit: Option<&str>) -> Option<String> {
-        self.shared.resolve_target_mac(explicit.map(str::to_string))
+        self.shared.resolve_target_mac(explicit)
     }
 
     /// Handles CarPlay `disableBluetooth` while a wireless session is active.
@@ -207,34 +152,39 @@ impl BluezControl {
             .wifi_carplay_active
             .store(true, Ordering::SeqCst);
         self.shared.cancel_post_creds_rfcomm_hold();
-        self.pause_paging_for(Duration::from_secs(10));
-        self.defer_paging(Duration::from_secs(10));
+        let now = Instant::now();
+        if let Ok(mut st) = self.shared.state.lock() {
+            st.pause_paging_generic(now, Duration::from_secs(10));
+            st.defer_paging(now, Duration::from_secs(10));
+        }
         if disconnect_acl {
             self.request_disconnect(mac, false);
         }
     }
 
-    /// Resets transient transport caches and disconnects any active peer after `ClearPairings`
-    /// or forgetting the last paired controller.
+    /// Resets transient transport caches, aborts any active/recent outbound pages, and disconnects
+    /// any active peer after `ClearPairings` or forgetting the last paired controller.
     pub fn reset_for_cleared_pairings(&self, target_mac: Option<String>) {
         let now = Instant::now();
-        self.shared.cancel_post_creds_rfcomm_hold();
-        let active_mac = self.shared.resolve_target_mac(target_mac);
-        if let Ok(mut g) = self.shared.last_connected_mac.lock() {
-            *g = None;
-        }
+        let fallback_cached = self.shared.cfg.peer_cache.last_bt_mac();
         self.shared.cfg.peer_cache.clear_last_bt_mac();
         self.shared.cfg.peer_cache.clear_rfcomm_channels();
-        if let Ok(mut rc) = self.shared.refused_rfcomm.lock() {
-            rc.clear_all();
+        let bluez_online = self.shared.bluez_online.load(Ordering::Acquire);
+        let Ok(plan) = self.shared.state.lock().map(|mut st| {
+            st.reset_for_cleared_pairings(target_mac.as_deref(), fallback_cached, bluez_online, now)
+        }) else {
+            self.shared.cancel_post_creds_rfcomm_hold();
+            return;
+        };
+        if plan.cancel_rfcomm_hold {
+            self.shared.cancel_post_creds_rfcomm_hold();
         }
-        if let Ok(mut p) = self.shared.pause_paging.lock() {
-            p.clear();
+        if plan.abort_pages {
+            self.shared.abort_in_flight_pages();
         }
-        if let Ok(mut pg) = self.shared.pager.lock() {
-            pg.reset_and_arm(now, Duration::from_secs(2));
+        for pending in plan.immediate_disconnects {
+            dispatch_pending_disconnect(&self.shared, pending);
         }
-        self.request_disconnect(active_mac, true);
     }
 
     pub fn hci(&self) -> &str {

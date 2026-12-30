@@ -18,6 +18,7 @@ mod policy;
 mod rfcomm;
 #[cfg(feature = "bluez-dbus")]
 mod shared;
+mod state;
 #[cfg(test)]
 mod tests;
 mod transport;
@@ -27,14 +28,24 @@ use std::time::Duration;
 
 pub use dbus_ops::{BluezOwnerAction, BluezOwnerTracker, is_bluez_already_exists_err};
 pub use disconnect::{
-    AclDisconnectTracker, BtAclDisconnectResult, is_already_disconnected_dbus_err,
-    resolve_bt_disconnect_with, system_dbus_socket_ready, wait_for_bt_disconnect,
+    BtAclDisconnectResult, DisconnectMode, RfcommBootstrapMode, dbus_disconnect_call_timeout,
+    is_already_disconnected_dbus_err, resolve_bt_disconnect_with,
+    resolve_cancel_page_disconnect_with, should_disconnect_acl_after_rfcomm,
+    system_dbus_socket_ready, wait_for_bt_disconnect,
 };
 pub use pager::{
     BtPagerState, PageAttemptOutcome, RefusedRfcommCache, classify_dbus_page_error,
-    classify_page_error, collect_paging_candidates,
+    classify_page_error, collect_paging_candidates, is_connection_refused_dbus_error,
+    is_connection_refused_error,
 };
-pub use policy::{AdapterPairingState, AdapterPairingTracker, PagingPause};
+pub use policy::{
+    AdapterPairingState, AdapterPairingTracker, PageLaunchKind, PagePolicyGate, PageRuntimeState,
+    PagingPause, should_abort_page_worker,
+};
+pub use state::{
+    ActivePage, BtTransportState, PageCompletionInput, PeerAclState, PeerLinkMap,
+    PendingDisconnect, RequestDisconnectPlan, RfcommClosePlan,
+};
 pub use transport::{AllowAllBtPolicy, BtPeerCache, BtTransportPolicy, LegacyFileBtPeerCache};
 
 /// Maximum synchronous wait for BlueZ `Device1.Connected=false` after `WifiCredentialsSent`
@@ -58,10 +69,24 @@ pub const BT_DISCONNECT_DBUS_TIMEOUT_MAX: Duration = Duration::from_millis(3_500
 /// `5.12 s` and `is_suppressed()` still aborts in `<= 50 ms` on Wi-Fi connect, disconnect,
 /// pairing mode, or daemon stop.
 pub const DIRECT_RFCOMM_BOOT_TIMEOUT: Duration = Duration::from_millis(6_200);
+/// Maximum wait for BlueZ `Device1.ConnectProfile(IAP2_PHONE_UUID)` D-Bus replies.
+/// Exceeds the standard `5,120 ms` BR/EDR `Page_Timeout` plus SDP/RFCOMM handshake margin so
+/// `cprx-bt-page` does not hit a premature D-Bus `NoReply` timeout while the kernel page is still
+/// running (which would drop `page_in_flight` early and trigger rapid `InProgress` retries).
+pub const CONNECT_PROFILE_DBUS_TIMEOUT: Duration = Duration::from_millis(6_500);
+/// Bounded D-Bus reply timeout when cancelling an in-flight `ConnectProfile` via `Device1.Disconnect`.
+pub const CANCEL_PAGE_DBUS_TIMEOUT: Duration = Duration::from_millis(1_500);
 pub const BT_DISCONNECT_POLL_INTERVAL: Duration = Duration::from_millis(20);
 /// Settle window after `Device1.Connected=true` before firing an outbound `ConnectProfile` page,
 /// letting SSP/SDP and iPhone's inbound RFCOMM ch 19 connection win without RFCOMM glare.
 pub const CONNECTED_SETTLE_DELAY: Duration = Duration::from_millis(300);
+/// Settle delay after exiting explicit pairing mode (`SetPairingMode(false)`) before launching a
+/// fresh background BR/EDR page, preventing quick cancel/re-open pairing toggles from immediately
+/// colliding with a new `5.12 s` kernel `HCI_OP_CREATE_CONN` page.
+pub const PAIRING_EXIT_SETTLE_DELAY: Duration = Duration::from_millis(1_500);
+/// Brief post-disconnect settle after tearing down a stale ACL on an unpaired RFCOMM hold timeout
+/// so `bluetoothd` processes `Device1.Connected=false` cleanly before Retry #2 opens a fresh ACL.
+pub const UNPAIRED_TIMEOUT_POST_DISCONNECT_SETTLE: Duration = Duration::from_millis(500);
 /// Post-attempt echo window during which `Device1.Connected=true` / `ServicesResolved=true`
 /// signals for the same peer we just paged are treated as self-induced ACL flaps from our own
 /// outbound attempt rather than fresh inbound wakes (covers residual kernel 5.12 s `Page_Timeout`
@@ -72,8 +97,20 @@ pub const PAGER_BACKOFF_SECS: [u64; 5] = [1, 2, 4, 8, 15];
 /// Maximum consecutive outbound BT page attempts before entering calm passive listen until
 /// `ConnectSession`, Wi-Fi session end, or an inbound phone event wakes the pager.
 pub const PAGER_MAX_ATTEMPTS: u8 = 6;
+/// Calm backoff intervals (seconds) for transient `InProgress`/`busy` responses before consuming
+/// a bounded attempt slot, preventing tight 500 ms `bt_page_sent` bursts while a page winds down.
+pub const PAGE_IN_PROGRESS_BACKOFF_SECS: [u64; 2] = [2, 3];
 /// Maximum transient `InProgress`/`busy` retries that do not consume a bounded attempt slot.
-pub const PAGE_IN_PROGRESS_MAX_BURST: u8 = 2;
+pub const PAGE_IN_PROGRESS_MAX_BURST: u8 = PAGE_IN_PROGRESS_BACKOFF_SECS.len() as u8;
+/// Consecutive `ConnectionRefused` (`ECONNREFUSED` / `br-connection-refused`) outcomes on an open
+/// peer ACL required before dispatching one bounded stale-ACL disconnect self-heal.
+pub const STALE_ACL_REFUSED_THRESHOLD: u8 = 2;
+/// Hard per-cycle cap on automatic stale-ACL self-heal disconnects so non-CarPlay or disabled
+/// peers can never cause repeated BT disconnect loops.
+pub const STALE_ACL_MAX_DISCONNECTS_PER_CYCLE: u8 = 1;
+/// Retry delay after dispatching a stale-ACL self-heal disconnect so `MGMT_OP_DISCONNECT` and
+/// `bluetoothd` finish tearing down the old ACL before opening a fresh one.
+pub const STALE_ACL_RETRY_DELAY: Duration = Duration::from_secs(2);
 /// Startup delay before emitting the first `BT_WAITING_HCI` fail-loudly warning.
 pub const HCI_WAIT_WARN_INITIAL: Duration = Duration::from_secs(5);
 /// Repeat cadence for `BT_WAITING_HCI` warnings while `hci0` remains absent.
@@ -132,7 +169,7 @@ pub mod dbus_impl {
     pub use super::shared::{BluezConfig, BtStatusEvent};
 
     #[cfg(all(test, target_os = "linux"))]
-    pub(super) use super::rfcomm::spawn_rfcomm_worker;
+    pub(super) use super::rfcomm::{spawn_rfcomm_worker, spawn_rfcomm_worker_with_hold};
     #[cfg(all(test, target_os = "linux"))]
     pub(super) use super::shared::BluezShared;
 }

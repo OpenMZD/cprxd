@@ -1,14 +1,21 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! BlueZ D-Bus outbound page launcher and `cprx-bt-page` worker thread.
 
+use super::CONNECT_PROFILE_DBUS_TIMEOUT;
 use super::dbus_ops::{IAP2_PHONE_UUID, mac_to_device_path};
-use super::pager::{PageAttemptOutcome, classify_dbus_page_error, collect_paging_candidates};
-use super::policy::AdapterPairingTracker;
+use super::disconnect::dispatch_pending_disconnect;
+use super::pager::{
+    PageAttemptOutcome, classify_dbus_page_error, collect_paging_candidates,
+    is_connection_refused_dbus_error,
+};
+use super::policy::{AdapterPairingTracker, PageLaunchKind};
 #[cfg(target_os = "linux")]
-use super::rfcomm::try_direct_rfcomm_page;
+use super::rfcomm::{DirectPageResult, try_direct_rfcomm_page};
 use super::shared::{BluezShared, BtStatusEvent, PageInFlightGuard};
+use super::state::PageCompletionInput;
 use crate::bt_cache::list_bonded_peers;
 use dbus::blocking::Connection;
+use dbus::blocking::stdintf::org_freedesktop_dbus::Properties;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -21,46 +28,30 @@ pub(super) fn maybe_launch_page_attempt(
     bluez_ready: bool,
     pairing_now: bool,
 ) {
-    let wifi_now = shared.wifi_carplay_active.load(Ordering::Relaxed);
+    if !bluez_ready || shared.wifi_carplay_active.load(Ordering::Relaxed) {
+        return;
+    }
+    let launched_abort_epoch = shared.page_abort_epoch.load(Ordering::Acquire);
     let now = Instant::now();
-    let (ready_to_page, pager_event_triggered) = shared
-        .pager
-        .lock()
-        .map(|pg| (pg.is_due(now), pg.is_event_triggered()))
-        .unwrap_or((false, false));
-    let paging_paused = shared
-        .pause_paging
-        .lock()
-        .map(|p| p.is_paused(now))
-        .unwrap_or(false);
-    let hold_active = shared.cfg.policy.is_paging_suppressed(now);
+    let policy_suppressed = shared.cfg.policy.is_paging_suppressed(now);
     let disc_suppress = pairing_now
         || pairing_tracker
             .lock()
             .map(|t| t.is_discoverable())
             .unwrap_or(false);
-    let allow_page = !paging_paused && !hold_active && (pager_event_triggered || !disc_suppress);
 
-    if !(bluez_ready
-        && !wifi_now
-        && allow_page
-        && !shared.active_rfcomm.load(Ordering::Relaxed)
-        && !shared.page_in_flight.load(Ordering::Relaxed)
-        && ready_to_page)
-    {
+    let Some((launch_kind, last_conn_opt)) = shared.state.lock().ok().and_then(|st| {
+        let kind = st.can_launch_page(now, policy_suppressed, disc_suppress)?;
+        Some((kind, st.last_connected_mac().map(str::to_string)))
+    }) else {
         return;
-    }
+    };
 
     let adapter_mac = shared
         .adapter_mac_state
         .lock()
         .map(|g| g.0.clone())
         .unwrap_or_default();
-    let last_conn_opt = shared
-        .last_connected_mac
-        .lock()
-        .ok()
-        .and_then(|g| g.clone());
     let bt_last_opt = shared.cfg.peer_cache.last_bt_mac();
     let bonded = list_bonded_peers(&shared.cfg.bt_lib_dir, &adapter_mac);
     let raw_candidates = collect_paging_candidates(
@@ -75,22 +66,14 @@ pub(super) fn maybe_launch_page_attempt(
         .policy
         .filter_paging_candidates(raw_candidates, now);
 
-    let Some(page_guard) = shared.try_claim_page_in_flight() else {
+    let Some((active, page_guard)) =
+        shared.try_begin_page_from_candidates(&candidates, now, launched_abort_epoch, launch_kind)
+    else {
         return;
     };
-    let target_and_gen = shared.pager.lock().ok().and_then(|mut pg| {
-        if let Some(mac) = pg.pick_candidate(&candidates).map(str::to_string) {
-            let launched_gen = pg.begin_attempt_for(&mac);
-            Some((mac, launched_gen))
-        } else {
-            // Zero bonded candidates -> re-check calmly without consuming budget.
-            pg.defer_at_least(now, Duration::from_millis(500));
-            None
-        }
-    });
-    let Some((peer_mac, launched_gen)) = target_and_gen else {
-        return;
-    };
+    let peer_mac = active.peer_mac;
+    let launched_gen = active.gen_id;
+    let peer_mac_err = peer_mac.clone();
     shared.emit(BtStatusEvent::PageSent {
         peer_mac: peer_mac.clone(),
     });
@@ -98,10 +81,24 @@ pub(super) fn maybe_launch_page_attempt(
     let shared_w = Arc::clone(shared);
     if let Err(e) = thread::Builder::new()
         .name("cprx-bt-page".into())
-        .spawn(move || run_bt_page_worker(shared_w, peer_mac, launched_gen, page_guard))
+        .spawn(move || {
+            run_bt_page_worker(
+                shared_w,
+                peer_mac,
+                launched_gen,
+                launched_abort_epoch,
+                launch_kind,
+                page_guard,
+            );
+        })
     {
-        if let Ok(mut pg) = shared.pager.lock() {
-            pg.abort_attempt(launched_gen, Instant::now(), Duration::from_secs(2));
+        if let Ok(mut st) = shared.state.lock() {
+            st.abort_unspawned_page(
+                &peer_mac_err,
+                launched_gen,
+                Instant::now(),
+                Duration::from_secs(2),
+            );
         }
         shared.emit(BtStatusEvent::Error(format!(
             "spawn cprx-bt-page thread failed: {e}"
@@ -109,43 +106,107 @@ pub(super) fn maybe_launch_page_attempt(
     }
 }
 
+fn call_connect_profile(shared: &BluezShared, peer_mac: &str) -> (PageAttemptOutcome, bool, bool) {
+    let dev_path = mac_to_device_path(&shared.cfg.hci, peer_mac);
+    match Connection::new_system() {
+        Ok(c) => {
+            let dev_proxy = c.with_proxy("org.bluez", &dev_path, CONNECT_PROFILE_DBUS_TIMEOUT);
+            let res: Result<(), dbus::Error> =
+                dev_proxy.method_call("org.bluez.Device1", "ConnectProfile", (IAP2_PHONE_UUID,));
+            match res {
+                Ok(()) => (PageAttemptOutcome::Ok, false, false),
+                Err(err) => {
+                    let outcome = classify_dbus_page_error(err.name(), err.message());
+                    let is_refused = is_connection_refused_dbus_error(err.name(), err.message());
+                    let acl_connected = is_refused
+                        && dev_proxy
+                            .get::<bool>("org.bluez.Device1", "Connected")
+                            .unwrap_or(false);
+                    (outcome, is_refused, acl_connected)
+                }
+            }
+        }
+        Err(err) => {
+            shared.emit(BtStatusEvent::Error(format!(
+                "cprx-bt-page dbus connect failed: {err}"
+            )));
+            (PageAttemptOutcome::OtherError, false, false)
+        }
+    }
+}
+
+fn finish_aborted_page(shared: &BluezShared, launched_gen: u32) {
+    if let Ok(mut st) = shared.state.lock() {
+        st.finish_page_without_backoff(launched_gen, Instant::now());
+    }
+}
+
 fn run_bt_page_worker(
     shared: Arc<BluezShared>,
     peer_mac: String,
     launched_gen: u32,
+    launched_abort_epoch: u32,
+    launch_kind: PageLaunchKind,
     _page_guard: PageInFlightGuard,
 ) {
+    if shared.is_page_worker_aborted(launched_abort_epoch, launch_kind) {
+        finish_aborted_page(&shared, launched_gen);
+        return;
+    }
+
     // Prefer direct `AF_BLUETOOTH` `BTPROTO_RFCOMM` when a cached channel exists, falling
     // straight through to BlueZ `Device1.ConnectProfile` on channel rotation.
     #[cfg(target_os = "linux")]
-    let direct_outcome = try_direct_rfcomm_page(&shared, &peer_mac);
+    let direct_outcome =
+        match try_direct_rfcomm_page(&shared, &peer_mac, launched_abort_epoch, launch_kind) {
+            DirectPageResult::Aborted => {
+                finish_aborted_page(&shared, launched_gen);
+                return;
+            }
+            DirectPageResult::Outcome(out) => Some(out),
+            DirectPageResult::FallbackToBluez => None,
+        };
     #[cfg(not(target_os = "linux"))]
     let direct_outcome: Option<PageAttemptOutcome> = None;
 
-    let final_outcome = direct_outcome.unwrap_or_else(|| {
-        let dev_path = mac_to_device_path(&shared.cfg.hci, &peer_mac);
-        match Connection::new_system() {
-            Ok(c) => {
-                let dev_proxy = c.with_proxy("org.bluez", &dev_path, Duration::from_millis(2500));
-                let res: Result<(), dbus::Error> = dev_proxy.method_call(
-                    "org.bluez.Device1",
-                    "ConnectProfile",
-                    (IAP2_PHONE_UUID,),
-                );
-                match res {
-                    Ok(()) => PageAttemptOutcome::Ok,
-                    Err(err) => classify_dbus_page_error(err.name(), err.message()),
-                }
+    let (final_outcome, is_refused, acl_connected) = match direct_outcome {
+        Some(out) => (out, false, false),
+        None => {
+            if shared.is_page_worker_aborted(launched_abort_epoch, launch_kind) {
+                finish_aborted_page(&shared, launched_gen);
+                return;
             }
-            Err(err) => {
-                shared.emit(BtStatusEvent::Error(format!(
-                    "cprx-bt-page dbus connect failed: {err}"
-                )));
-                PageAttemptOutcome::OtherError
-            }
+            call_connect_profile(&shared, &peer_mac)
         }
+    };
+    if shared.page_abort_epoch.load(Ordering::Acquire) != launched_abort_epoch {
+        finish_aborted_page(&shared, launched_gen);
+        return;
+    }
+
+    let now = Instant::now();
+    let eligible_stale_heal = is_refused
+        && acl_connected
+        && shared.cfg.disconnect_acl_on_bootstrap
+        && !shared.stop.load(Ordering::Relaxed)
+        && !shared.wifi_carplay_active.load(Ordering::Relaxed)
+        && !shared.active_rfcomm.load(Ordering::Relaxed)
+        && !shared.cfg.policy.is_explicit_pairing_active(now)
+        && !shared.cfg.policy.is_paging_suppressed(now);
+    let bluez_online = shared.bluez_online.load(Ordering::Acquire);
+
+    let immediate_disconnect = shared.state.lock().ok().and_then(|mut st| {
+        st.complete_page_attempt(PageCompletionInput {
+            peer_mac: &peer_mac,
+            launched_gen,
+            now,
+            outcome: final_outcome,
+            connection_refused: is_refused,
+            eligible_stale_heal,
+            bluez_online,
+        })
     });
-    if let Ok(mut pg) = shared.pager.lock() {
-        pg.record_outcome(launched_gen, Instant::now(), final_outcome);
+    if let Some(pending) = immediate_disconnect {
+        dispatch_pending_disconnect(&shared, pending);
     }
 }

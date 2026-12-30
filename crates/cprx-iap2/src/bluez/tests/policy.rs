@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Unit tests for pure BlueZ transport state (`AdapterPairingTracker`, `PagingPause`,
-//! `AclDisconnectTracker`, `AllowAllBtPolicy`, and `LegacyFileBtPeerCache`).
+//! `PeerLinkMap`, `AllowAllBtPolicy`, and `LegacyFileBtPeerCache`).
 
 use super::super::*;
 use std::time::{Duration, Instant};
@@ -189,23 +189,91 @@ fn paging_pause_variants_separate_generic_and_peer_bound_handoff() {
 }
 
 #[test]
-fn acl_disconnect_tracker_skips_redundant_disconnect_case_insensitively_until_reconnected() {
-    let mut tracker = AclDisconnectTracker::default();
-    assert!(tracker.should_execute_disconnect("58:E2:8F:45:90:A9"));
-    // Unconfirmed or errored disconnects must NOT latch.
-    tracker.record_disconnect_result("58:E2:8F:45:90:A9", false, false);
-    tracker.record_disconnect_result("58:E2:8F:45:90:A9", true, true);
-    assert!(tracker.should_execute_disconnect("58:E2:8F:45:90:A9"));
+fn peer_link_map_tracks_acl_lifecycle_taint_and_stale_epoch_guards() {
+    let t0 = Instant::now();
+    let mac = "58:E2:8F:45:90:A9";
+    let mac_lower = "58:e2:8f:45:90:a9";
+    let other = "AA:BB:CC:DD:EE:01";
+    let mut peers = PeerLinkMap::default();
 
-    // Confirmed clean disconnect latches the MAC (case-insensitively).
-    tracker.record_disconnect_result("58:E2:8F:45:90:A9", true, false);
-    assert!(!tracker.should_execute_disconnect("58:E2:8F:45:90:A9"));
-    assert!(!tracker.should_execute_disconnect("58:e2:8f:45:90:a9"));
-    assert!(tracker.should_execute_disconnect("AA:BB:CC:DD:EE:01"));
+    assert!(!peers.is_confirmed_disconnected(mac));
+    // Unconfirmed or errored disconnects must NOT latch `Disconnected`.
+    peers.on_disconnect_confirmed(mac, Some(0), false, false);
+    peers.on_disconnect_confirmed(mac, Some(0), true, true);
+    assert!(!peers.is_confirmed_disconnected(mac));
 
-    // Fresh AclConnected clears the latch so subsequent disconnect executes.
-    tracker.on_acl_connected("58:e2:8f:45:90:a9");
-    assert!(tracker.should_execute_disconnect("58:E2:8F:45:90:A9"));
+    // Confirmed clean disconnect latches `Disconnected` (case-insensitively).
+    peers.on_disconnect_confirmed(mac, Some(0), true, false);
+    assert!(peers.is_confirmed_disconnected(mac));
+    assert!(peers.is_confirmed_disconnected(mac_lower));
+    assert!(!peers.is_confirmed_disconnected(other));
+
+    // Starting an outbound page clears `Disconnected`, enters `Paging`, and bumps `acl_epoch`.
+    let page_ep = peers.on_page_started(mac_lower, t0);
+    assert!(!peers.is_confirmed_disconnected(mac));
+    assert!(peers.is_paging_or_recent(mac, t0));
+    assert_eq!(peers.recent_paging_macs(t0), vec![mac.to_string()]);
+
+    // A stale async disconnect completion from an older epoch MUST NOT clobber `Paging`!
+    peers.on_disconnect_confirmed(mac, Some(page_ep.wrapping_sub(1)), true, false);
+    assert!(peers.is_paging_or_recent(mac, t0));
+    assert!(!peers.is_confirmed_disconnected(mac));
+
+    // Sending 0x5703 marks the ACL tainted; taint survives subsequent paging attempts until
+    // an actual `Connected=false` or matching confirmed disconnect clears it.
+    let creds_ep = peers.on_wifi_creds_sent(mac, false);
+    assert!(peers.is_creds_tainted(mac));
+    assert_eq!(
+        peers.acl_state(mac),
+        Some(PeerAclState::CredsSentAclOpen {
+            paired_at_creds: false
+        })
+    );
+    let retry_ep = peers.on_page_started(mac, t0 + Duration::from_secs(1));
+    assert!(peers.is_creds_tainted(mac));
+    peers.on_page_finished(mac, t0 + Duration::from_secs(2));
+    assert!(peers.is_creds_tainted(mac));
+
+    // Device1.Connected=false is ignored while an active worker owns `mac`, and clears taint +
+    // latches `Disconnected` once idle.
+    peers.on_device_disconnected(mac, true);
+    assert!(peers.is_creds_tainted(mac));
+    assert!(!peers.is_confirmed_disconnected(mac));
+    peers.on_device_disconnected(mac, false);
+    assert!(!peers.is_creds_tainted(mac));
+    assert!(peers.is_confirmed_disconnected(mac));
+
+    // Stale disconnect completion from creds_ep / retry_ep cannot clobber a newer `Unknown` latch clear.
+    let cleared_ep = peers.clear_disconnected_latch(mac);
+    assert_eq!(peers.acl_state(mac), Some(PeerAclState::Unknown));
+    assert!(!peers.is_confirmed_disconnected(mac));
+    peers.on_disconnect_confirmed(mac, Some(creds_ep), true, false);
+    peers.on_disconnect_confirmed(mac, Some(retry_ep), true, false);
+    assert_eq!(peers.acl_state(mac), Some(PeerAclState::Unknown));
+    peers.on_disconnect_confirmed(mac, Some(cleared_ep), true, false);
+    assert!(peers.is_confirmed_disconnected(mac));
+
+    // `clear_all_disconnected_latches` clears `Disconnected` -> `Unknown` without losing `acl_epoch`.
+    let ep_before = peers.acl_epoch(mac);
+    peers.clear_all_disconnected_latches();
+    assert_eq!(peers.acl_state(mac), Some(PeerAclState::Unknown));
+    assert_ne!(peers.acl_epoch(mac), ep_before);
+}
+
+#[test]
+fn peer_link_map_evicts_idle_entries_before_active_or_tainted_peers() {
+    let t0 = Instant::now();
+    let mut cap_peers = PeerLinkMap::default();
+    let active_paging = "AA:BB:CC:DD:EE:10";
+    let active_tainted = "AA:BB:CC:DD:EE:11";
+    cap_peers.on_page_started(active_paging, t0);
+    cap_peers.on_wifi_creds_sent(active_tainted, false);
+    for idx in 1u8..=10 {
+        let idle = format!("02:00:00:00:00:{idx:02X}");
+        cap_peers.on_device_disconnected(&idle, false);
+    }
+    assert!(cap_peers.is_paging_or_recent(active_paging, t0));
+    assert!(cap_peers.is_creds_tainted(active_tainted));
 }
 
 #[test]

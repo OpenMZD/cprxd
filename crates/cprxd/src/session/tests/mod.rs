@@ -6,6 +6,7 @@ mod bt_handoff;
 mod continuity_loop;
 mod forget_device;
 mod location_and_time;
+mod main_audio_hold;
 mod multi_phone_policy;
 mod oem_icons_and_hid;
 mod pairing_and_disconnect;

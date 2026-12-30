@@ -155,6 +155,9 @@ impl SharedRuntimeState {
         let oem_label = init.cfg.oem_icon_label.clone();
         let init_nav_split = init.cfg.audio.bose_nav_split;
         let init_audio_output_ready = !init.cfg.audio.start_audio_output_unready;
+        let _ = init
+            .session_ctl
+            .sync_audio_output_ready(init_audio_output_ready);
         Arc::new(Self {
             cfg: init.cfg,
             stop: init.stop,

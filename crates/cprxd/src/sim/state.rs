@@ -78,7 +78,7 @@ impl SimState {
             alt_audio_active: false,
             location: SimLocationState::default(),
             audio_output_ready: !cfg.audio.start_audio_output_unready,
-            modes: Self::base_modes(false),
+            modes: Self::base_modes(false, !cfg.audio.start_audio_output_unready),
             call: Self::idle_call(),
             guidance: None,
             stats: SimRunStats::default(),
@@ -93,8 +93,13 @@ impl SimState {
         self.active_peer.as_ref().map(|p| p.bt_mac.as_str())
     }
 
-    pub(super) fn base_modes(connected: bool) -> ModeStateSnapshot {
-        let owner = if connected {
+    pub(super) fn base_modes(connected: bool, audio_output_ready: bool) -> ModeStateSnapshot {
+        let screen_owner = if connected {
+            Entity::Controller
+        } else {
+            Entity::Accessory
+        };
+        let audio_owner = if connected && audio_output_ready {
             Entity::Controller
         } else {
             Entity::Accessory
@@ -102,13 +107,13 @@ impl SimState {
         ModeStateSnapshot {
             carplay_connected: connected,
             screen: ScreenModeSnapshot {
-                screen_owner: owner,
-                screen_permanent_owner: owner,
+                screen_owner,
+                screen_permanent_owner: screen_owner,
                 screen_borrowed: false,
             },
             main_audio: MainAudioModeSnapshot {
-                main_audio_owner: owner,
-                main_audio_permanent_owner: owner,
+                main_audio_owner: audio_owner,
+                main_audio_permanent_owner: audio_owner,
                 main_audio_borrowed: false,
             },
             turn_by_turn: None,
@@ -318,7 +323,7 @@ impl SimState {
             vpu_stream: None,
         });
         self.wifi_priority = true;
-        self.modes = Self::base_modes(true);
+        self.modes = Self::base_modes(true, self.audio_output_ready);
         log::inc_sessions_connected();
         self.touch_carplay_incoming();
         self.write_synthetic_vpu_keyframe();
@@ -337,7 +342,7 @@ impl SimState {
         let was_connected = self.active_peer.take().is_some();
         self.clear_carplay_incoming();
         self.clear_session_substates(server);
-        self.modes = Self::base_modes(false);
+        self.modes = Self::base_modes(false, self.audio_output_ready);
         self.wifi_priority = false;
         if was_connected {
             cprx_life!("SESSION_DISCONNECTED", "sim=true reason={reason}");
@@ -387,12 +392,20 @@ impl SimState {
                 && tr.reason == Some(BorrowReason::ReverseCamera);
         }
         if let Some(tr) = req.main_audio {
-            Self::apply_resource_transfer(
-                &mut self.modes.main_audio.main_audio_owner,
-                &mut self.modes.main_audio.main_audio_permanent_owner,
-                &mut self.modes.main_audio.main_audio_borrowed,
-                tr,
-            );
+            if !self.audio_output_ready {
+                self.modes.main_audio = MainAudioModeSnapshot {
+                    main_audio_owner: Entity::Accessory,
+                    main_audio_permanent_owner: Entity::Accessory,
+                    main_audio_borrowed: false,
+                };
+            } else {
+                Self::apply_resource_transfer(
+                    &mut self.modes.main_audio.main_audio_owner,
+                    &mut self.modes.main_audio.main_audio_permanent_owner,
+                    &mut self.modes.main_audio.main_audio_borrowed,
+                    tr,
+                );
+            }
         }
         if let Some(tbt) = req.turn_by_turn {
             self.modes.turn_by_turn = tbt;

@@ -9,19 +9,28 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 impl ConnectionPolicy {
-    pub fn set_audio_output_ready(&self, ready: bool) -> CallHijackTransition {
+    pub fn set_audio_output_ready_with<R>(
+        &self,
+        ready: bool,
+        on_sync: impl FnOnce(bool) -> R,
+    ) -> (CallHijackTransition, R) {
         let st = self.lock();
         let bt_call_active = st.bt_call_active;
         let prev_audio_ready = self.audio_output_ready.swap(ready, Ordering::AcqRel);
-        CallHijackTransition {
-            audio_ready_changed: prev_audio_ready != ready,
-            audio_ready: ready,
-            bt_call_active,
-            edge: CallHijackEdge::from_flags(
-                !prev_audio_ready && bt_call_active,
-                !ready && bt_call_active,
-            ),
-        }
+        let sync_res = on_sync(ready);
+        drop(st);
+        (
+            CallHijackTransition {
+                audio_ready_changed: prev_audio_ready != ready,
+                audio_ready: ready,
+                bt_call_active,
+                edge: CallHijackEdge::from_flags(
+                    !prev_audio_ready && bt_call_active,
+                    !ready && bt_call_active,
+                ),
+            },
+            sync_res,
+        )
     }
 
     pub fn set_bt_call_active(&self, active: bool) -> CallHijackTransition {

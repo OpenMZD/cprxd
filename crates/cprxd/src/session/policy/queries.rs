@@ -39,7 +39,6 @@ impl ConnectionPolicy {
         st.is_autoconnect_suppressed(now)
     }
 
-    #[cfg(test)]
     pub fn is_audio_output_ready(&self) -> bool {
         self.audio_output_ready.load(Ordering::Acquire)
     }

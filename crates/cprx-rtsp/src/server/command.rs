@@ -3,15 +3,17 @@
 //! `disableBluetooth`, and in-session Wi-Fi iAP2 `iAPSendMessage`).
 
 use super::callbacks::RtspCallbacks;
+use super::control::{ActiveSessionControl, InboundMainAudioAction};
 use super::modes::WireModesState;
 use crate::bplist::{self, Plist};
 use crate::events::{EventPriority, ReverseEventSender};
-use crate::rtsp_wire::RtspRequest;
+use crate::rtsp_wire::{RtspRequest, SessionStopSignal};
 use crate::timesync::TimeSyncBoostHandle;
 use cprx_iap2::control::Iap2ControlSession;
 use cprx_iap2::link::{Iap2Link, LinkStreamParser};
 use cprx_mfi::MfiProvider;
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 /// Encapsulated in-session Wi-Fi iAP2 link/parser/control channel state.
 pub(super) struct WifiIap2Channel {
@@ -81,7 +83,9 @@ impl WifiIap2Channel {
 }
 
 pub(super) struct CommandContext<'a> {
-    pub(super) modes: &'a mut WireModesState,
+    pub(super) modes: &'a Arc<Mutex<WireModesState>>,
+    pub(super) session_ctl: &'a ActiveSessionControl,
+    pub(super) sess_stop: &'a Arc<SessionStopSignal>,
     pub(super) event_tx: &'a Option<ReverseEventSender>,
     pub(super) timesync_boost: Option<&'a TimeSyncBoostHandle>,
     pub(super) wifi_iap2: &'a mut WifiIap2Channel,
@@ -104,30 +108,63 @@ fn params_updates_screen_resource(params: &Plist) -> bool {
         })
 }
 
-fn apply_modes_update(
-    modes: &mut WireModesState,
-    params: Option<&Plist>,
-    timesync_boost: Option<&TimeSyncBoostHandle>,
-    cb: &dyn RtspCallbacks,
-) {
-    if let Some(p) = params {
-        let prev_speech = modes.speech_entity != 0;
-        let updates_screen = params_updates_screen_resource(p);
-        modes.update_from_plist(p);
-        let cur_speech = modes.speech_entity != 0;
-        let cur_screen = modes.screen_entity == 1;
-        if let Some(boost) = timesync_boost {
-            let was_screen = boost.is_screen_active();
-            boost.set_speech_active(cur_speech);
-            if updates_screen {
-                boost.set_screen_active(cur_screen);
-            }
-            if (!prev_speech && cur_speech) || (updates_screen && !was_screen && cur_screen) {
-                boost.boost_for(cb.timesync_config().sanitized().boost_duration());
-            }
+fn report_inbound_main_audio_action(action: InboundMainAudioAction, cb: &dyn RtspCallbacks) {
+    match action {
+        InboundMainAudioAction::None => {}
+        InboundMainAudioAction::HeldChangeModes => {
+            cb.on_main_audio_hold("trigger=inbound_change_modes action=hold_accessory");
         }
-        cb.on_modes_changed(modes);
+        InboundMainAudioAction::RetakeSent { attempt } => {
+            cb.on_main_audio_hold(&format!(
+                "trigger=inbound_modes_changed action=retake_take_never attempt={attempt}"
+            ));
+        }
+        InboundMainAudioAction::RetakeDropped { attempt } => {
+            cb.on_main_audio_hold(&format!(
+                "trigger=inbound_modes_changed action=retake_take_never_dropped attempt={attempt}"
+            ));
+        }
+        InboundMainAudioAction::RetakeCooldown => {
+            cb.on_main_audio_hold("trigger=inbound_modes_changed action=retake_cooldown");
+        }
+        InboundMainAudioAction::RetakeBudgetExhausted => {
+            cb.on_main_audio_hold("trigger=inbound_modes_changed action=retake_budget_exhausted");
+        }
     }
+}
+
+fn apply_modes_update(
+    ctx: &CommandContext<'_>,
+    params: Option<&Plist>,
+    is_change_modes: bool,
+    now: Instant,
+) -> WireModesState {
+    let Some(p) = params else {
+        return ctx.modes.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    };
+    let updates_screen = params_updates_screen_resource(p);
+    let out = ctx.session_ctl.apply_inbound_modes_command(
+        ctx.sess_stop,
+        ctx.modes,
+        p,
+        is_change_modes,
+        now,
+    );
+    let cur_speech = out.snap.speech_entity != 0;
+    let cur_screen = out.snap.screen_entity == 1;
+    if let Some(boost) = ctx.timesync_boost {
+        let was_screen = boost.is_screen_active();
+        boost.set_speech_active(cur_speech);
+        if updates_screen {
+            boost.set_screen_active(cur_screen);
+        }
+        if (!out.prev_speech && cur_speech) || (updates_screen && !was_screen && cur_screen) {
+            boost.boost_for(ctx.cb.timesync_config().sanitized().boost_duration());
+        }
+    }
+    report_inbound_main_audio_action(out.action, ctx.cb);
+    ctx.cb.on_modes_changed(&out.snap);
+    out.snap
 }
 
 fn parse_duck_duration_ms(params: Option<&Plist>) -> f64 {
@@ -162,7 +199,8 @@ fn handle_request_ui(ctx: &CommandContext<'_>) {
                 .on_log_warn("OEM_RETURN_TAKE_SCREEN_DROP: reverse event channel closed");
         }
     }
-    ctx.cb.on_oem_return_icon(ctx.modes);
+    let snap = ctx.modes.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    ctx.cb.on_oem_return_icon(&snap);
 }
 
 fn handle_wifi_iap2_message(params: Option<&Plist>, ctx: &mut CommandContext<'_>) {
@@ -176,6 +214,14 @@ fn handle_wifi_iap2_message(params: Option<&Plist>, ctx: &mut CommandContext<'_>
 }
 
 pub(super) fn handle_command(req: &RtspRequest, ctx: &mut CommandContext<'_>) -> Plist {
+    handle_command_at(req, ctx, Instant::now())
+}
+
+pub(super) fn handle_command_at(
+    req: &RtspRequest,
+    ctx: &mut CommandContext<'_>,
+    now: Instant,
+) -> Plist {
     let Ok(pl) = bplist::decode(&req.body) else {
         return status_ok();
     };
@@ -184,15 +230,12 @@ pub(super) fn handle_command(req: &RtspRequest, ctx: &mut CommandContext<'_>) ->
 
     match cmd_type {
         "modesChanged" => {
-            apply_modes_update(ctx.modes, params, ctx.timesync_boost, ctx.cb);
+            let _ = apply_modes_update(ctx, params, false, now);
             status_ok()
         }
         "changeModes" => {
-            apply_modes_update(ctx.modes, params, ctx.timesync_boost, ctx.cb);
-            Plist::dict(vec![
-                ("status", Plist::Int(0)),
-                ("params", ctx.modes.to_plist()),
-            ])
+            let snap = apply_modes_update(ctx, params, true, now);
+            Plist::dict(vec![("status", Plist::Int(0)), ("params", snap.to_plist())])
         }
         "requestUI" => {
             handle_request_ui(ctx);

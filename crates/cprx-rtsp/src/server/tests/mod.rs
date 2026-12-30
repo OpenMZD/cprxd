@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Unit tests for RTSP server modes, `RtspSessionPhase`, `ActiveSessionControl`, `SETUP`, and `/command`.
 
+mod main_audio_hold;
 mod modes_and_phase;
 mod setup_and_command;
 
@@ -17,6 +18,8 @@ pub(super) struct MockRtspCallbacks {
     pub(super) captured_audio: Mutex<Option<AudioStreamSetup>>,
     pub(super) infos: Mutex<Vec<String>>,
     pub(super) warns: Mutex<Vec<String>>,
+    pub(super) hold_logs: Mutex<Vec<String>>,
+    pub(super) modes_history: Mutex<Vec<WireModesState>>,
     pub(super) fail_setup: bool,
     pub(super) ev_ac_vo_enabled: bool,
 }
@@ -28,6 +31,8 @@ impl MockRtspCallbacks {
             captured_audio: Mutex::new(None),
             infos: Mutex::new(Vec::new()),
             warns: Mutex::new(Vec::new()),
+            hold_logs: Mutex::new(Vec::new()),
+            modes_history: Mutex::new(Vec::new()),
             fail_setup,
             ev_ac_vo_enabled: false,
         }
@@ -77,7 +82,9 @@ impl RtspCallbacks for MockRtspCallbacks {
     fn on_flush_audio(&self) {}
     fn on_duck_audio(&self, _v: f64, _d: f64) {}
     fn on_unduck_audio(&self, _v: f64, _d: f64) {}
-    fn on_modes_changed(&self, _m: &WireModesState) {}
+    fn on_modes_changed(&self, m: &WireModesState) {
+        self.modes_history.lock().unwrap().push(m.clone());
+    }
     fn on_oem_return_icon(&self, _m: &WireModesState) {}
     fn on_hid_set_input_mode(&self, _uuid: &str, _mode: u8) {}
     fn on_disable_bluetooth(&self, _id: &str) {}
@@ -87,5 +94,8 @@ impl RtspCallbacks for MockRtspCallbacks {
     }
     fn on_log_warn(&self, msg: &str) {
         self.warns.lock().unwrap().push(msg.to_string());
+    }
+    fn on_main_audio_hold(&self, detail: &str) {
+        self.hold_logs.lock().unwrap().push(detail.to_string());
     }
 }

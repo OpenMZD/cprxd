@@ -16,6 +16,7 @@ fn sample_info_config() -> AccessoryInfoConfig {
         pi_uuid: "11111111-2222-4333-8444-555555555555".into(),
         pk_bytes: [0xAB; 32],
         night_mode: true,
+        initial_main_audio: InitialMainAudioPolicy::ControllerAnytime,
         right_hand_drive: false,
         display_width: 800,
         display_height: 480,
@@ -158,4 +159,96 @@ fn info_bplist_respects_display_features_override_and_falls_back_from_zero() {
         disp_default.get("features").and_then(Plist::as_u64),
         Some(10)
     );
+}
+
+fn find_mode_resource(modes: &Plist, resource_id: u64) -> &Plist {
+    modes
+        .get("resources")
+        .and_then(Plist::as_array)
+        .unwrap()
+        .iter()
+        .find(|r| r.get("resourceID").and_then(Plist::as_u64) == Some(resource_id))
+        .expect("resource entry present")
+}
+
+fn find_initial_perm(modes: &Plist, resource_id: u64) -> Option<u64> {
+    modes
+        .get("initialPermanentEntity")
+        .and_then(Plist::as_array)
+        .unwrap()
+        .iter()
+        .find(|r| r.get("resourceID").and_then(Plist::as_u64) == Some(resource_id))
+        .and_then(|r| r.get("permanentEntity"))
+        .and_then(Plist::as_u64)
+}
+
+#[test]
+fn info_bplist_initial_main_audio_policy_withholds_main_audio_without_touching_screen() {
+    let ready_pl = build_info_plist(&sample_info_config());
+    let ready_modes = ready_pl.get("modes").expect("modes present");
+    let ready_audio = find_mode_resource(ready_modes, 2);
+    assert_eq!(
+        ready_audio.get("transferType").and_then(Plist::as_u64),
+        Some(1)
+    );
+    assert_eq!(
+        ready_audio.get("transferPriority").and_then(Plist::as_u64),
+        Some(100)
+    );
+    assert_eq!(
+        ready_audio.get("takeConstraint").and_then(Plist::as_u64),
+        Some(100)
+    );
+    assert_eq!(
+        ready_audio.get("borrowConstraint").and_then(Plist::as_u64),
+        Some(100)
+    );
+    assert_eq!(find_initial_perm(ready_modes, 2), Some(1));
+    assert_eq!(find_initial_perm(ready_modes, 1), Some(1));
+
+    let unready_cfg = AccessoryInfoConfig {
+        initial_main_audio: InitialMainAudioPolicy::AccessoryNever,
+        ..sample_info_config()
+    };
+    let unready_pl = build_info_plist(&unready_cfg);
+    let unready_modes = unready_pl.get("modes").expect("modes present");
+    let unready_audio = find_mode_resource(unready_modes, 2);
+    assert_eq!(
+        unready_audio.get("transferType").and_then(Plist::as_u64),
+        Some(1)
+    );
+    assert_eq!(
+        unready_audio
+            .get("transferPriority")
+            .and_then(Plist::as_u64),
+        Some(500)
+    );
+    assert_eq!(
+        unready_audio.get("takeConstraint").and_then(Plist::as_u64),
+        Some(1000)
+    );
+    assert_eq!(
+        unready_audio
+            .get("borrowConstraint")
+            .and_then(Plist::as_u64),
+        Some(1000)
+    );
+    assert_eq!(find_initial_perm(unready_modes, 2), Some(2));
+
+    // MainScreen must remain untouched while MainAudio is withheld.
+    let screen = find_mode_resource(unready_modes, 1);
+    assert_eq!(screen.get("transferType").and_then(Plist::as_u64), Some(1));
+    assert_eq!(
+        screen.get("transferPriority").and_then(Plist::as_u64),
+        Some(100)
+    );
+    assert_eq!(
+        screen.get("takeConstraint").and_then(Plist::as_u64),
+        Some(100)
+    );
+    assert_eq!(
+        screen.get("borrowConstraint").and_then(Plist::as_u64),
+        Some(100)
+    );
+    assert_eq!(find_initial_perm(unready_modes, 1), Some(1));
 }

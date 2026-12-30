@@ -57,10 +57,11 @@ pub(super) struct RtspConnection {
     pair_setup: PairSetupSession,
     pair_verify: PairVerifySession,
     phase: RtspSessionPhase,
+    info_advertised_audio_unready: bool,
     event_tx: Option<ReverseEventSender>,
     timesync_boost: Option<TimeSyncBoostHandle>,
     device_name: Option<String>,
-    modes: WireModesState,
+    modes: Arc<Mutex<WireModesState>>,
     liveness: Arc<SessionLiveness>,
     wifi_iap2: WifiIap2Channel,
 }
@@ -97,10 +98,11 @@ impl RtspConnection {
             pair_setup: PairSetupSession::new(),
             pair_verify: PairVerifySession::new(),
             phase: RtspSessionPhase::PreAuth,
+            info_advertised_audio_unready: false,
             event_tx: None,
             timesync_boost: None,
             device_name: None,
-            modes: WireModesState::initial(),
+            modes: Arc::new(Mutex::new(WireModesState::initial())),
             liveness: Arc::new(SessionLiveness::new(Instant::now())),
             wifi_iap2: WifiIap2Channel::new(wifi_iap2_ctrl),
         }
@@ -121,10 +123,12 @@ impl RtspConnection {
             cb: self.cb.as_ref(),
             session_ctl: &self.session_ctl,
             wifi_iap2_link: self.wifi_iap2.shared_link(),
+            modes: &self.modes,
             sess_stop: &self.sess_stop,
             pair_setup: &mut self.pair_setup,
             pair_verify: &mut self.pair_verify,
             phase: &mut self.phase,
+            info_advertised_audio_unready: &mut self.info_advertised_audio_unready,
             liveness: &self.liveness,
         }
     }
@@ -225,8 +229,19 @@ impl RtspConnection {
         }
         if self.phase.on_record_ok() {
             let tx = self.event_tx.clone().unwrap_or_default();
+            let (hold_action, initial_modes) = self.session_ctl.on_session_record_live(
+                &self.sess_stop,
+                &self.modes,
+                self.info_advertised_audio_unready,
+            );
             self.cb.on_session_live(self.device_name.clone(), tx);
-            self.cb.on_modes_changed(&self.modes);
+            if let Some(action) = hold_action {
+                self.cb.on_main_audio_hold(&format!(
+                    "trigger=session_live action={}",
+                    action.as_str()
+                ));
+            }
+            self.cb.on_modes_changed(&initial_modes);
         }
         DispatchAction::Continue
     }
@@ -236,7 +251,9 @@ impl RtspConnection {
             return action;
         }
         let mut ctx = CommandContext {
-            modes: &mut self.modes,
+            modes: &self.modes,
+            session_ctl: &self.session_ctl,
+            sess_stop: &self.sess_stop,
             event_tx: &self.event_tx,
             timesync_boost: self.timesync_boost.as_ref(),
             wifi_iap2: &mut self.wifi_iap2,

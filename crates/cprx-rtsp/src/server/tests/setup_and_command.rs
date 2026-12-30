@@ -10,7 +10,7 @@ use crate::bplist::{self, Plist};
 use crate::rtsp_wire::{RtspRequest, SessionLiveness, SessionStopSignal};
 use crate::timesync::TimeSyncBoostHandle;
 use std::net::{IpAddr, Ipv4Addr};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 #[test]
@@ -201,7 +201,9 @@ fn handle_setup_logs_audio_failure_and_unknown_stream_type_via_warn_callback() {
 fn handle_command_and_speech_setup_drive_timesync_boost_and_speech_state() {
     let cb: Arc<dyn RtspCallbacks> = Arc::new(MockRtspCallbacks::new(false));
     let boost = TimeSyncBoostHandle::new();
-    let mut modes = WireModesState::initial();
+    let modes = Arc::new(Mutex::new(WireModesState::initial()));
+    let ctl = ActiveSessionControl::new();
+    let stop = Arc::new(SessionStopSignal::new());
     let event_tx = None;
     let mut wifi_iap2 = WifiIap2Channel::new(None);
 
@@ -227,7 +229,9 @@ fn handle_command_and_speech_setup_drive_timesync_boost_and_speech_state() {
         body: bplist::encode(&siri_on).unwrap(),
     };
     let mut cmd_ctx = CommandContext {
-        modes: &mut modes,
+        modes: &modes,
+        session_ctl: &ctl,
+        sess_stop: &stop,
         event_tx: &event_tx,
         timesync_boost: Some(&boost),
         wifi_iap2: &mut wifi_iap2,
@@ -307,11 +311,15 @@ fn handle_command_and_speech_setup_drive_timesync_boost_and_speech_state() {
 fn handle_command_screen_resource_drives_timesync_screen_active_without_clobbering_app_states() {
     let cb: Arc<dyn RtspCallbacks> = Arc::new(MockRtspCallbacks::new(false));
     let boost = TimeSyncBoostHandle::new();
-    let mut modes = WireModesState::initial();
+    let modes = Arc::new(Mutex::new(WireModesState::initial()));
+    let ctl = ActiveSessionControl::new();
+    let stop = Arc::new(SessionStopSignal::new());
     let event_tx = None;
     let mut wifi_iap2 = WifiIap2Channel::new(None);
     let mut cmd_ctx = CommandContext {
-        modes: &mut modes,
+        modes: &modes,
+        session_ctl: &ctl,
+        sess_stop: &stop,
         event_tx: &event_tx,
         timesync_boost: Some(&boost),
         wifi_iap2: &mut wifi_iap2,

@@ -53,8 +53,21 @@ impl SimState {
             | ContinuityCommand::SetNavGain { .. }
             | ContinuityCommand::SetNavSplit { .. } => {}
             ContinuityCommand::SetAudioOutputReady { ready } => {
+                let changed = self.audio_output_ready != ready;
                 self.audio_output_ready = ready;
                 cprx_life!("AUDIO_OUTPUT_READY", "sim=true ready={ready}");
+                if changed
+                    && !ready
+                    && self.is_connected()
+                    && (self.modes.main_audio.main_audio_owner != Entity::Accessory
+                        || self.modes.main_audio.main_audio_permanent_owner != Entity::Accessory
+                        || self.modes.main_audio.main_audio_borrowed)
+                {
+                    self.modes.main_audio.main_audio_owner = Entity::Accessory;
+                    self.modes.main_audio.main_audio_permanent_owner = Entity::Accessory;
+                    self.modes.main_audio.main_audio_borrowed = false;
+                    self.emit_modes(server);
+                }
             }
             ContinuityCommand::SendLocation { nmea_sentences, .. } => {
                 self.handle_ipc_location(&nmea_sentences, Instant::now());

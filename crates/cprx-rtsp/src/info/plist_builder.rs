@@ -5,7 +5,7 @@ use super::{
     AccessoryInfoConfig, DISPLAY_FEATURES_DEFAULT, FMT_AAC_LC_44100_STEREO,
     FMT_AAC_LC_48000_STEREO, FMT_OPUS_16000_MONO, FMT_OPUS_24000_MONO, FMT_OPUS_48000_MONO,
     FMT_PCM_8000_MONO, FMT_PCM_16000_MONO, FMT_PCM_24000_MONO, FMT_PCM_32000_MONO,
-    FMT_PCM_44100_STEREO, FMT_PCM_48000_STEREO,
+    FMT_PCM_44100_STEREO, FMT_PCM_48000_STEREO, InitialMainAudioPolicy,
 };
 use crate::bplist::Plist;
 use cprx_hid::descriptors::{
@@ -134,7 +134,11 @@ fn build_hid_devices(cfg: &AccessoryInfoConfig, disp_w: u16, disp_h: u16) -> Vec
     ]
 }
 
-fn build_initial_modes() -> Plist {
+fn build_initial_modes(main_audio_policy: InitialMainAudioPolicy) -> Plist {
+    let (audio_prio, audio_take_c, audio_borrow_c, audio_perm_ent) = match main_audio_policy {
+        InitialMainAudioPolicy::AccessoryNever => (500u64, 1000u64, 1000u64, 2u64),
+        InitialMainAudioPolicy::ControllerAnytime => (100u64, 100u64, 100u64, 1u64),
+    };
     Plist::dict(vec![
         (
             "appStates",
@@ -164,11 +168,11 @@ fn build_initial_modes() -> Plist {
                     ("borrowConstraint", Plist::UInt(100)), // Anytime
                 ]),
                 Plist::dict(vec![
-                    ("resourceID", Plist::UInt(2)),         // MainAudio
-                    ("transferType", Plist::UInt(1)),       // Take
-                    ("transferPriority", Plist::UInt(100)), // NiceToHave
-                    ("takeConstraint", Plist::UInt(100)),   // Anytime
-                    ("borrowConstraint", Plist::UInt(100)), // Anytime
+                    ("resourceID", Plist::UInt(2)),                    // MainAudio
+                    ("transferType", Plist::UInt(1)),                  // Take
+                    ("transferPriority", Plist::UInt(audio_prio)), // NiceToHave or UserInitiated
+                    ("takeConstraint", Plist::UInt(audio_take_c)), // Anytime or Never
+                    ("borrowConstraint", Plist::UInt(audio_borrow_c)), // Anytime or Never
                 ]),
             ]),
         ),
@@ -178,7 +182,7 @@ fn build_initial_modes() -> Plist {
             Plist::Array(vec![
                 Plist::dict(vec![
                     ("resourceID", Plist::UInt(2)),
-                    ("permanentEntity", Plist::UInt(1)), // Controller
+                    ("permanentEntity", Plist::UInt(audio_perm_ent)), // Controller or Accessory
                 ]),
                 Plist::dict(vec![
                     ("resourceID", Plist::UInt(1)),
@@ -297,7 +301,7 @@ pub fn build_info_plist(cfg: &AccessoryInfoConfig) -> Plist {
         ("audioFormats", Plist::Array(audio_formats)),
         ("audioLatencies", Plist::Array(audio_latencies)),
         ("hidDevices", Plist::Array(hid_devices)),
-        ("modes", build_initial_modes()),
+        ("modes", build_initial_modes(cfg.initial_main_audio)),
     ];
 
     if !oem_icons_arr.is_empty() {

@@ -230,16 +230,32 @@ impl SharedRuntimeState {
     }
 
     /// Updates `audio_output_ready` from `ContinuityCommand::SetAudioOutputReady`.
-    /// Immediately releases any deferred `ctrl_invite` / mDNS discovery when transitioning to ready.
+    /// Invalidates cached `/info`, atomically syncs live-session `MainAudio` withholding
+    /// (`Take Never/Never` on `false`, `Untake Anytime/Anytime` on `true`), and releases any
+    /// deferred `ctrl_invite` / mDNS discovery when transitioning to ready.
     pub fn set_audio_output_ready(&self, ready: bool) {
-        let tr = self.policy.set_audio_output_ready(ready);
+        let (tr, sync) = self
+            .policy
+            .set_audio_output_ready_with(ready, |r| self.session_ctl.sync_audio_output_ready(r));
         if tr.audio_ready_changed {
+            self.info.invalidate_cache();
             cprx_life!(
                 "AUDIO_OUTPUT_READY",
                 "ready={} bt_call_active={}",
                 tr.audio_ready,
                 tr.bt_call_active
             );
+        }
+        if sync.wire_action != cprx_rtsp::server::AudioReadyWireAction::None {
+            cprx_life!(
+                "MAIN_AUDIO_HOLD",
+                "trigger=audio_output_ready ready={} action={}",
+                tr.audio_ready,
+                sync.wire_action.as_str()
+            );
+        }
+        if let Some(ref modes) = sync.updated_modes {
+            super::rtsp_callbacks::notify_modes_changed(self, modes, "host");
         }
         self.handle_call_hijack_transition(tr, "audio_output_ready");
     }

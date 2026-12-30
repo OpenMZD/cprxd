@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Unit and integration test harness for `cprxd --sim`.
 
+mod audio_unready;
 mod dsl_and_unit;
 mod lifecycle;
 mod location_and_regressions;

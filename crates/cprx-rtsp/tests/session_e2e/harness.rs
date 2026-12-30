@@ -9,7 +9,7 @@ use cprx_hap::tlv8;
 use cprx_iap2::control::{Iap2Event, Iap2SessionConfig};
 use cprx_rtsp::bplist::{self, Plist};
 use cprx_rtsp::events::ReverseEventSender;
-use cprx_rtsp::info::{AccessoryInfoConfig, DISPLAY_FEATURES_DEFAULT};
+use cprx_rtsp::info::{AccessoryInfoConfig, DISPLAY_FEATURES_DEFAULT, InitialMainAudioPolicy};
 use cprx_rtsp::rtsp_wire::{RtspConn, RtspResponse, encode_rtsp_request};
 use cprx_rtsp::server::{
     AudioStreamPorts, AudioStreamSetup, RtspCallbacks, ScreenStreamSetup, WireModesState,
@@ -79,6 +79,7 @@ impl RtspCallbacks for MockCallbacks {
             pi_uuid: self.pi_uuid.clone(),
             pk_bytes: self.pk_bytes,
             night_mode: false,
+            initial_main_audio: InitialMainAudioPolicy::ControllerAnytime,
             right_hand_drive: false,
             display_width: 800,
             display_height: 480,

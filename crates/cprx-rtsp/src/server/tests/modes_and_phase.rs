@@ -97,7 +97,8 @@ fn send_wifi_iap2_csm_enforces_unacked_window_without_tx_seq_gaps() {
     let stop = Arc::new(SessionStopSignal::new());
     let liveness = Arc::new(SessionLiveness::new(Instant::now()));
     let tx = ReverseEventSender::new();
-    ctl.install(stop, liveness, Arc::clone(&link_arc));
+    let modes = Arc::new(Mutex::new(WireModesState::initial()));
+    ctl.install(stop, liveness, Arc::clone(&link_arc), modes);
     ctl.set_event_tx(tx);
 
     let csm =

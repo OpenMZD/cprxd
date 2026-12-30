@@ -36,6 +36,26 @@ pub struct OemIconInfo {
     pub png_bytes: Vec<u8>,
 }
 
+/// Initial `MainAudio` (`resourceID = 2`) ownership policy advertised in `GET /info` `modes`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum InitialMainAudioPolicy {
+    /// Host audio sink is ready: advertise Controller ownership with `Anytime` (`100`) constraints.
+    #[default]
+    ControllerAnytime,
+    /// Host audio sink is unready: advertise Accessory ownership with `Never` (`1000`) constraints.
+    AccessoryNever,
+}
+
+impl InitialMainAudioPolicy {
+    pub const fn from_audio_output_ready(audio_output_ready: bool) -> Self {
+        if audio_output_ready {
+            Self::ControllerAnytime
+        } else {
+            Self::AccessoryNever
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct AccessoryInfoConfig {
     pub device_id_mac: String,
@@ -49,6 +69,8 @@ pub struct AccessoryInfoConfig {
     pub pi_uuid: String,
     pub pk_bytes: [u8; 32],
     pub night_mode: bool,
+    /// Initial `MainAudio` (`resourceID = 2`) ownership and constraints advertised in `GET /info`.
+    pub initial_main_audio: InitialMainAudioPolicy,
     pub right_hand_drive: bool,
     pub display_width: u16,
     pub display_height: u16,

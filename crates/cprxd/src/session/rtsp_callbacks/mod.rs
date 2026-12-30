@@ -3,18 +3,16 @@
 
 mod iap2;
 mod media;
+mod modes;
 
 #[cfg(any(feature = "sim", test))]
 pub(crate) use iap2::map_iap2_maneuver;
 #[cfg(test)]
 pub(super) use iap2::map_iap2_route_state;
+pub(super) use modes::{notify_modes_changed, snapshot_from_wire_modes};
 
 use super::SharedRuntimeState;
-use super::telemetry::format_wire_modes_summary;
-use crate::ipc::{
-    ContinuityEvent, Entity, HidInputMode, MainAudioModeSnapshot, ModeStateSnapshot,
-    NmeaSentenceMask, ScreenModeSnapshot, SpeechMode, SpeechState,
-};
+use crate::ipc::{ContinuityEvent, HidInputMode, NmeaSentenceMask};
 use crate::log;
 use crate::{cprx_err, cprx_info, cprx_life};
 use cprx_iap2::control::{Iap2Event, Iap2SessionConfig};
@@ -30,61 +28,6 @@ use std::net::IpAddr;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
-
-pub(super) fn snapshot_from_wire_modes(
-    m: &WireModesState,
-    screen_accessory_override: bool,
-) -> ModeStateSnapshot {
-    let map_e = |v: u8| {
-        if v == 1 {
-            Entity::Controller
-        } else {
-            Entity::Accessory
-        }
-    };
-    let map_opt_e = |v: u8| match v {
-        1 => Some(Entity::Controller),
-        2 => Some(Entity::Accessory),
-        _ => None,
-    };
-    let speech = match (map_opt_e(m.speech_entity), m.speech_mode) {
-        (Some(entity), 1) => Some(SpeechState {
-            entity,
-            mode: SpeechMode::Speaking,
-        }),
-        (Some(entity), 2) => Some(SpeechState {
-            entity,
-            mode: SpeechMode::Recognizing,
-        }),
-        _ => None,
-    };
-    let screen = if screen_accessory_override {
-        ScreenModeSnapshot {
-            screen_owner: Entity::Accessory,
-            screen_permanent_owner: Entity::Accessory,
-            screen_borrowed: false,
-        }
-    } else {
-        ScreenModeSnapshot {
-            screen_owner: map_e(m.screen_entity),
-            screen_permanent_owner: map_e(m.screen_permanent),
-            screen_borrowed: m.screen_entity != m.screen_permanent,
-        }
-    };
-    ModeStateSnapshot {
-        carplay_connected: true,
-        screen,
-        main_audio: MainAudioModeSnapshot {
-            main_audio_owner: map_e(m.main_audio_entity),
-            main_audio_permanent_owner: map_e(m.main_audio_permanent),
-            main_audio_borrowed: m.main_audio_entity != m.main_audio_permanent,
-        },
-        turn_by_turn: map_opt_e(m.turn_by_turn_entity),
-        phone_call: map_opt_e(m.phone_call_entity),
-        speech,
-        reverse_active: false,
-    }
-}
 
 /// Bridges `cprx-rtsp` server callbacks into `SharedRuntimeState`.
 pub struct DaemonRtspCallbacks {
@@ -400,19 +343,7 @@ impl RtspCallbacks for DaemonRtspCallbacks {
     }
 
     fn on_modes_changed(&self, m: &WireModesState) {
-        if self.state.record_modes_transition(m) {
-            cprx_life!("MODES_CHANGED", "dir=ios {}", format_wire_modes_summary(m));
-        }
-        // Preempt AltAudioState and purge buffered Media whenever Siri speech or PhoneCall mode
-        // is active (§11.2) so stale music cannot bleed onto the louder Voice/Call channel.
-        let siri_or_call = m.speech_entity != 0 || m.phone_call_entity != 0;
-        if let Some(mixer) = self.state.audio_mixer() {
-            mixer.set_modes_preemption(siri_or_call);
-        }
-        let snapshot = snapshot_from_wire_modes(m, false);
-        self.state
-            .continuity_out
-            .push(ContinuityEvent::ModesChanged { snapshot });
+        notify_modes_changed(&self.state, m, "ios");
     }
 
     fn on_oem_return_icon(&self, m: &WireModesState) {
@@ -491,5 +422,9 @@ impl RtspCallbacks for DaemonRtspCallbacks {
 
     fn on_event_telemetry(&self, kind: EventTelemetryKind, detail: &str) {
         cprx_life!(kind.as_tag(), "{detail}");
+    }
+
+    fn on_main_audio_hold(&self, detail: &str) {
+        cprx_life!("MAIN_AUDIO_HOLD", "{detail}");
     }
 }

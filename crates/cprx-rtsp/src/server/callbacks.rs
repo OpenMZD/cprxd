@@ -126,4 +126,6 @@ pub trait RtspCallbacks: Send + Sync + 'static {
     }
     /// Always-on Reverse Event TCP and TimeSync structured telemetry.
     fn on_event_telemetry(&self, _kind: EventTelemetryKind, _detail: &str) {}
+    /// Always-on `MainAudio` withholding lifecycle telemetry (visible even when `CPRX_VERBOSE=0`).
+    fn on_main_audio_hold(&self, _detail: &str) {}
 }

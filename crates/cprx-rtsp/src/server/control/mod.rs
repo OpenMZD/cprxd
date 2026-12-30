@@ -1,6 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Thread-safe active RTSP session control handle (`ActiveSessionControl`).
 
+mod audio_hold;
+
+pub(super) use audio_hold::InboundMainAudioAction;
+pub use audio_hold::{AudioOutputReadyTransition, AudioReadyWireAction, HostChangeModesOutcome};
+
+use super::modes::{MainAudioHoldGuard, WireModesState};
 use crate::events::ReverseEventSender;
 use crate::rtsp_wire::{SessionLiveness, SessionLivenessSnapshot, SessionStopSignal, StopReason};
 use crate::timesync::TimeSyncBoostHandle;
@@ -11,15 +17,32 @@ use std::time::{Duration, Instant};
 /// Active session handle for external commands (Continuity `DisconnectSession`, `SendLocation`, etc.).
 #[derive(Clone, Default)]
 pub struct ActiveSessionControl {
-    inner: Arc<Mutex<Option<ActiveSessionInner>>>,
+    pub(super) inner: Arc<Mutex<ActiveSessionControlState>>,
 }
 
-struct ActiveSessionInner {
-    stop: Arc<SessionStopSignal>,
-    liveness: Arc<SessionLiveness>,
-    event_tx: Option<ReverseEventSender>,
-    timesync_boost: Option<TimeSyncBoostHandle>,
-    wifi_iap2_link: Arc<Mutex<Option<Iap2Link>>>,
+pub(super) struct ActiveSessionControlState {
+    pub(super) audio_output_ready: bool,
+    pub(super) active: Option<ActiveSessionInner>,
+}
+
+impl Default for ActiveSessionControlState {
+    fn default() -> Self {
+        Self {
+            audio_output_ready: true,
+            active: None,
+        }
+    }
+}
+
+pub(super) struct ActiveSessionInner {
+    pub(super) stop: Arc<SessionStopSignal>,
+    pub(super) liveness: Arc<SessionLiveness>,
+    pub(super) live: bool,
+    pub(super) event_tx: Option<ReverseEventSender>,
+    pub(super) timesync_boost: Option<TimeSyncBoostHandle>,
+    pub(super) wifi_iap2_link: Arc<Mutex<Option<Iap2Link>>>,
+    pub(super) modes: Arc<Mutex<WireModesState>>,
+    pub(super) main_audio_hold: MainAudioHoldGuard,
 }
 
 impl ActiveSessionControl {
@@ -30,8 +53,15 @@ impl ActiveSessionControl {
     pub fn is_active(&self) -> bool {
         self.inner
             .lock()
-            .map(|g| g.as_ref().is_some_and(|a| !a.stop.is_stopped()))
+            .map(|g| g.active.as_ref().is_some_and(|a| !a.stop.is_stopped()))
             .unwrap_or(false)
+    }
+
+    pub fn is_audio_output_ready(&self) -> bool {
+        self.inner
+            .lock()
+            .map(|g| g.audio_output_ready)
+            .unwrap_or(true)
     }
 
     pub fn disconnect_active(&self) {
@@ -44,9 +74,9 @@ impl ActiveSessionControl {
 
     fn disconnect_with_reason(&self, reason: StopReason) {
         if let Ok(mut guard) = self.inner.lock()
-            && let Some(ref mut active) = *guard
+            && let Some(ref mut active) = guard.active
         {
-            // Keep `inner` populated until the session thread wins `clear_if_same(&sess_stop)`
+            // Keep `active` populated until the session thread wins `clear_if_same(&sess_stop)`
             // so `RtspConnection` executes full screen/audio/session teardown cleanly.
             active.stop.trigger(reason);
             if let Some(tx) = active.event_tx.take() {
@@ -61,7 +91,7 @@ impl ActiveSessionControl {
     /// Records Screen TCP video/keepalive activity on the currently active session's liveness tracker.
     pub fn record_screen_activity(&self) {
         if let Ok(guard) = self.inner.lock()
-            && let Some(ref active) = *guard
+            && let Some(ref active) = guard.active
         {
             active.liveness.record_screen(Instant::now());
         }
@@ -69,16 +99,18 @@ impl ActiveSessionControl {
 
     /// Returns a snapshot of the currently active session's multi-channel liveness counters.
     pub fn liveness_snapshot(&self) -> Option<SessionLivenessSnapshot> {
-        self.inner
-            .lock()
-            .ok()
-            .and_then(|g| g.as_ref().map(|a| a.liveness.snapshot(Instant::now())))
+        self.inner.lock().ok().and_then(|g| {
+            g.active
+                .as_ref()
+                .map(|a| a.liveness.snapshot(Instant::now()))
+        })
     }
 
     /// Drains the current session's TimeSync RTT window as `(avg_us, max_us)` for `SCREEN_CADENCE`.
     pub fn take_timesync_rtt_window(&self) -> Option<(u32, u32)> {
         self.inner.lock().ok().and_then(|g| {
-            g.as_ref()
+            g.active
+                .as_ref()
                 .and_then(|a| a.liveness.take_timesync_rtt_window())
         })
     }
@@ -87,7 +119,7 @@ impl ActiveSessionControl {
         self.inner
             .lock()
             .ok()
-            .and_then(|g| g.as_ref().and_then(|a| a.event_tx.clone()))
+            .and_then(|g| g.active.as_ref().and_then(|a| a.event_tx.clone()))
     }
 
     /// Returns both the active `ReverseEventSender` and optional `TimeSyncBoostHandle` under one
@@ -96,7 +128,8 @@ impl ActiveSessionControl {
         &self,
     ) -> Option<(ReverseEventSender, Option<TimeSyncBoostHandle>)> {
         self.inner.lock().ok().and_then(|g| {
-            g.as_ref()
+            g.active
+                .as_ref()
                 .and_then(|a| a.event_tx.clone().map(|tx| (tx, a.timesync_boost.clone())))
         })
     }
@@ -106,7 +139,7 @@ impl ActiveSessionControl {
         let Ok(guard) = self.inner.lock() else {
             return;
         };
-        let Some(ref active) = *guard else {
+        let Some(ref active) = guard.active else {
             return;
         };
         let Some(ref tx) = active.event_tx else {
@@ -133,7 +166,7 @@ impl ActiveSessionControl {
             let Ok(guard) = self.inner.lock() else {
                 return Err("session_lock_poisoned");
             };
-            let Some(ref active) = *guard else {
+            let Some(ref active) = guard.active else {
                 return Err("no_active_session");
             };
             if active.stop.is_stopped() {
@@ -175,9 +208,10 @@ impl ActiveSessionControl {
         stop: Arc<SessionStopSignal>,
         liveness: Arc<SessionLiveness>,
         wifi_iap2_link: Arc<Mutex<Option<Iap2Link>>>,
+        modes: Arc<Mutex<WireModesState>>,
     ) -> bool {
         if let Ok(mut guard) = self.inner.lock() {
-            let replaced = if let Some(prev) = guard.take() {
+            let replaced = if let Some(prev) = guard.active.take() {
                 prev.stop.trigger(StopReason::SessionReplaced);
                 if let Some(tx) = prev.event_tx {
                     tx.close();
@@ -189,12 +223,15 @@ impl ActiveSessionControl {
             } else {
                 false
             };
-            *guard = Some(ActiveSessionInner {
+            guard.active = Some(ActiveSessionInner {
                 stop,
                 liveness,
+                live: false,
                 event_tx: None,
                 timesync_boost: None,
                 wifi_iap2_link,
+                modes,
+                main_audio_hold: MainAudioHoldGuard::default(),
             });
             return replaced;
         }
@@ -203,7 +240,7 @@ impl ActiveSessionControl {
 
     pub(super) fn set_event_tx(&self, tx: ReverseEventSender) {
         if let Ok(mut guard) = self.inner.lock()
-            && let Some(ref mut active) = *guard
+            && let Some(ref mut active) = guard.active
         {
             active.event_tx = Some(tx);
         }
@@ -211,7 +248,7 @@ impl ActiveSessionControl {
 
     pub(super) fn set_timesync_boost(&self, boost: TimeSyncBoostHandle) {
         if let Ok(mut guard) = self.inner.lock()
-            && let Some(ref mut active) = *guard
+            && let Some(ref mut active) = guard.active
         {
             active.timesync_boost = Some(boost);
         }
@@ -220,7 +257,7 @@ impl ActiveSessionControl {
     /// Triggers a bounded TimeSync radio keep-awake boost on the active session.
     pub fn boost_timesync(&self, dur: Duration) {
         if let Ok(guard) = self.inner.lock()
-            && let Some(ref active) = *guard
+            && let Some(ref active) = guard.active
             && let Some(ref boost) = active.timesync_boost
         {
             boost.boost_for(dur);
@@ -230,7 +267,7 @@ impl ActiveSessionControl {
     /// Updates the active-screen keep-awake flag on the active session's TimeSync loop.
     pub fn set_timesync_screen_active(&self, active_screen: bool) {
         if let Ok(guard) = self.inner.lock()
-            && let Some(ref active) = *guard
+            && let Some(ref active) = guard.active
             && let Some(ref boost) = active.timesync_boost
         {
             boost.set_screen_active(active_screen);
@@ -240,7 +277,7 @@ impl ActiveSessionControl {
     /// Updates the duplex speech keep-awake flag on the active session's TimeSync loop.
     pub fn set_timesync_speech_active(&self, active_speech: bool) {
         if let Ok(guard) = self.inner.lock()
-            && let Some(ref active) = *guard
+            && let Some(ref active) = guard.active
             && let Some(ref boost) = active.timesync_boost
         {
             boost.set_speech_active(active_speech);
@@ -249,9 +286,12 @@ impl ActiveSessionControl {
 
     pub(super) fn clear_if_same(&self, stop: &Arc<SessionStopSignal>) -> bool {
         if let Ok(mut guard) = self.inner.lock()
-            && guard.as_ref().is_some_and(|a| Arc::ptr_eq(&a.stop, stop))
+            && guard
+                .active
+                .as_ref()
+                .is_some_and(|a| Arc::ptr_eq(&a.stop, stop))
         {
-            if let Some(prev) = guard.take()
+            if let Some(prev) = guard.active.take()
                 && let Some(boost) = prev.timesync_boost
             {
                 boost.clear();

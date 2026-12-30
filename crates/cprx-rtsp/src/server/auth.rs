@@ -5,6 +5,7 @@
 use super::callbacks::RtspCallbacks;
 use super::connection::DispatchAction;
 use super::control::ActiveSessionControl;
+use super::modes::WireModesState;
 use super::phase::RtspSessionPhase;
 use crate::bplist::{self, Plist};
 use crate::info::encode_airplay_txt_record;
@@ -30,10 +31,12 @@ pub(super) struct AuthContext<'a> {
     pub(super) cb: &'a dyn RtspCallbacks,
     pub(super) session_ctl: &'a ActiveSessionControl,
     pub(super) wifi_iap2_link: &'a Arc<Mutex<Option<Iap2Link>>>,
+    pub(super) modes: &'a Arc<Mutex<WireModesState>>,
     pub(super) sess_stop: &'a Arc<SessionStopSignal>,
     pub(super) pair_setup: &'a mut PairSetupSession,
     pub(super) pair_verify: &'a mut PairVerifySession,
     pub(super) phase: &'a mut RtspSessionPhase,
+    pub(super) info_advertised_audio_unready: &'a mut bool,
     pub(super) liveness: &'a Arc<SessionLiveness>,
 }
 
@@ -161,6 +164,7 @@ pub(super) fn handle_pair_verify(
             Arc::clone(ctx.sess_stop),
             Arc::clone(ctx.liveness),
             Arc::clone(ctx.wifi_iap2_link),
+            Arc::clone(ctx.modes),
         );
         if replaced {
             ctx.cb.on_teardown_screen();
@@ -222,7 +226,15 @@ pub(super) fn handle_info(
             RtspResponse::encode_ok_slice(cseq, Some("application/x-apple-binary-plist"), &body);
         (len, bytes)
     } else {
+        // Sample strictly before (and after) encoding `/info` so a concurrent
+        // `SetAudioOutputReady(true)` cannot race past an `AccessoryNever` response
+        // and leave the peer stranded in `Never/Never` at `RECORD`.
+        let pre_unready = !ctx.session_ctl.is_audio_output_ready();
         let body = ctx.cb.info_bplist_bytes();
+        let post_unready = !ctx.session_ctl.is_audio_output_ready();
+        if pre_unready || post_unready {
+            *ctx.info_advertised_audio_unready = true;
+        }
         let len = body.len();
         let bytes =
             RtspResponse::encode_ok_slice(cseq, Some("application/x-apple-binary-plist"), &body);

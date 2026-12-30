@@ -12,8 +12,6 @@ use crate::ipc::{
 use crate::{cprx_err, cprx_info, cprx_life};
 use cprx_hap::store::is_read_only_fs_error;
 use cprx_iap2::bt_cache::normalize_mac;
-use cprx_rtsp::events::EventPriority;
-use cprx_rtsp::server::build_change_modes_plist;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
@@ -69,18 +67,9 @@ pub(super) fn apply_host_screen_timesync_update(
 }
 
 fn handle_change_modes(state: &SharedRuntimeState, request: ModeChangeRequest) {
-    let Some((tx, boost)) = state.session_ctl.hid_dispatch_handles() else {
-        cprx_life!("CHANGE_MODES_IGNORED", "reason=no_active_session");
-        return;
-    };
     let summary = format_mode_change_request_summary(&request);
     let screen = request.screen.map(map_resource_transfer);
     let screen_tt = screen.map(|(tt, _, _)| tt);
-    if matches!(screen_tt, Some(1 | 3)) {
-        // Host taking or borrowing MainScreen (e.g. Home/Settings or Reverse camera)
-        // -> expect clean Screen TCP EOF right alongside RTSP TEARDOWN streams:[110].
-        state.mark_screen_expect_teardown();
-    }
     let audio = request.main_audio.map(map_resource_transfer);
     let tbt = request.turn_by_turn.map(map_optional_entity);
     let call = request.phone_call.map(map_optional_entity);
@@ -94,15 +83,36 @@ fn handle_change_modes(state: &SharedRuntimeState, request: ModeChangeRequest) {
             },
         ),
     });
-    let pl = build_change_modes_plist(screen, audio, tbt, call, speech);
-    cprx_life!("CHANGE_MODES_TX", "dir=host {summary}");
-    if tx.send_command("changeModes", pl, EventPriority::Control) {
-        if let Some(ref b) = boost {
+    let outcome = state
+        .session_ctl
+        .send_host_change_modes(screen, audio, tbt, call, speech);
+    if !outcome.has_session {
+        cprx_life!("CHANGE_MODES_IGNORED", "reason=no_active_session");
+        return;
+    }
+    if matches!(screen_tt, Some(1 | 3)) {
+        // Host taking or borrowing MainScreen (e.g. Home/Settings or Reverse camera)
+        // -> expect clean Screen TCP EOF right alongside RTSP TEARDOWN streams:[110].
+        state.mark_screen_expect_teardown();
+    }
+    if outcome.main_audio_clamped {
+        cprx_life!(
+            "CHANGE_MODES_TX",
+            "dir=host {summary} main_audio_clamped=accessory_never"
+        );
+    } else {
+        cprx_life!("CHANGE_MODES_TX", "dir=host {summary}");
+    }
+    if outcome.sent {
+        if let Some(ref b) = outcome.timesync_boost {
             apply_host_screen_timesync_update(
                 screen_tt,
                 b,
                 state.cfg.timesync_cfg.boost_duration(),
             );
+        }
+        if let Some(ref modes) = outcome.updated_modes {
+            super::rtsp_callbacks::notify_modes_changed(state, modes, "host");
         }
     } else {
         cprx_err!("CHANGE_MODES_DROP: reverse event channel closed {summary}");

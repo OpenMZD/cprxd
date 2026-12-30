@@ -16,9 +16,15 @@ mod tests;
 use std::time::Duration;
 
 pub use callbacks::{AudioStreamPorts, AudioStreamSetup, RtspCallbacks, ScreenStreamSetup};
-pub use control::ActiveSessionControl;
+pub use control::{
+    ActiveSessionControl, AudioOutputReadyTransition, AudioReadyWireAction, HostChangeModesOutcome,
+};
 pub use listener::spawn_rtsp_server;
-pub use modes::{WireModesState, build_change_modes_plist};
+pub use modes::{
+    MAIN_AUDIO_RETAKE_COOLDOWN, MAIN_AUDIO_RETAKE_MAX_ATTEMPTS, MAIN_AUDIO_TAKE_NEVER,
+    MAIN_AUDIO_UNTAKE_ANYTIME, WireModesState, build_change_modes_plist,
+    build_main_audio_take_never_plist, build_main_audio_untake_anytime_plist,
+};
 pub use phase::RtspSessionPhase;
 
 pub const RTSP_LIVE_IDLE_LIMIT: Duration = Duration::from_secs(30);

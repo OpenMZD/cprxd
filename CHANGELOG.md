@@ -2,6 +2,17 @@
 
 All notable changes to `cprxd` are documented in this file.
 
+## [0.4.8] - 2026-12-30
+
+### Added
+- **CarPlay `MainAudio` withholding driven by `SetAudioOutputReady` (`cprx-rtsp`, `cprxd`, `docs/IPC_V1.md`):** Withhold CarPlay `MainAudio` cleanly whenever `audio_output_ready == false` (`--start-audio-output-unready` or `ContinuityCommand::SetAudioOutputReady { ready: false }`) without disrupting screen projection or rejecting `SETUP` audio streams:
+  - `GET /info` (`InitialMainAudioPolicy::AccessoryNever`) advertises `MainAudio` (`resourceID=2`) with Accessory `Take`, `transferPriority=500` (`UserInitiated`), `takeConstraint=1000` (`Never`), `borrowConstraint=1000` (`Never`), and `initialPermanentEntity=2` (Accessory) while leaving `MainScreen` untouched, backed by an atomic `/info` cache snapshot (`AccessoryInfoState`) invalidated on `audio_output_ready` transitions.
+  - Serialized `ActiveSessionControl` mode coordination proactively sends reverse `POST /command changeModes` (`MainAudio Take Never/Never`) on `RECORD` (`SESSION_CONNECTED`) when unready, proactively emits `Untake(Anytime/Anytime)` at `RECORD` if `GET /info` advertised `AccessoryNever` before `audio_output_ready` flipped `true`, emits `Untake(Anytime/Anytime)` on mid-session `false -> true` without hijacking idle audio, and emits `Take(Never/Never)` plus local Accessory (`2/2`) mode updates (gated strictly on successful Reverse Event queueing) on `true -> false`.
+  - Inbound `changeModes` requesting `MainAudio` stays held at Accessory (`2/2`, `status=0`) while applying other resources, inbound `modesChanged` asserting Controller `MainAudio` entity or `permanentEntity` triggers a bounded per-episode reactive `Take(Never)` guard (max `3` attempts, `>= 250 ms` cooldown, reset on ready toggle or new session), host `ContinuityCommand::ChangeModes` touching `main_audio` clamps to Accessory `Never/Never` while unready, and simulator (`--sim`) mode semantics stay in sync.
+
+### Changed
+- **Pinned sidecar service hook (`scripts/cprxd-hook.env`):** Updated the immutable service-hook commit pin (`1a8f5c2b059be2b67a460bc9fed448fa71b2c4e9984c59d7afc6e7d43aaf3483`) with verified SHA-256 digest (`1fd2dc32d064b31fc7adeffb442e87f337abcea285fd6a410853737548703b82`) for reproducible ARMv7 layer builds.
+
 ## [0.4.7] - 2026-12-30
 
 ### Changed

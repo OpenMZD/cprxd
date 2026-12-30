@@ -2,6 +2,18 @@
 
 All notable changes to `cprxd` are documented in this file.
 
+## [0.4.6] - 2026-12-30
+
+### Changed
+- **Decoupled macOS host simulator release publication (`.github/workflows/release.yml`, `README.md`, `docs/IPC_V1.md`):** Decoupled core ARMv7 and Linux x86_64 release publication (`SHA256SUMS`) from GitHub hosted `macos-latest` runner availability while keeping `build-sim-macos` fail-loud in parallel and attaching `cprxd-sim-macos-arm64` + `cprxd-sim-macos-arm64.sha256` fail-closed via `attach-sim-macos`.
+- **Specification, CLI & clean-room documentation refresh (`README.md`, `AGENTS.md`, `docs/IPC_V1.md`, `docs/WIRE_SPEC.md`):** Synchronized CLI flags (`--homekit`, `--bt-cache`, `--gps-sock`, `--start-audio-output-unready`, `--telephony-aec`/`--no-telephony-aec`, `--mfi-cert-cache`), scoped `ForgetDevice` lifecycle semantics, IPv4-or-IPv6 mDNS readiness and conditional `A`/`AAAA` publication, runtime AirPlay identity (`CarPlay` / `1.0` / `320.20`), `AltAudio` default codec bitmask (`0x40008800`), unified `PairingStore` JSON v1 persistence, and direct kernel ALSA PCM / current TimeSync cadence details across all docs.
+- **Pinned sidecar service hook (`scripts/cprxd-hook.env`):** Updated the immutable service-hook commit pin (`23fe2bb3edff822ef31ab491aed53cfcfbe0962cd075fb5198dd0101d7924ac0`) with verified SHA-256 digest for reproducible ARMv7 layer builds.
+
+### Fixed
+- **Purge buffered Media audio on speech/call preemption (`cprx-media`, `cprxd`, `#7`):** Immediately purge buffered `Media` PCM, resampler carry, and drift state on the `false -> true` speech/call preemption edge (`set_modes_preemption(true)` or `on_stream_opened(Voice)`), drop trailing pre-`TEARDOWN` `Media` packets while preempted, arm a click-free 2 ms de-click fade-out when ALSA cannot be dropped, and execute an immediate ALSA `drop_and_prepare()` when `AltPrompt` is empty (preserving early post-preemption `Voice` arrivals and pre-existing `Voice` tails while clearing unconsumed drop flags in `mix_period()`).
+- **IPv4 mDNS multicast socket rebind on interface address change (`cprx-rtsp`):** Rebind `sock_v4` whenever an interface's IPv4 address changes even if `if_index` is unchanged (matching `sock_v6` `v6_changed` semantics), dropping stale sockets before rebinding so Linux triggers a fresh multicast membership join and handling IPv4 flush and transient bind retries cleanly.
+- **First-time unpaired Bluetooth RFCOMM hold & post-creds handoff policy (`cprx-iap2`, `cprxd`):** Keep unpaired iAP2 RFCOMM channels passively open with balanced radio coexistence (up to `30 s`, matching `POST_CREDS_PAUSE_UNPAIRED`) while iOS presents first-time CarPlay consent modals, resolving paired vs unpaired close/ACL-detach policy at `WifiCredentialsSent`, immediately cancelling mismatch holds on `TargetMismatch` so non-target peers never pin global `active_rfcomm`, and cancelling the hold within `<= 50 ms` on Wi-Fi arrival (`mdns_ctrl_found` / authenticated `pair_verify_ok`) or control preemption while keeping already-HAP-paired fast-close reconnects unchanged.
+
 ## [0.4.5] - 2026-12-29
 
 ### Changed

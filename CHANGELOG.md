@@ -2,6 +2,17 @@
 
 All notable changes to `cprxd` are documented in this file.
 
+## [0.4.7] - 2026-12-30
+
+### Changed
+- **Unified single-owner Bluetooth transport lifecycle state machine (`cprx-iap2`):** Consolidated 6 separate BlueZ transport mutexes and worker-local bootstrap flags into one leaf-lock `BtTransportState` + `PeerLinkMap` with lock-synchronized `ActiveRfcommGuard` and gen-keyed `PageInFlightGuard` mirrors, monotonic per-peer `acl_epoch` guards (evicting idle entries before active or tainted peers at capacity), and `Device1.PropertiesChanged(Connected=false)` handling.
+- **Atomic immutable release publication & ARMv7 CI build caching (`.github/workflows/release.yml`, `.github/workflows/ci.yml`):** Restored single-call atomic GitHub Release publication compatible with GitHub Immutable Releases (publishing ARMv7, Linux x86_64, macOS ARM64 binaries, standalone `cprxd-sim-macos-arm64.sha256`, and unified `SHA256SUMS` together with a 60-minute `macos-latest` build timeout) and added Docker Buildx layer and Cargo target/registry caching for ARMv7 CI runs.
+- **Pinned sidecar service hook (`scripts/cprxd-hook.env`):** Updated the immutable service-hook commit pin (`765409d24da9f086d4981e53a34d534aed321b83b5c6a2a26a17e234cf21e70b`) with verified SHA-256 digest (`1fd2dc32d064b31fc7adeffb442e87f337abcea285fd6a410853737548703b82`) for reproducible ARMv7 layer builds.
+
+### Fixed
+- **Stale-ACL `ECONNREFUSED` first-pair recovery (`cprx-iap2`):** Synchronously tear down stale BR/EDR ACLs (`DisconnectMode::ForceAcl`) when an unpaired post-`0x5703` RFCOMM hold expires by `Timeout` without Wi-Fi CarPlay arriving (deferring Retry #2 by `500 ms` while preserving early `PeerEof` and `Cancelled` exits), track post-`0x5703` credential taint cleared on `Connected=false` or confirmed disconnect, and trigger bounded `ForceAcl` self-heal on `ConnectionRefused` against an open ACL when paging is not paused (threshold `1` when tainted, `2` otherwise, hard-capped at `1` disconnect per paging cycle).
+- **In-flight BR/EDR page cancellation & calm pairing transitions (`cprx-iap2`):** Raised `ConnectProfile` D-Bus timeout to `6,500 ms` (above standard `5,120 ms` `Page_Timeout` plus handshake margin), calmed `InProgress` backoff to `2 s -> 3 s -> attempt++ (>= 3 s)`, widened `PAIRING_EXIT_SETTLE_DELAY` to `1,500 ms`, guarded aborted page workers via `page_abort_epoch` and explicit pairing policy gates (preserving post-pairing event-triggered pages for newly bonded peers), and actively cancelled in-flight or recent outbound pages on `on_pairing_started()`, targeted or unqualified `request_disconnect()`, and atomic `reset_for_cleared_pairings()` via `DisconnectMode::CancelPendingPage` (`MGMT_OP_DISCONNECT` plus D-Bus `Device1.Disconnect()` with an independent `1,500 ms` call/poll budget).
+
 ## [0.4.6] - 2026-12-30
 
 ### Changed

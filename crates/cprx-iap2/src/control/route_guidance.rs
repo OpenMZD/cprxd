@@ -45,7 +45,7 @@ pub struct RouteGuidanceManeuverEntry {
 /// (`0` NoRouteSet, `1` RouteSet, `2` Arrived, `3` Loading, `4` Locating, `5` Rerouting,
 /// `6` ProceedToRoute). Values `> MAX_KNOWN_IAP2_ROUTE_STATE` are surfaced as raw observations
 /// without poisoning active tracker state.
-pub const MAX_KNOWN_IAP2_ROUTE_STATE: u8 = 6;
+const MAX_KNOWN_IAP2_ROUTE_STATE: u8 = 6;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RouteGuidanceUpdateData {
@@ -92,12 +92,42 @@ pub(super) fn build_stop_route_guidance() -> CsmMessage {
     msg
 }
 
+/// Tracks how the active maneuver index in `0x5201` (`0x000D`) was selected so an explicit empty
+/// maneuver list never collapses into the initial pre-`0x000D` implicit index-0 state.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum ActiveManeuverSelection {
+    /// No `0x000D` list has been received yet in the current route (implicit index 0).
+    #[default]
+    Implicit,
+    /// `0x000D` explicitly selected maneuver index `u16`.
+    Explicit(u16),
+    /// `0x000D` was explicitly present with an empty list (no active maneuver).
+    ExplicitEmpty,
+}
+
+impl ActiveManeuverSelection {
+    const fn explicit_index(self) -> Option<u16> {
+        match self {
+            Self::Explicit(idx) => Some(idx),
+            Self::Implicit | Self::ExplicitEmpty => None,
+        }
+    }
+
+    const fn matches_maneuver(self, index: u16) -> bool {
+        match self {
+            Self::Explicit(active) => active == index,
+            Self::Implicit => index == 0,
+            Self::ExplicitEmpty => false,
+        }
+    }
+}
+
 /// Maintains merged `0x5201` route guidance state and the bounded `0x5202` maneuver cache.
 #[derive(Debug, Default)]
 pub(super) struct RouteGuidanceTracker {
     last_guidance: RouteGuidanceUpdateData,
     maneuver_cache: Vec<RouteGuidanceManeuverEntry>,
-    active_maneuver_index: Option<u16>,
+    active_maneuver: ActiveManeuverSelection,
 }
 
 impl RouteGuidanceTracker {
@@ -114,7 +144,7 @@ impl RouteGuidanceTracker {
 
     fn clear_on_no_route(&mut self) {
         self.maneuver_cache.clear();
-        self.active_maneuver_index = None;
+        self.active_maneuver = ActiveManeuverSelection::Implicit;
         self.last_guidance.route_state = 0;
         self.last_guidance.maneuver_state = None;
         self.last_guidance.current_road = None;
@@ -158,14 +188,17 @@ impl RouteGuidanceTracker {
         }
         if msg.find(0x000D).is_some() {
             let list = msg.find_all_u16_list(0x000D);
-            let prev_active = self.active_maneuver_index;
+            let prev_active = self.active_maneuver;
             let new_active = list.first().copied();
-            self.active_maneuver_index = new_active;
+            self.active_maneuver = new_active.map_or(
+                ActiveManeuverSelection::ExplicitEmpty,
+                ActiveManeuverSelection::Explicit,
+            );
             self.last_guidance.active_maneuver_index = new_active;
             if let Some(idx) = new_active {
                 if let Some(entry) = self.maneuver_cache.iter().find(|e| e.index == idx).cloned() {
                     self.apply_maneuver_entry(&entry);
-                } else if prev_active != Some(idx) {
+                } else if prev_active != ActiveManeuverSelection::Explicit(idx) {
                     self.clear_active_maneuver_fields();
                 }
             } else {
@@ -173,9 +206,10 @@ impl RouteGuidanceTracker {
             }
             return;
         }
-        // If `0x5202` pre-cached maneuver index 0 while `route_state == 0` and the activating
-        // `0x5201` omits `0x000D`, promote cached index 0 once active guidance begins.
-        if self.active_maneuver_index.is_none()
+        // If `0x5202` pre-cached maneuver index 0 while `route_state == 0` and no explicit
+        // `0x000D` has been seen yet in this route (`Implicit`), promote cached index 0 once
+        // active guidance begins. Never resurrect index 0 after an explicit empty `0x000D`.
+        if self.active_maneuver == ActiveManeuverSelection::Implicit
             && self.last_guidance.maneuver_type.is_none()
             && let Some(entry) = self.maneuver_cache.iter().find(|e| e.index == 0).cloned()
         {
@@ -271,7 +305,7 @@ impl RouteGuidanceTracker {
                 .maneuver_cache
                 .iter()
                 .enumerate()
-                .filter(|(_, e)| Some(e.index) != self.active_maneuver_index)
+                .filter(|(_, e)| Some(e.index) != self.active_maneuver.explicit_index())
                 .min_by_key(|(_, e)| e.index)
                 .map(|(pos, _)| pos)
                 .or_else(|| (!self.maneuver_cache.is_empty()).then_some(0))
@@ -307,8 +341,7 @@ impl RouteGuidanceTracker {
             exit_info,
             exit_number,
         };
-        let is_active = self.active_maneuver_index == Some(index)
-            || (self.active_maneuver_index.is_none() && index == 0);
+        let is_active = self.active_maneuver.matches_maneuver(index);
         let mtype = entry.maneuver_type;
         if is_active && self.last_guidance.route_state != 0 {
             self.apply_maneuver_entry(&entry);
@@ -321,7 +354,7 @@ impl RouteGuidanceTracker {
             self.upsert_maneuver_cache(entry);
             Iap2Event::RouteGuidanceManeuverCached {
                 index,
-                active_index: self.active_maneuver_index,
+                active_index: self.active_maneuver.explicit_index(),
                 maneuver_type: mtype,
                 raw_param_summary,
             }

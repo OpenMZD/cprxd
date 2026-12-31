@@ -50,8 +50,9 @@ impl RouteGuidanceLogState {
 
     /// Returns `(should_log, include_raw_summary)`:
     /// - First 8 frames of each session ALWAYS log including `raw=[...]`.
-    /// - Every `raw_route_state` / `mapped_route_state` transition (and every unknown raw state)
-    ///   ALWAYS logs including `raw=[...]`, even hours into a drive.
+    /// - Every `raw_route_state` / `mapped_route_state` transition logs immediately with `raw=[...]`,
+    ///   even hours into a drive; duplicate identical unknown-state frames are rate-limited to
+    ///   `>= 2.0 s` periodic logs and always include `raw=[...]` when logged.
     /// - Subsequent identical-state frames log on maneuver/angle/road transition OR every `>= 2.0 s`.
     pub(super) fn on_route_guidance(
         &mut self,

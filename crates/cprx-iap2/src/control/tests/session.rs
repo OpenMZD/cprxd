@@ -616,3 +616,96 @@ fn route_guidance_no_route_keeps_fields_cleared_and_unknown_state_does_not_poiso
     assert_eq!(rg_idle.destination, None);
     assert_eq!(rg_idle.source_supports_route_guidance, Some(true));
 }
+
+#[test]
+fn route_guidance_explicit_empty_0x000d_never_resurrects_cached_index_0() {
+    let mfi = MockMfiProvider::new(vec![0x30; 128], vec![0xAA; 128]);
+    let mut sess = Iap2ControlSession::new(wifi_session_cfg(false));
+
+    // 1) Seed active route with maneuver index 0 cached and active.
+    let _ = sess
+        .handle_message(&build_sample_route_update_0().encode(), &mfi)
+        .unwrap();
+    let mut man0 = CsmMessage::new(MSG_ROUTE_GUIDANCE_MANEUVER);
+    man0.push_u16(0x0000, ROUTE_GUIDANCE_COMPONENT_ID);
+    man0.push_u16(0x0001, 0);
+    man0.push_u8(0x0003, 1); // Left
+    man0.push_cstr(0x0004, "Stale First Turn");
+    let (_, evs_m0) = sess.handle_message(&man0.encode(), &mfi).unwrap();
+    assert!(matches!(&evs_m0[0], Iap2Event::RouteGuidance(rg) if rg.maneuver_type == Some(1)));
+
+    // 2) Explicit empty 0x000D (e.g. entering Rerouting with no active maneuver) clears maneuver
+    //    fields while maneuver index 0 remains in maneuver_cache.
+    let mut clear_list = CsmMessage::new(MSG_ROUTE_GUIDANCE_UPDATE);
+    clear_list.push_u16(0x0000, ROUTE_GUIDANCE_COMPONENT_ID);
+    clear_list.push_u8(0x0001, 5); // Rerouting
+    clear_list.push_raw(0x000D, &[]);
+    let (_, evs_empty) = sess.handle_message(&clear_list.encode(), &mfi).unwrap();
+    let Iap2Event::RouteGuidance(rg_empty) = &evs_empty[0] else {
+        panic!("expected RouteGuidance on explicit empty 0x000D");
+    };
+    assert_eq!(rg_empty.route_state, 5);
+    assert_eq!(rg_empty.active_maneuver_index, None);
+    assert_eq!(rg_empty.maneuver_type, None);
+    assert_eq!(rg_empty.road_name, None);
+
+    // 3) Follow-up delta 0x5201 omitting 0x000D (e.g. current road / ETA update) MUST NOT
+    //    resurrect cached maneuver index 0.
+    let mut delta = CsmMessage::new(MSG_ROUTE_GUIDANCE_UPDATE);
+    delta.push_u16(0x0000, ROUTE_GUIDANCE_COMPONENT_ID);
+    delta.push_cstr(0x0003, "Highway 12");
+    let (_, evs_delta) = sess.handle_message(&delta.encode(), &mfi).unwrap();
+    let Iap2Event::RouteGuidance(rg_delta) = &evs_delta[0] else {
+        panic!("expected RouteGuidance on delta update");
+    };
+    assert_eq!(rg_delta.route_state, 5);
+    assert_eq!(rg_delta.current_road.as_deref(), Some("Highway 12"));
+    assert_eq!(rg_delta.active_maneuver_index, None);
+    assert_eq!(rg_delta.maneuver_type, None);
+    assert_eq!(rg_delta.road_name, None);
+
+    // 4) Subsequent 0x5202 for index 0 while selection is ExplicitEmpty MUST cache only (never
+    //    promote index 0 as active).
+    let mut man0_again = CsmMessage::new(MSG_ROUTE_GUIDANCE_MANEUVER);
+    man0_again.push_u16(0x0001, 0);
+    man0_again.push_u8(0x0003, 2); // Right
+    man0_again.push_cstr(0x0004, "Should Stay Cached");
+    let (_, evs_m0_again) = sess.handle_message(&man0_again.encode(), &mfi).unwrap();
+    assert!(
+        matches!(
+            evs_m0_again.as_slice(),
+            [Iap2Event::RouteGuidanceManeuverCached {
+                index: 0,
+                active_index: None,
+                maneuver_type: Some(2),
+                ..
+            }]
+        ),
+        "0x5202(index=0) must remain cached-only while 0x000D is ExplicitEmpty, got {evs_m0_again:?}"
+    );
+
+    // 5) After an explicit NoRouteSet (0x0001 = 0) reset, Implicit mode is restored cleanly for a
+    //    fresh trip (pre-route 0x5202 index 0 promotes when 0x5201 activates without 0x000D).
+    let mut no_route = CsmMessage::new(MSG_ROUTE_GUIDANCE_UPDATE);
+    no_route.push_u8(0x0001, 0);
+    let _ = sess.handle_message(&no_route.encode(), &mfi).unwrap();
+
+    let mut fresh_m0 = CsmMessage::new(MSG_ROUTE_GUIDANCE_MANEUVER);
+    fresh_m0.push_u16(0x0001, 0);
+    fresh_m0.push_u8(0x0003, 1);
+    fresh_m0.push_cstr(0x0004, "Fresh Trip Rd");
+    let (_, evs_fm0) = sess.handle_message(&fresh_m0.encode(), &mfi).unwrap();
+    assert!(matches!(
+        &evs_fm0[0],
+        Iap2Event::RouteGuidanceManeuverCached { index: 0, .. }
+    ));
+
+    let mut fresh_act = CsmMessage::new(MSG_ROUTE_GUIDANCE_UPDATE);
+    fresh_act.push_u8(0x0001, 1);
+    let (_, evs_fact) = sess.handle_message(&fresh_act.encode(), &mfi).unwrap();
+    let Iap2Event::RouteGuidance(rg_fact) = &evs_fact[0] else {
+        panic!("expected RouteGuidance on fresh trip activation");
+    };
+    assert_eq!(rg_fact.maneuver_type, Some(1));
+    assert_eq!(rg_fact.road_name.as_deref(), Some("Fresh Trip Rd"));
+}

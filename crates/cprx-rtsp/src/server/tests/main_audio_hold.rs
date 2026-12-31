@@ -5,7 +5,7 @@
 
 use super::super::callbacks::RtspCallbacks;
 use super::super::command::{CommandContext, WifiIap2Channel, handle_command_at};
-use super::super::control::{ActiveSessionControl, AudioReadyWireAction};
+use super::super::control::{ActiveSessionControl, AudioReadyWireAction, HostChangeModesStatus};
 use super::super::modes::{
     MAIN_AUDIO_BORROW_NEVER, MAIN_AUDIO_RETAKE_COOLDOWN, MAIN_AUDIO_TAKE_NEVER, WireModesState,
     build_change_modes_plist,
@@ -197,7 +197,7 @@ fn inbound_modes_changed_retake_guard_caps_at_three_with_cooldown_and_resets_on_
     // Attempt 1 fires immediately.
     let _ = handle_command_at(&make_modes_changed_audio_req("1", 1), &mut ctx, t0);
     assert_eq!(modes.lock().unwrap().main_audio_entity, 2);
-    // Within 250 ms cooldown -> suppressed, still holds 2/2.
+    // Within 250 ms cooldown -> suppressed, still holds entity=2.
     let _ = handle_command_at(
         &make_modes_changed_audio_req("2", 1),
         &mut ctx,
@@ -304,29 +304,49 @@ fn host_change_modes_clamps_main_audio_to_accessory_never_while_unready() {
     let (stop, modes, _tx) = install_live_session(&ctl);
     let _ = ctl.on_session_record_live(&stop, &modes, true);
 
-    // Untake / Anytime attempt is clamped to Borrow(Never) while unready, preserving perm=1.
+    // Untake / Anytime attempt is clamped & suppressed into active borrow while unready, preserving perm=1.
     let clamped = ctl.send_host_change_modes(None, Some((2, 100, 100)), None, None, None);
-    assert!(clamped.has_session && clamped.sent && clamped.main_audio_clamped);
+    assert_eq!(clamped.status, HostChangeModesStatus::SuppressedLocal);
+    assert!(clamped.main_audio_clamped);
     assert_eq!(modes.lock().unwrap().main_audio_permanent, 1);
 
-    // Exact Borrow(Never) is preserved without reporting a clamp override.
-    let exact_borrow =
-        ctl.send_host_change_modes(None, Some(MAIN_AUDIO_BORROW_NEVER), None, None, None);
-    assert!(exact_borrow.has_session && exact_borrow.sent && !exact_borrow.main_audio_clamped);
+    // Paired screen + Untake transmits ONLY screen on wire (WireSent, main_audio_clamped=true).
+    let paired =
+        ctl.send_host_change_modes(Some((1, 500, 100)), Some((2, 100, 100)), None, None, None);
+    assert_eq!(paired.status, HostChangeModesStatus::WireSent);
+    assert!(paired.main_audio_clamped);
+
+    // Exact Borrow(Never) and wire-equivalent Borrow tuples with max(tc, bc) == 1000 are NOT
+    // reported as clamped (suppressed cleanly into active borrow).
+    for equiv_borrow in [MAIN_AUDIO_BORROW_NEVER, (3, 1000, 100), (3, 100, 1000)] {
+        let exact_borrow = ctl.send_host_change_modes(None, Some(equiv_borrow), None, None, None);
+        assert_eq!(
+            exact_borrow.status,
+            HostChangeModesStatus::SuppressedLocal,
+            "equivalent Borrow(Never) tuple {equiv_borrow:?} must suppress cleanly"
+        );
+        assert!(
+            !exact_borrow.main_audio_clamped,
+            "equivalent Borrow(Never) tuple {equiv_borrow:?} must not report clamped"
+        );
+    }
 
     // Exact Accessory Take(Never/Never) (e.g. explicit FM Radio takeover) is preserved unclamped.
     let exact = ctl.send_host_change_modes(None, Some(MAIN_AUDIO_TAKE_NEVER), None, None, None);
-    assert!(exact.has_session && exact.sent && !exact.main_audio_clamped);
+    assert_eq!(exact.status, HostChangeModesStatus::WireSent);
+    assert!(!exact.main_audio_clamped);
     assert_eq!(modes.lock().unwrap().main_audio_permanent, 2);
 
     // Screen-only transfer leaves MainAudio untouched and unclamped.
     let screen_only = ctl.send_host_change_modes(Some((1, 100, 100)), None, None, None, None);
-    assert!(screen_only.has_session && screen_only.sent && !screen_only.main_audio_clamped);
+    assert_eq!(screen_only.status, HostChangeModesStatus::WireSent);
+    assert!(!screen_only.main_audio_clamped);
 
     // Once audio_output_ready becomes true, host Untake passes through unclamped.
     let _ = ctl.sync_audio_output_ready(true);
     let ready_out = ctl.send_host_change_modes(None, Some((2, 100, 100)), None, None, None);
-    assert!(ready_out.has_session && ready_out.sent && !ready_out.main_audio_clamped);
+    assert_eq!(ready_out.status, HostChangeModesStatus::WireSent);
+    assert!(!ready_out.main_audio_clamped);
 }
 
 #[test]
@@ -380,7 +400,7 @@ fn record_live_avoids_double_borrow_after_unready_info_and_borrows_when_info_was
 }
 
 #[test]
-fn dropped_reverse_command_never_mutates_local_modes_or_arms_never_lock() {
+fn dropped_reverse_command_never_mutates_local_modes_or_arms_borrow_hold() {
     let ctl = ActiveSessionControl::new();
     let (stop, modes, tx) = install_live_session(&ctl);
     let _ = ctl.on_session_record_live(&stop, &modes, false);
@@ -393,7 +413,7 @@ fn dropped_reverse_command_never_mutates_local_modes_or_arms_never_lock() {
     // Close the reverse event channel so send_command returns false.
     tx.close();
 
-    // sync_audio_output_ready(false) must NOT clamp local modes, emit updated_modes, or arm lock.
+    // sync_audio_output_ready(false) must NOT clamp local modes, emit updated_modes, or arm borrow_depth.
     let dropped_tr = ctl.sync_audio_output_ready(false);
     assert_eq!(
         dropped_tr.wire_action,
@@ -405,11 +425,12 @@ fn dropped_reverse_command_never_mutates_local_modes_or_arms_never_lock() {
 
     // send_host_change_modes() on a closed channel must also preserve local modes untouched.
     let host_drop = ctl.send_host_change_modes(None, Some((2, 100, 100)), None, None, None);
-    assert!(host_drop.has_session && !host_drop.sent && host_drop.main_audio_clamped);
+    assert_eq!(host_drop.status, HostChangeModesStatus::Dropped);
+    assert!(host_drop.main_audio_clamped);
     assert!(host_drop.updated_modes.is_none());
     assert_eq!(modes.lock().unwrap().main_audio_entity, 1);
 
-    // Once a live ReverseEventSender is available, re-syncing false succeeds because never_lock
+    // Once a live ReverseEventSender is available, re-syncing false succeeds because borrow_depth
     // was NOT falsely armed when the prior send dropped.
     let fresh_tx = ReverseEventSender::new();
     ctl.set_event_tx(fresh_tx);
@@ -424,6 +445,165 @@ fn dropped_reverse_command_never_mutates_local_modes_or_arms_never_lock() {
     );
     assert_eq!(modes.lock().unwrap().main_audio_entity, 2);
     assert_eq!(modes.lock().unwrap().main_audio_permanent, 1);
+}
+
+#[test]
+fn pre_record_host_change_modes_and_inbound_modes_changed_do_not_corrupt_borrow_depth() {
+    let cap = Arc::new(MockRtspCallbacks::new(false));
+    let cb: Arc<dyn RtspCallbacks> = cap.clone();
+    let ctl = ActiveSessionControl::new();
+    let _ = ctl.sync_audio_output_ready(false);
+    // Session is installed with event_tx (post-SETUP) but NOT yet live (pre-RECORD).
+    let (stop, modes, tx) = install_live_session(&ctl);
+    assert!(ctl.live_session_id().is_none());
+
+    // Pre-RECORD host ChangeModes (both Untake and Take) MUST be rejected cleanly so no
+    // premature wire Borrow/Take is emitted before RECORD reconciles /info's initial borrow.
+    let pre_untake = ctl.send_host_change_modes(None, Some((2, 100, 100)), None, None, None);
+    assert_eq!(pre_untake.status, HostChangeModesStatus::NoSession);
+    let pre_take = ctl.send_host_change_modes(None, Some((1, 500, 100)), None, None, None);
+    assert_eq!(pre_take.status, HostChangeModesStatus::NoSession);
+
+    // Pre-RECORD inbound modesChanged asserting Controller MUST NOT queue reactive re-borrow.
+    let event_tx = Some(tx);
+    let mut wifi_iap2 = WifiIap2Channel::new(None);
+    let mut reject_reason = None;
+    let mut ctx = CommandContext {
+        session_id: 1,
+        verified_controller_id: None,
+        peer_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
+        modes: &modes,
+        session_ctl: &ctl,
+        sess_stop: &stop,
+        event_tx: &event_tx,
+        timesync_boost: None,
+        wifi_iap2: &mut wifi_iap2,
+        mfi: None,
+        cb: cb.as_ref(),
+        reject_reason: &mut reject_reason,
+    };
+    let _ = handle_command_at(
+        &make_modes_changed_audio_req("1", 1),
+        &mut ctx,
+        Instant::now(),
+    );
+    assert!(
+        cap.hold_logs.lock().unwrap().is_empty(),
+        "pre-RECORD modesChanged must not send reactive Borrow(Never)"
+    );
+
+    // RECORD reconciles cleanly with /info's borrow (depth=1) and single ready=true Unborrow.
+    let (live_action, snap) = ctl.on_session_record_live(&stop, &modes, true);
+    assert_eq!(live_action, Some(AudioReadyWireAction::HeldFromInfo));
+    assert_eq!((snap.main_audio_entity, snap.main_audio_permanent), (2, 1));
+    assert_eq!(
+        ctl.sync_audio_output_ready(true).wire_action,
+        AudioReadyWireAction::UnborrowSent
+    );
+
+    // Interleaving #2: pre-RECORD host ChangeModes + inbound modesChanged + ready=true before RECORD.
+    let _ = ctl.sync_audio_output_ready(false);
+    let (stop2, modes2, tx2) = install_live_session(&ctl);
+    assert_eq!(
+        ctl.send_host_change_modes(None, Some((2, 100, 100)), None, None, None)
+            .status,
+        HostChangeModesStatus::NoSession
+    );
+    let event_tx2 = Some(tx2);
+    let mut reject_reason2 = None;
+    let mut ctx2 = CommandContext {
+        session_id: 2,
+        verified_controller_id: None,
+        peer_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
+        modes: &modes2,
+        session_ctl: &ctl,
+        sess_stop: &stop2,
+        event_tx: &event_tx2,
+        timesync_boost: None,
+        wifi_iap2: &mut wifi_iap2,
+        mfi: None,
+        cb: cb.as_ref(),
+        reject_reason: &mut reject_reason2,
+    };
+    let _ = handle_command_at(
+        &make_modes_changed_audio_req("2", 1),
+        &mut ctx2,
+        Instant::now(),
+    );
+    assert_eq!(
+        ctl.sync_audio_output_ready(true).wire_action,
+        AudioReadyWireAction::None
+    );
+    let (live2, _) = ctl.on_session_record_live(&stop2, &modes2, true);
+    assert_eq!(live2, Some(AudioReadyWireAction::UnborrowSent));
+}
+
+#[test]
+fn clamped_host_take_accessory_restores_constraints_on_ready_and_clears_on_explicit_never() {
+    let ctl = ActiveSessionControl::new();
+    let _ = ctl.sync_audio_output_ready(false);
+    let (stop, modes, tx) = install_live_session(&ctl);
+    assert_eq!(
+        ctl.on_session_record_live(&stop, &modes, true).0,
+        Some(AudioReadyWireAction::HeldFromInfo)
+    );
+
+    // 1) Host Take(Accessory, UserInitiated=500, Anytime=100) while unready clamps to Never/Never
+    //    and records pending restore -> ready=true emits Unborrow + Take(500, 100).
+    let fm_take = ctl.send_host_change_modes(None, Some((1, 500, 100)), None, None, None);
+    assert_eq!(fm_take.status, HostChangeModesStatus::WireSent);
+    assert!(fm_take.main_audio_clamped);
+    assert_eq!(modes.lock().unwrap().main_audio_permanent, 2);
+
+    // If channel is closed on ready=true, action reports dropped and retains pending restore for retry.
+    tx.close();
+    assert_eq!(
+        ctl.sync_audio_output_ready(true).wire_action,
+        AudioReadyWireAction::UnborrowAndRestoreTakeDropped
+    );
+    ctl.set_event_tx(ReverseEventSender::new());
+    assert_eq!(
+        ctl.sync_audio_output_ready(true).wire_action,
+        AudioReadyWireAction::UnborrowAndRestoreTakeSent
+    );
+    assert_eq!(
+        ctl.sync_audio_output_ready(true).wire_action,
+        AudioReadyWireAction::None
+    );
+
+    // 2) Explicit Take(Accessory, Never, Never) after a clamped Take clears pending restore.
+    assert_eq!(
+        ctl.sync_audio_output_ready(false).wire_action,
+        AudioReadyWireAction::BorrowNeverSent
+    );
+    let clamped_take = ctl.send_host_change_modes(None, Some((1, 500, 100)), None, None, None);
+    assert!(clamped_take.main_audio_clamped);
+    let explicit_never =
+        ctl.send_host_change_modes(None, Some(MAIN_AUDIO_TAKE_NEVER), None, None, None);
+    assert_eq!(explicit_never.status, HostChangeModesStatus::WireSent);
+    assert!(!explicit_never.main_audio_clamped);
+    assert_eq!(
+        ctl.sync_audio_output_ready(true).wire_action,
+        AudioReadyWireAction::UnborrowSent
+    );
+
+    // 3) Clamped Take followed by host Untake while still unready emits Unborrow + bare Untake on ready.
+    assert_eq!(
+        ctl.sync_audio_output_ready(false).wire_action,
+        AudioReadyWireAction::BorrowNeverSent
+    );
+    let _ = ctl.send_host_change_modes(None, Some((1, 500, 100)), None, None, None);
+    let untake_while_unready =
+        ctl.send_host_change_modes(None, Some((2, 100, 100)), None, None, None);
+    assert_eq!(
+        untake_while_unready.status,
+        HostChangeModesStatus::SuppressedLocal
+    );
+    assert!(untake_while_unready.main_audio_clamped);
+    assert_eq!(
+        ctl.sync_audio_output_ready(true).wire_action,
+        AudioReadyWireAction::UnborrowAndRestoreTakeSent
+    );
 }
 
 #[test]

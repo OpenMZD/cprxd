@@ -20,6 +20,7 @@ pub use callbacks::{
 };
 pub use control::{
     ActiveSessionControl, AudioOutputReadyTransition, AudioReadyWireAction, HostChangeModesOutcome,
+    HostChangeModesStatus,
 };
 pub use listener::spawn_rtsp_server;
 pub use modes::{

@@ -16,7 +16,8 @@ use cprx_rtsp::info::{AccessoryInfoConfig, InitialMainAudioPolicy};
 use cprx_rtsp::rtsp_wire::{RtspConn, RtspResponse};
 use cprx_rtsp::server::{
     ActiveSessionControl, AudioReadyWireAction, AudioStreamPorts, AudioStreamSetup,
-    DisableBluetoothAction, RtspCallbacks, ScreenStreamSetup, WireModesState, spawn_rtsp_server,
+    DisableBluetoothAction, HostChangeModesStatus, RtspCallbacks, ScreenStreamSetup,
+    WireModesState, spawn_rtsp_server,
 };
 use std::io;
 use std::net::{IpAddr, TcpStream, UdpSocket};
@@ -133,6 +134,30 @@ const BARE_UNBORROW: ObservedMainAudioTransfer = ObservedMainAudioTransfer {
     priority: None,
     take_c: None,
     borrow_c: None,
+    unborrow_c: None,
+};
+
+const BARE_UNTAKE: ObservedMainAudioTransfer = ObservedMainAudioTransfer {
+    transfer_type: 2,
+    priority: None,
+    take_c: None,
+    borrow_c: None,
+    unborrow_c: None,
+};
+
+const TAKE_NEVER: ObservedMainAudioTransfer = ObservedMainAudioTransfer {
+    transfer_type: 1,
+    priority: Some(500),
+    take_c: Some(1000),
+    borrow_c: Some(1000),
+    unborrow_c: None,
+};
+
+const TAKE_USER_INITIATED_ANYTIME: ObservedMainAudioTransfer = ObservedMainAudioTransfer {
+    transfer_type: 1,
+    priority: Some(500),
+    take_c: Some(500),
+    borrow_c: Some(100),
     unborrow_c: None,
 };
 
@@ -315,7 +340,7 @@ fn verify_setup_media_allowed_and_inbound_retake(
         Some(51002)
     );
 
-    // 4) Inbound modesChanged asserting Controller MainAudio triggers reactive Take(Never).
+    // 4) Inbound modesChanged asserting Controller MainAudio triggers reactive Borrow(Never).
     let mc_body = encode_bplist(&Plist::dict(vec![
         ("type", Plist::String("modesChanged".into())),
         (
@@ -391,7 +416,8 @@ fn audio_unready_e2e_info_record_borrow_setup_allowed_reborrow_host_clamp_and_re
         None,
         None,
     );
-    assert!(paired_host.sent && paired_host.main_audio_clamped);
+    assert_eq!(paired_host.status, HostChangeModesStatus::WireSent);
+    assert!(paired_host.main_audio_clamped);
     let first_wire = read_and_ack_reverse_change_modes_raw(&mut ev_conn).unwrap();
     let first_res = first_wire
         .get("params")
@@ -407,7 +433,8 @@ fn audio_unready_e2e_info_record_borrow_setup_allowed_reborrow_host_clamp_and_re
     // 4) Audio-only clamped host Untake while already borrowed emits zero wire frames.
     let audio_only =
         session_ctl.send_host_change_modes(None, Some((2, 100, 100)), None, None, None);
-    assert!(audio_only.sent && audio_only.main_audio_clamped);
+    assert_eq!(audio_only.status, HostChangeModesStatus::SuppressedLocal);
+    assert!(audio_only.main_audio_clamped);
 
     // 5) Mid-session ready=true emits EXACTLY ONE bare Unborrow (transferType=4) and flips GET /info
     //    to Anytime/Controller (confirming zero queued duplicate Borrows preceded it).
@@ -563,6 +590,110 @@ fn audio_unready_info_then_ready_before_record_emits_proactive_unborrow_e2e() {
     assert_eq!(
         read_and_ack_reverse_change_modes(&mut ev_conn).unwrap(),
         BARE_UNBORROW
+    );
+
+    let _ = send_rtsp_and_read(&mut conn, "TEARDOWN", "rtsp://127.0.0.1/1", 6, None, &[]);
+    assert!(wait_for_flag(
+        &inner.session_ended,
+        200,
+        Duration::from_millis(10),
+    ));
+    stop.store(true, Ordering::SeqCst);
+    let _ = std::fs::remove_file(&tmp);
+}
+
+#[test]
+fn clamped_host_take_accessory_restores_wire_constraints_after_unborrow_on_ready_e2e() {
+    let ctrl_id = "aaaaaaaa-bbbb-4ccc-8ddd-444444444444";
+    let (tmp, store, ctrl_sk) =
+        init_paired_store("audio-hold-take-restore", ctrl_id, 0x77).unwrap();
+    let inner = Arc::new(MockCallbacks::new(
+        store.device_id().to_string(),
+        store.public_key_bytes(),
+    ));
+    let session_ctl = ActiveSessionControl::new();
+    let _ = session_ctl.sync_audio_output_ready(false);
+    let cb = Arc::new(AudioReadyAwareCallbacks {
+        inner: Arc::clone(&inner),
+        session_ctl: session_ctl.clone(),
+    });
+
+    let port = free_tcp_port().unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    spawn_rtsp_server(
+        port,
+        0,
+        Arc::new(Mutex::new(store)),
+        None,
+        cb,
+        session_ctl.clone(),
+        Arc::clone(&stop),
+    )
+    .unwrap();
+
+    let (mut conn, shared) = complete_pair_verify(port, ctrl_id, &ctrl_sk, 0xBB).unwrap();
+    assert_info_main_audio_mode(&mut conn, 3, false).unwrap();
+    let mut ev_conn = connect_reverse_events_and_record(&mut conn, &shared, &inner).unwrap();
+
+    // 1) Host selects native FM Radio while unready via Take(Accessory, UserInitiated, Anytime)
+    //    -> wire clamps to Take(Never, Never) while recording (500, 100) for restore.
+    let fm_take = session_ctl.send_host_change_modes(None, Some((1, 500, 100)), None, None, None);
+    assert_eq!(fm_take.status, HostChangeModesStatus::WireSent);
+    assert!(fm_take.main_audio_clamped);
+    assert_eq!(
+        read_and_ack_reverse_change_modes(&mut ev_conn).unwrap(),
+        TAKE_NEVER
+    );
+
+    // 2) audio_output_ready: false -> true MUST drain /info's Borrow via bare Unborrow AND then
+    //    restore Take(Accessory, UserInitiated=500, Anytime=100) so Never/Never is not stranded.
+    let to_ready = session_ctl.sync_audio_output_ready(true);
+    assert_eq!(
+        to_ready.wire_action,
+        AudioReadyWireAction::UnborrowAndRestoreTakeSent
+    );
+    assert_eq!(
+        read_and_ack_reverse_change_modes(&mut ev_conn).unwrap(),
+        BARE_UNBORROW
+    );
+    assert_eq!(
+        read_and_ack_reverse_change_modes(&mut ev_conn).unwrap(),
+        TAKE_USER_INITIATED_ANYTIME
+    );
+
+    // 3) Next unready episode: host sends Take(500, 100) then Untake while still unready ->
+    //    ready=true MUST emit bare Unborrow followed by bare Untake.
+    assert_eq!(
+        session_ctl.sync_audio_output_ready(false).wire_action,
+        AudioReadyWireAction::BorrowNeverSent
+    );
+    assert_eq!(
+        read_and_ack_reverse_change_modes(&mut ev_conn).unwrap(),
+        BORROW_NEVER
+    );
+    let _ = session_ctl.send_host_change_modes(None, Some((1, 500, 100)), None, None, None);
+    assert_eq!(
+        read_and_ack_reverse_change_modes(&mut ev_conn).unwrap(),
+        TAKE_NEVER
+    );
+    let untake_suppressed =
+        session_ctl.send_host_change_modes(None, Some((2, 100, 100)), None, None, None);
+    assert_eq!(
+        untake_suppressed.status,
+        HostChangeModesStatus::SuppressedLocal
+    );
+    assert!(untake_suppressed.main_audio_clamped);
+    assert_eq!(
+        session_ctl.sync_audio_output_ready(true).wire_action,
+        AudioReadyWireAction::UnborrowAndRestoreTakeSent
+    );
+    assert_eq!(
+        read_and_ack_reverse_change_modes(&mut ev_conn).unwrap(),
+        BARE_UNBORROW
+    );
+    assert_eq!(
+        read_and_ack_reverse_change_modes(&mut ev_conn).unwrap(),
+        BARE_UNTAKE
     );
 
     let _ = send_rtsp_and_read(&mut conn, "TEARDOWN", "rtsp://127.0.0.1/1", 6, None, &[]);

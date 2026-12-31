@@ -281,6 +281,18 @@ pub(super) enum MainAudioRetakeDecision {
     BudgetExhausted,
 }
 
+/// Deferred host `MainAudio` release action recorded when `!audio_output_ready` forces a
+/// host-requested `Take(Accessory, tc, bc)` to be clamped to `Take(Never, Never)`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum PendingMainAudioTakeRestore {
+    /// Restore the host's requested `Take(Accessory, take_c, borrow_c)` constraints once
+    /// `audio_output_ready` becomes `true`, preserving `entity = 2, permanentEntity = 2`.
+    TakeConstraints { take_c: u16, borrow_c: u16 },
+    /// Host subsequently sent `Untake` while still unready after a clamped `Take(Never, Never)`;
+    /// emit bare `Untake` once `audio_output_ready` becomes `true` so `Never/Never` is not stranded.
+    Untake,
+}
+
 /// Per-session bounded re-borrow loop guard and AirPlay `Borrow` reference-count tracker for
 /// `MainAudio` withholding (`!audio_output_ready`).
 ///
@@ -288,7 +300,8 @@ pub(super) enum MainAudioRetakeDecision {
 /// at depth `1` and each subsequent wire `Borrow` increments the count by `1`), so each bare
 /// `Unborrow` decrements by `1`. Tracking `borrow_depth` prevents double-borrowing at `RECORD`
 /// or on clamped host `ChangeModes`, and guarantees `audio_output_ready: false -> true` drains
-/// every active hold back to depth `0`.
+/// every active hold back to depth `0` (and restores any clamped host `Take(Accessory, tc, bc)`
+/// constraints so native audio sources never stay stranded at `Never/Never`).
 ///
 /// Caps reactive `Borrow(Never)` re-asserts to [`MAIN_AUDIO_RETAKE_MAX_ATTEMPTS`] per unready
 /// episode with [`MAIN_AUDIO_RETAKE_COOLDOWN`] spacing, and resets cleanly on `audio_output_ready`
@@ -298,6 +311,7 @@ pub(super) struct MainAudioHoldGuard {
     retake_count: u8,
     last_retake_at: Option<Instant>,
     borrow_depth: u8,
+    pending_take_restore: Option<PendingMainAudioTakeRestore>,
 }
 
 impl MainAudioHoldGuard {
@@ -305,12 +319,18 @@ impl MainAudioHoldGuard {
         self.retake_count = 0;
         self.last_retake_at = None;
         self.borrow_depth = 0;
+        self.pending_take_restore = None;
+    }
+
+    pub(super) fn clear_retake_budget(&mut self) {
+        self.retake_count = 0;
+        self.last_retake_at = None;
     }
 
     pub(super) fn arm_from_info(&mut self) {
         self.retake_count = 0;
         self.last_retake_at = None;
-        self.borrow_depth = 1;
+        self.borrow_depth = self.borrow_depth.saturating_add(1);
     }
 
     pub(super) fn arm_borrowed(&mut self) {
@@ -327,8 +347,29 @@ impl MainAudioHoldGuard {
         self.borrow_depth = self.borrow_depth.saturating_sub(sent_count);
     }
 
+    pub(super) fn set_pending_take_restore(
+        &mut self,
+        restore: Option<PendingMainAudioTakeRestore>,
+    ) {
+        self.pending_take_restore = restore;
+    }
+
+    pub(super) fn note_untake_while_unready(&mut self) {
+        if self.pending_take_restore.is_some() {
+            self.pending_take_restore = Some(PendingMainAudioTakeRestore::Untake);
+        }
+    }
+
+    pub(super) fn pending_take_restore(&self) -> Option<PendingMainAudioTakeRestore> {
+        self.pending_take_restore
+    }
+
     pub(super) fn is_borrowed_hold_active(&self) -> bool {
         self.borrow_depth > 0
+    }
+
+    pub(super) fn has_pending_release(&self) -> bool {
+        self.borrow_depth > 0 || self.pending_take_restore.is_some()
     }
 
     pub(super) fn borrow_depth(&self) -> u8 {

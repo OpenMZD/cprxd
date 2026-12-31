@@ -154,13 +154,18 @@ fn decode_reply_body(body: &[u8]) -> DecodedBody {
 
 fn extract_plist_status(decoded: &DecodedBody) -> (Option<i64>, bool) {
     match decoded {
-        DecodedBody::Plist(pl) => match pl.get("status") {
-            None => (None, false),
-            Some(v) => match v.as_i64() {
-                Some(code) => (Some(code), false),
-                None => (None, true),
-            },
-        },
+        DecodedBody::Plist(pl) => {
+            if pl.as_dict().is_none() {
+                return (None, true);
+            }
+            match pl.get("status") {
+                None => (None, false),
+                Some(v) => match v.as_i64() {
+                    Some(code) => (Some(code), false),
+                    None => (None, true),
+                },
+            }
+        }
         DecodedBody::Empty | DecodedBody::DecodeErr(_) => (None, false),
     }
 }
@@ -213,6 +218,11 @@ fn append_reply_body(
             );
         }
         DecodedBody::Plist(pl) => {
+            if pl.as_dict().is_none() {
+                line.push_str(" status=non_dict body=");
+                format_plist_bounded(pl, line, 256);
+                return;
+            }
             match plist_status {
                 Some(code) => {
                     let _ = write!(line, " status={code}");
@@ -239,9 +249,6 @@ fn append_reply_body(
             if !extras.is_empty() {
                 line.push_str(" extra=");
                 format_dict_entries_bounded(&extras, line, 256);
-            } else if pl.as_dict().is_none() {
-                line.push_str(" body=");
-                format_plist_bounded(pl, line, 256);
             }
         }
     }
@@ -524,6 +531,21 @@ mod tests {
         assert!(
             line.contains("cmd=requestUI cseq=3 http=200 body_len=12 decode_err=")
                 && line.contains("raw_preview="),
+            "got: {line}"
+        );
+    }
+
+    #[test]
+    fn non_dict_root_bplist_on_200_ok_emits_reverse_cmd_error() {
+        let mut insp = ReverseReplyInspector::default();
+        let entry = make_entry(11, ReverseCmdTag::RequestUi);
+        let body = bplist::encode(&Plist::Array(vec![Plist::Int(1), Plist::Int(2)])).unwrap();
+        let resp = RtspResponse::ok("11", Some("application/x-apple-binary-plist"), body);
+        let (kind, line) = insp.inspect(&entry, &resp, Instant::now()).unwrap();
+        assert_eq!(kind, EventTelemetryKind::ReverseCmdError);
+        assert!(
+            line.contains("cmd=requestUI cseq=11 http=200")
+                && line.contains("status=non_dict body=[1,2]"),
             "got: {line}"
         );
     }

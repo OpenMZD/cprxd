@@ -7,8 +7,9 @@ use crate::bplist::Plist;
 use crate::events::{EventPriority, ReverseEventSender};
 use crate::rtsp_wire::SessionStopSignal;
 use crate::server::modes::{
-    MAIN_AUDIO_BORROW_NEVER, MAIN_AUDIO_TAKE_NEVER, MainAudioRetakeDecision, WireModesState,
-    build_change_modes_plist, build_main_audio_borrow_never_plist, build_main_audio_unborrow_plist,
+    MAIN_AUDIO_BORROW_NEVER, MAIN_AUDIO_TAKE_NEVER, MainAudioRetakeDecision,
+    PendingMainAudioTakeRestore, WireModesState, build_change_modes_plist,
+    build_main_audio_borrow_never_plist, build_main_audio_unborrow_plist,
     params_requests_main_audio_for_controller, params_updates_main_audio_resource,
 };
 use crate::timesync::TimeSyncBoostHandle;
@@ -27,6 +28,10 @@ pub enum AudioReadyWireAction {
     BorrowNeverDropped,
     UnborrowSent,
     UnborrowDropped,
+    /// Drained active `Borrow` refcount (if any) and restored a host `Take(Accessory, tc, bc)`
+    /// (or subsequent `Untake`) that had been clamped to `Take(Never, Never)` while unready.
+    UnborrowAndRestoreTakeSent,
+    UnborrowAndRestoreTakeDropped,
 }
 
 impl AudioReadyWireAction {
@@ -38,6 +43,8 @@ impl AudioReadyWireAction {
             Self::BorrowNeverDropped => "borrow_main_audio_never_dropped",
             Self::UnborrowSent => "unborrow_main_audio",
             Self::UnborrowDropped => "unborrow_main_audio_dropped",
+            Self::UnborrowAndRestoreTakeSent => "unborrow_and_restore_take_main_audio",
+            Self::UnborrowAndRestoreTakeDropped => "unborrow_and_restore_take_main_audio_dropped",
         }
     }
 }
@@ -53,11 +60,24 @@ pub struct AudioOutputReadyTransition {
     pub updated_modes: Option<WireModesState>,
 }
 
+/// Dispatch status of a host-initiated `ContinuityCommand::ChangeModes`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HostChangeModesStatus {
+    /// No live (`RECORD`-completed) session to deliver to.
+    NoSession,
+    /// Outbound wire `POST /command changeModes` was queued on the Reverse Event channel.
+    WireSent,
+    /// Request was satisfied locally with zero wire TX (e.g. redundant `MainAudio` hold already
+    /// active on iOS, or an empty request) while the Reverse Event channel is open.
+    SuppressedLocal,
+    /// Reverse Event channel was closed; wire transmission dropped.
+    Dropped,
+}
+
 /// Result of sending a host-initiated `ContinuityCommand::ChangeModes` through [`ActiveSessionControl`].
 #[derive(Clone)]
 pub struct HostChangeModesOutcome {
-    pub has_session: bool,
-    pub sent: bool,
+    pub status: HostChangeModesStatus,
     pub main_audio_clamped: bool,
     pub timesync_boost: Option<TimeSyncBoostHandle>,
     pub updated_modes: Option<WireModesState>,
@@ -66,8 +86,7 @@ pub struct HostChangeModesOutcome {
 impl HostChangeModesOutcome {
     fn no_session() -> Self {
         Self {
-            has_session: false,
-            sent: false,
+            status: HostChangeModesStatus::NoSession,
             main_audio_clamped: false,
             timesync_boost: None,
             updated_modes: None,
@@ -123,19 +142,11 @@ impl ActiveSessionControl {
                             updated_modes = clamp_modes_main_audio_borrowed(&active.modes);
                         }
                     }
-                } else if changed || active.main_audio_hold.is_borrowed_hold_active() {
-                    let depth = active.main_audio_hold.borrow_depth().max(1);
-                    let (sent_count, all_sent) = send_unborrow_n(active.event_tx.as_ref(), depth);
-                    if all_sent {
-                        active.main_audio_hold.reset();
-                        wire_action = AudioReadyWireAction::UnborrowSent;
-                    } else {
-                        active.main_audio_hold.consume_unborrows(sent_count);
-                        wire_action = AudioReadyWireAction::UnborrowDropped;
-                    }
+                } else if changed || active.main_audio_hold.has_pending_release() {
+                    wire_action = release_main_audio_hold_on_ready(active, changed);
                 }
             } else if changed {
-                active.main_audio_hold.reset();
+                active.main_audio_hold.clear_retake_budget();
             }
         }
 
@@ -167,7 +178,7 @@ impl ActiveSessionControl {
         let Some(ref mut active) = st.active else {
             return HostChangeModesOutcome::no_session();
         };
-        if active.stop.is_stopped() {
+        if active.stop.is_stopped() || !active.live {
             return HostChangeModesOutcome::no_session();
         }
         let Some(ref tx) = active.event_tx else {
@@ -176,13 +187,25 @@ impl ActiveSessionControl {
         let mut main_audio_clamped = false;
         let mut sending_new_borrow = false;
         let mut sending_take_never = false;
+        let mut clamped_take_restore: Option<Option<PendingMainAudioTakeRestore>> = None;
+        let mut note_untake = false;
         let eff_audio = if !audio_ready && let Some(req_audio) = audio {
             if req_audio.0 == 1 {
                 main_audio_clamped = req_audio != MAIN_AUDIO_TAKE_NEVER;
                 sending_take_never = true;
+                clamped_take_restore = Some(main_audio_clamped.then_some(
+                    PendingMainAudioTakeRestore::TakeConstraints {
+                        take_c: req_audio.1,
+                        borrow_c: req_audio.2,
+                    },
+                ));
                 Some(MAIN_AUDIO_TAKE_NEVER)
             } else {
-                main_audio_clamped = req_audio != MAIN_AUDIO_BORROW_NEVER;
+                // `Borrow` encodes `unborrowConstraint = tc.max(bc)`, so any `Borrow` with
+                // `max(tc, bc) == 1000` is wire-identical to `MAIN_AUDIO_BORROW_NEVER`.
+                let already_borrow_never = req_audio.0 == 3 && req_audio.1.max(req_audio.2) == 1000;
+                main_audio_clamped = !already_borrow_never;
+                note_untake = req_audio.0 == 2;
                 if active.main_audio_hold.is_borrowed_hold_active() {
                     // iOS already holds an active `Borrow(Never)` refcount; suppress duplicate
                     // wire `Borrow` so refcount stays balanced for `Unborrow` on `ready = true`.
@@ -201,16 +224,35 @@ impl ActiveSessionControl {
             || turn_by_turn.is_some()
             || phone_call.is_some()
             || speech.is_some();
-        let sent = if has_wire_payload {
+        let status = if has_wire_payload {
             let pl = build_change_modes_plist(screen, eff_audio, turn_by_turn, phone_call, speech);
-            tx.send_command("changeModes", pl, EventPriority::Control)
+            if tx.send_command("changeModes", pl, EventPriority::Control) {
+                HostChangeModesStatus::WireSent
+            } else {
+                HostChangeModesStatus::Dropped
+            }
+        } else if !tx.is_closed() {
+            HostChangeModesStatus::SuppressedLocal
         } else {
-            !tx.is_closed()
+            HostChangeModesStatus::Dropped
         };
-        if sent && sending_new_borrow {
-            active.main_audio_hold.arm_borrowed();
+        let accepted = matches!(
+            status,
+            HostChangeModesStatus::WireSent | HostChangeModesStatus::SuppressedLocal
+        );
+        if accepted {
+            if sending_new_borrow {
+                active.main_audio_hold.arm_borrowed();
+            }
+            if let Some(restore_update) = clamped_take_restore {
+                active
+                    .main_audio_hold
+                    .set_pending_take_restore(restore_update);
+            } else if note_untake {
+                active.main_audio_hold.note_untake_while_unready();
+            }
         }
-        let updated_modes = if sent && !audio_ready && audio.is_some() {
+        let updated_modes = if accepted && !audio_ready && audio.is_some() {
             if sending_take_never {
                 clamp_modes_main_audio_permanent_accessory(&active.modes)
             } else {
@@ -220,8 +262,7 @@ impl ActiveSessionControl {
             None
         };
         HostChangeModesOutcome {
-            has_session: true,
-            sent,
+            status,
             main_audio_clamped,
             timesync_boost: active.timesync_boost.clone(),
             updated_modes,
@@ -249,14 +290,21 @@ impl ActiveSessionControl {
                 if !audio_ready {
                     if info_advertised_audio_unready {
                         // `GET /info` already established iOS's `MainAudio` `Borrow(Never)`
-                        // (refcount = 1, `entity = 2, permanentEntity = 1`). Sending a second
-                        // `Borrow` here would push iOS's borrow refcount to 2 and leave `MainAudio`
-                        // stuck borrowed after a single `Unborrow` on `audio_output_ready = true`.
+                        // (refcount += 1, `entity = 2, permanentEntity = 1`). Arm additively
+                        // without sending a duplicate wire `Borrow`.
                         active.main_audio_hold.arm_from_info();
                         let snap = {
                             let mut m = active.modes.lock().unwrap_or_else(|e| e.into_inner());
                             m.main_audio_entity = 2;
                             m.main_audio_permanent = 1;
+                            m.clone()
+                        };
+                        return (Some(AudioReadyWireAction::HeldFromInfo), snap);
+                    }
+                    if active.main_audio_hold.is_borrowed_hold_active() {
+                        let snap = {
+                            let mut m = active.modes.lock().unwrap_or_else(|e| e.into_inner());
+                            m.main_audio_entity = 2;
                             m.clone()
                         };
                         return (Some(AudioReadyWireAction::HeldFromInfo), snap);
@@ -278,26 +326,20 @@ impl ActiveSessionControl {
                     return (Some(action), snap);
                 }
                 if info_advertised_audio_unready {
-                    let action = send_unborrow(active.event_tx.as_ref());
-                    if action == AudioReadyWireAction::UnborrowSent {
-                        active.main_audio_hold.reset();
-                    } else {
-                        active.main_audio_hold.arm_from_info();
-                    }
-                    let snap = active
-                        .modes
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .clone();
-                    return (Some(action), snap);
+                    active.main_audio_hold.arm_from_info();
                 }
-                active.main_audio_hold.reset();
+                let action = if active.main_audio_hold.has_pending_release() {
+                    Some(release_main_audio_hold_on_ready(active, false))
+                } else {
+                    active.main_audio_hold.reset();
+                    None
+                };
                 let snap = active
                     .modes
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .clone();
-                return (None, snap);
+                return (action, snap);
             }
         }
         let snap = modes_arc.lock().unwrap_or_else(|e| e.into_inner()).clone();
@@ -344,6 +386,7 @@ impl ActiveSessionControl {
                 && let Some(ref mut active) = st.active
                 && Arc::ptr_eq(&active.stop, stop)
                 && !active.stop.is_stopped()
+                && active.live
             {
                 action = handle_unready_controller_assert(active, &mut m, now);
             }
@@ -387,14 +430,6 @@ fn send_borrow_never(event_tx: Option<&ReverseEventSender>) -> AudioReadyWireAct
     }
 }
 
-fn send_unborrow(event_tx: Option<&ReverseEventSender>) -> AudioReadyWireAction {
-    if send_unborrow_n(event_tx, 1).1 {
-        AudioReadyWireAction::UnborrowSent
-    } else {
-        AudioReadyWireAction::UnborrowDropped
-    }
-}
-
 fn send_unborrow_n(event_tx: Option<&ReverseEventSender>, count: u8) -> (u8, bool) {
     let Some(tx) = event_tx else {
         return (0, false);
@@ -412,6 +447,64 @@ fn send_unborrow_n(event_tx: Option<&ReverseEventSender>, count: u8) -> (u8, boo
         }
     }
     (sent, true)
+}
+
+fn send_pending_take_restore(
+    event_tx: Option<&ReverseEventSender>,
+    restore: PendingMainAudioTakeRestore,
+) -> bool {
+    let Some(tx) = event_tx else {
+        return false;
+    };
+    let transfer = match restore {
+        PendingMainAudioTakeRestore::TakeConstraints { take_c, borrow_c } => (1, take_c, borrow_c),
+        PendingMainAudioTakeRestore::Untake => (2, 100, 100),
+    };
+    tx.send_command(
+        "changeModes",
+        build_change_modes_plist(None, Some(transfer), None, None, None),
+        EventPriority::Control,
+    )
+}
+
+fn release_main_audio_hold_on_ready(
+    active: &mut ActiveSessionInner,
+    changed: bool,
+) -> AudioReadyWireAction {
+    let pending_restore = active.main_audio_hold.pending_take_restore();
+    let unborrow_count = if active.main_audio_hold.borrow_depth() > 0 {
+        active.main_audio_hold.borrow_depth()
+    } else if pending_restore.is_some() {
+        0
+    } else if changed {
+        1
+    } else {
+        return AudioReadyWireAction::None;
+    };
+
+    if unborrow_count > 0 {
+        let (sent_count, all_sent) = send_unborrow_n(active.event_tx.as_ref(), unborrow_count);
+        active.main_audio_hold.consume_unborrows(sent_count);
+        if !all_sent {
+            return if pending_restore.is_some() {
+                AudioReadyWireAction::UnborrowAndRestoreTakeDropped
+            } else {
+                AudioReadyWireAction::UnborrowDropped
+            };
+        }
+    }
+
+    if let Some(restore) = pending_restore {
+        if send_pending_take_restore(active.event_tx.as_ref(), restore) {
+            active.main_audio_hold.reset();
+            AudioReadyWireAction::UnborrowAndRestoreTakeSent
+        } else {
+            AudioReadyWireAction::UnborrowAndRestoreTakeDropped
+        }
+    } else {
+        active.main_audio_hold.reset();
+        AudioReadyWireAction::UnborrowSent
+    }
 }
 
 fn handle_unready_controller_assert(

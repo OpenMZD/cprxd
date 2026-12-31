@@ -488,7 +488,7 @@ Every `LIFE`, `ERROR`, and `BOOT_STAGE` line is recorded into a bounded **`65,53
 
 ## 9. Embedded ARMv7 Build, Dynamic ABI & Conformance Gate
 
-Production ARMv7-A release builds (`./scripts/build-armhf.sh`) enforce:
+Production ARMv7-A release builds (`cargo xtask build-armhf`) enforce:
 
 1. **Footprint & SIMD:** `armv7-unknown-linux-gnueabihf` (`cortex-a9`, `+neon`, VFPv3, stripped release **`< 3.0 MiB`** soft bloat guardrail), zero per-frame heap allocations on Screen/Audio hot loops, zero `Instant::now() - Duration` subtractions.
 2. **glibc Ceiling:** Maximum dynamic `GLIBC_*` version **`<= 2.34`** (`readelf -V`).
@@ -509,7 +509,7 @@ Production ARMv7-A release builds (`./scripts/build-armhf.sh`) enforce:
   - Without `--sim-script`, `cprxd --sim` reads line-oriented triggers from `stdin` (non-blocking) and stays alive cleanly across `stdin` EOF (e.g. `</dev/null`) until `SIGINT`, `SIGTERM`, or `quit`.
   - With `--sim-script <path>`, the entire script is validated fail-closed up front (ignoring blank lines and `#` comments). Include `quit` as the final line for deterministic headless CI exit; omitting `quit` leaves the daemon running until `SIGINT`/`SIGTERM`.
   - With `--sim-auto-attach`, a simulated session attaches automatically `100 ms` after the first `control.sock` client connects.
-- **Cargo feature & installation:** Enabled by default on host builds (`default = ["sim"]`). Minimal embedded ARMv7 release builds (`./scripts/build-armhf-repro.sh`) omit `sim` via `--no-default-features` to keep the embedded binary lean under the `< 3.0 MiB` soft bloat guardrail (opt in via `CPRXD_FEATURES=bluez-dbus,arm-neon,sim` if desired).
+- **Cargo feature & installation:** Enabled by default on host builds (`default = ["sim"]`). Minimal embedded ARMv7 release builds (`cargo xtask build-armhf`) omit `sim` via `--no-default-features` to keep the embedded binary lean under the `< 3.0 MiB` soft bloat guardrail (opt in via `CPRXD_FEATURES=bluez-dbus,arm-neon,sim` if desired).
   - **Prebuilt host binaries (recommended):** Download `cprxd-sim-macos-arm64` plus `cprxd-sim-macos-arm64.sha256` (Apple Silicon macOS) or `cprxd-sim-linux-x86_64` plus `SHA256SUMS` (Linux x86_64, which also covers the ARMv7 release assets) from [GitHub Releases](https://github.com/OpenMZD/cprxd/releases/latest), verify the checksum (`shasum -a 256 -c cprxd-sim-macos-arm64.sha256` on macOS or `grep ' cprxd-sim-linux-x86_64$' SHA256SUMS | sha256sum -c -` on Linux), `chmod +x`, and run `--sim --run-dir /tmp/cprxd-sim --sim-auto-attach`.
   - **Build from release tarball (any host arch):** Because `OpenMZD/cprxd` uses Git's SHA-256 object format, `cargo install --git https://github.com/OpenMZD/cprxd.git cprxd` is not yet supported by Cargo's `libgit2` backend. Instead, download a GitHub `.tar.gz` release archive (`curl -fsSL https://github.com/OpenMZD/cprxd/archive/refs/tags/v0.4.8.tar.gz | tar -xz && cargo install --locked --path cprxd-0.4.8/crates/cprxd`).
 

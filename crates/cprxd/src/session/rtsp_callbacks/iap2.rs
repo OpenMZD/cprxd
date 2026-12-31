@@ -6,6 +6,7 @@ use crate::ipc::{
     CarPlayRouteState, ContinuityEvent, DistanceUnits, NmeaSentenceMask,
 };
 use crate::session::SharedRuntimeState;
+use crate::session::telemetry::RouteGuidanceLogKey;
 use crate::{cprx_err, cprx_info, cprx_life, log};
 use cprx_iap2::control::{
     CallStateUpdateData, Iap2Event, Iap2SessionConfig, Iap2TransportMode, LocationMask,
@@ -66,7 +67,7 @@ fn handle_location_control(
 }
 
 fn handle_route_guidance(state: &SharedRuntimeState, rg: RouteGuidanceUpdateData) {
-    let route_state = map_iap2_route_state(rg.route_state);
+    let mapped_state = map_iap2_route_state(rg.route_state);
     let distance_units = rg.distance_units.map(|u| match u {
         0 => DistanceUnits::Kilometers,
         1 => DistanceUnits::Miles,
@@ -79,6 +80,57 @@ fn handle_route_guidance(state: &SharedRuntimeState, rg: RouteGuidanceUpdateData
         rg.exit_number,
         rg.driving_side_left,
     );
+    let (should_log, include_raw) = state.should_log_route_guidance(RouteGuidanceLogKey {
+        raw_route_state: rg.route_state,
+        mapped_route_state: mapped_state,
+        maneuver,
+        maneuver_raw_code: rg.maneuver_type,
+        junction_exit_angle_deg: rg.junction_exit_angle_deg,
+        road_name: rg.road_name.clone(),
+        current_road_name: rg.current_road.clone(),
+    });
+    if should_log {
+        let state_label = match mapped_state {
+            Some(st) => format!("{st:?}"),
+            None => format!("Unknown({})", rg.route_state),
+        };
+        let action_suffix = if mapped_state.is_none() {
+            " action=skip_ipc"
+        } else {
+            ""
+        };
+        let raw_suffix = if include_raw {
+            format!(" raw=[{}]", format_raw_param_summary(&rg.raw_param_summary))
+        } else {
+            String::new()
+        };
+        cprx_life!(
+            "ROUTE_GUIDANCE_RX",
+            "msg=0x{:04x} state={state_label} raw_state={} has_state={}{action_suffix} mstate={:?} idx={:?} maneuver={:?} raw_code={:?} dist_m={:?} dist_str={:?} units={:?} angle={:?} lhd={:?} jtype={:?} road={:?} cur={:?} src={:?} src_rg={:?}{raw_suffix}",
+            rg.raw_msg_id,
+            rg.route_state,
+            rg.state_param_present,
+            rg.maneuver_state,
+            rg.active_maneuver_index,
+            maneuver,
+            rg.maneuver_type,
+            rg.distance_m,
+            rg.distance_display,
+            distance_units,
+            rg.junction_exit_angle_deg,
+            rg.driving_side_left,
+            rg.junction_type,
+            rg.road_name,
+            rg.current_road,
+            rg.source_name,
+            rg.source_supports_route_guidance
+        );
+    }
+    let Some(route_state) = mapped_state else {
+        // Unknown iAP2 RouteGuidanceState values (>= 7) must never collapse into `NotSet`
+        // (which triggers destructive HUD clearing on hosts).
+        return;
+    };
     let guidance = CarPlayRouteGuidance {
         route_state,
         maneuver,
@@ -96,39 +148,6 @@ fn handle_route_guidance(state: &SharedRuntimeState, rg: RouteGuidanceUpdateData
         junction_exit_angle_deg: rg.junction_exit_angle_deg,
         maneuver_raw_code: rg.maneuver_type,
     };
-    let (should_log, include_raw) = state.should_log_route_guidance(
-        guidance.route_state,
-        guidance.maneuver,
-        guidance.maneuver_raw_code,
-        guidance.junction_exit_angle_deg,
-        guidance.road_name.as_deref(),
-        guidance.current_road_name.as_deref(),
-    );
-    if should_log {
-        let raw_suffix = if include_raw {
-            format!(" raw=[{}]", format_raw_param_summary(&rg.raw_param_summary))
-        } else {
-            String::new()
-        };
-        cprx_life!(
-            "ROUTE_GUIDANCE_RX",
-            "msg=0x{:04x} state={:?} mstate={:?} idx={:?} maneuver={:?} raw_code={:?} dist_m={:?} dist_str={:?} units={:?} angle={:?} lhd={:?} jtype={:?} road={:?} cur={:?}{raw_suffix}",
-            rg.raw_msg_id,
-            guidance.route_state,
-            guidance.maneuver_state,
-            rg.active_maneuver_index,
-            guidance.maneuver,
-            guidance.maneuver_raw_code,
-            guidance.distance_to_maneuver_m,
-            guidance.distance_display,
-            guidance.distance_units,
-            guidance.junction_exit_angle_deg,
-            guidance.driving_side_left,
-            guidance.junction_type,
-            guidance.road_name,
-            guidance.current_road_name
-        );
-    }
     state
         .continuity_out
         .push(ContinuityEvent::RouteGuidance { guidance });
@@ -227,21 +246,22 @@ fn format_raw_param_summary(params: &[(u16, usize)]) -> String {
 }
 
 #[cfg(test)]
-pub(in crate::session) fn map_iap2_route_state(state: u8) -> CarPlayRouteState {
+pub(in crate::session) fn map_iap2_route_state(state: u8) -> Option<CarPlayRouteState> {
     map_iap2_route_state_inner(state)
 }
 
 #[cfg(not(test))]
-fn map_iap2_route_state(state: u8) -> CarPlayRouteState {
+fn map_iap2_route_state(state: u8) -> Option<CarPlayRouteState> {
     map_iap2_route_state_inner(state)
 }
 
-fn map_iap2_route_state_inner(state: u8) -> CarPlayRouteState {
+fn map_iap2_route_state_inner(state: u8) -> Option<CarPlayRouteState> {
     match state {
-        1 | 6 => CarPlayRouteState::Active,
-        2 => CarPlayRouteState::Arrived,
-        3..=5 => CarPlayRouteState::Rerouting,
-        _ => CarPlayRouteState::NotSet,
+        0 => Some(CarPlayRouteState::NotSet),
+        1 | 6 => Some(CarPlayRouteState::Active),
+        2 => Some(CarPlayRouteState::Arrived),
+        3..=5 => Some(CarPlayRouteState::Rerouting),
+        _ => None,
     }
 }
 

@@ -8,7 +8,7 @@ use crate::ipc::{
 use crate::log;
 use crate::session::DaemonRtspCallbacks;
 use crate::session::rtsp_callbacks::{map_iap2_maneuver, map_iap2_route_state};
-use crate::session::telemetry::RouteGuidanceLogState;
+use crate::session::telemetry::{RouteGuidanceLogKey, RouteGuidanceLogState};
 use cprx_iap2::control::{
     Iap2Event, MSG_ROUTE_GUIDANCE_MANEUVER, MSG_ROUTE_GUIDANCE_UPDATE, RouteGuidanceUpdateData,
 };
@@ -19,14 +19,15 @@ use std::time::{Duration, Instant};
 
 fn assert_route_states() {
     for (raw, expected) in [
-        (0u8, CarPlayRouteState::NotSet),
-        (1, CarPlayRouteState::Active),
-        (2, CarPlayRouteState::Arrived),
-        (3, CarPlayRouteState::Rerouting),
-        (4, CarPlayRouteState::Rerouting),
-        (5, CarPlayRouteState::Rerouting),
-        (6, CarPlayRouteState::Active),
-        (99, CarPlayRouteState::NotSet),
+        (0u8, Some(CarPlayRouteState::NotSet)),
+        (1, Some(CarPlayRouteState::Active)),
+        (2, Some(CarPlayRouteState::Arrived)),
+        (3, Some(CarPlayRouteState::Rerouting)),
+        (4, Some(CarPlayRouteState::Rerouting)),
+        (5, Some(CarPlayRouteState::Rerouting)),
+        (6, Some(CarPlayRouteState::Active)),
+        (7, None),
+        (99, None),
     ] {
         assert_eq!(map_iap2_route_state(raw), expected);
     }
@@ -151,47 +152,78 @@ fn assert_route_guidance_json_compat() {
 fn assert_route_guidance_log_rate_limiting() {
     let mut rlog = RouteGuidanceLogState::default();
     let t0 = Instant::now();
-    let sig_a = (
-        CarPlayRouteState::Active,
-        CarPlayManeuverType::Right,
-        Some(2),
-        None,
-        Some("Elm St".to_string()),
-        Some("Oak Ave".to_string()),
-    );
+    let key_a = RouteGuidanceLogKey {
+        raw_route_state: 1,
+        mapped_route_state: Some(CarPlayRouteState::Active),
+        maneuver: CarPlayManeuverType::Right,
+        maneuver_raw_code: Some(2),
+        junction_exit_angle_deg: None,
+        road_name: Some("Elm St".to_string()),
+        current_road_name: Some("Oak Ave".to_string()),
+    };
     for i in 0..8 {
         assert_eq!(
-            rlog.on_route_guidance(t0 + Duration::from_millis(i * 100), sig_a.clone()),
+            rlog.on_route_guidance(t0 + Duration::from_millis(i * 100), key_a.clone()),
             (true, true),
             "initial frame {i} must log with raw summary"
         );
     }
     assert!(!rlog.on_cached_maneuver());
     assert_eq!(
-        rlog.on_route_guidance(t0 + Duration::from_millis(900), sig_a.clone()),
+        rlog.on_route_guidance(t0 + Duration::from_millis(900), key_a.clone()),
         (false, false)
     );
-    let sig_b = (
-        CarPlayRouteState::Active,
-        CarPlayManeuverType::RoundaboutExit { exit_number: 2 },
-        Some(29),
-        Some(-90),
-        Some("Elm St".to_string()),
-        Some("Oak Ave".to_string()),
-    );
+    let key_b = RouteGuidanceLogKey {
+        raw_route_state: 1,
+        mapped_route_state: Some(CarPlayRouteState::Active),
+        maneuver: CarPlayManeuverType::RoundaboutExit { exit_number: 2 },
+        maneuver_raw_code: Some(29),
+        junction_exit_angle_deg: Some(-90),
+        road_name: Some("Elm St".to_string()),
+        current_road_name: Some("Oak Ave".to_string()),
+    };
     assert_eq!(
-        rlog.on_route_guidance(t0 + Duration::from_millis(950), sig_b.clone()),
+        rlog.on_route_guidance(t0 + Duration::from_millis(950), key_b.clone()),
         (true, false)
     );
     assert_eq!(
-        rlog.on_route_guidance(t0 + Duration::from_millis(3_000), sig_b),
+        rlog.on_route_guidance(t0 + Duration::from_millis(3_000), key_b.clone()),
         (true, false)
+    );
+    // Past frame 8, any raw route_state transition (e.g. 1 -> 5, 5 -> 6, 6 -> 0, or unknown 7)
+    // MUST still log WITH raw=[...] param summary.
+    let key_reroute = RouteGuidanceLogKey {
+        raw_route_state: 5,
+        mapped_route_state: Some(CarPlayRouteState::Rerouting),
+        ..key_b.clone()
+    };
+    assert_eq!(
+        rlog.on_route_guidance(t0 + Duration::from_millis(3_050), key_reroute),
+        (true, true)
+    );
+    let key_proceed = RouteGuidanceLogKey {
+        raw_route_state: 6,
+        mapped_route_state: Some(CarPlayRouteState::Active),
+        ..key_b.clone()
+    };
+    assert_eq!(
+        rlog.on_route_guidance(t0 + Duration::from_millis(3_100), key_proceed),
+        (true, true)
+    );
+    let key_unknown = RouteGuidanceLogKey {
+        raw_route_state: 7,
+        mapped_route_state: None,
+        ..key_b
+    };
+    assert_eq!(
+        rlog.on_route_guidance(t0 + Duration::from_millis(3_150), key_unknown),
+        (true, true)
     );
     assert!(rlog.on_unhandled_msg(0x5555));
     assert!(!rlog.on_unhandled_msg(0x5555));
     rlog.reset();
     assert!(rlog.on_unhandled_msg(0x5555));
-    assert_eq!(rlog.on_route_guidance(t0, sig_a), (true, true));
+    assert_eq!(rlog.on_route_guidance(t0, key_a), (true, true));
 }
 
 #[test]
@@ -207,6 +239,7 @@ fn route_guidance_maps_all_maneuvers_0_to_53_route_states_and_backward_compat_js
     cb.on_wifi_iap2_event(Iap2Event::RouteGuidance(Box::new(
         RouteGuidanceUpdateData {
             route_state: 1,
+            state_param_present: true,
             maneuver_state: Some(2),
             current_road: Some("Oak Ave".into()),
             destination: Some("Airport".into()),
@@ -215,6 +248,8 @@ fn route_guidance_maps_all_maneuvers_0_to_53_route_states_and_backward_compat_js
             distance_display: Some("150 m".into()),
             distance_units: Some(2),
             active_maneuver_index: Some(1),
+            source_name: Some("Maps".into()),
+            source_supports_route_guidance: Some(true),
             maneuver_type: Some(29),
             road_name: Some("Elm St".into()),
             driving_side_left: Some(true),
@@ -261,6 +296,10 @@ fn route_guidance_maps_all_maneuvers_0_to_53_route_states_and_backward_compat_js
     assert!(diag.lines.iter().any(|l| {
         l.contains("ROUTE_GUIDANCE_RX:")
             && l.contains("msg=0x5201")
+            && l.contains("raw_state=1")
+            && l.contains("has_state=true")
+            && l.contains("src=Some(\"Maps\")")
+            && l.contains("src_rg=Some(true)")
             && l.contains("raw=[0x0001:1,0x000a:8,0x000d:2]")
     }));
     assert!(diag.lines.iter().any(|l| {
@@ -278,6 +317,102 @@ fn route_guidance_maps_all_maneuvers_0_to_53_route_states_and_backward_compat_js
     assert_eq!(MSG_ROUTE_GUIDANCE_MANEUVER, 0x5202);
 
     assert_route_guidance_log_rate_limiting();
+
+    stop.store(true, Ordering::SeqCst);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn route_guidance_unknown_raw_state_skips_not_set_and_logs_raw_past_frame_8() {
+    let (dir, st, stop) = make_test_state("route-guidance-unknown-state");
+    let cb = DaemonRtspCallbacks {
+        state: Arc::clone(&st),
+    };
+
+    // Burn through the initial 8-frame window with active guidance updates.
+    for i in 0..9u32 {
+        cb.on_wifi_iap2_event(Iap2Event::RouteGuidance(Box::new(
+            RouteGuidanceUpdateData {
+                route_state: 1,
+                state_param_present: i == 0,
+                distance_m: Some(1_000 - i * 20),
+                road_name: Some("State St".into()),
+                source_name: Some("Maps".into()),
+                source_supports_route_guidance: Some(true),
+                maneuver_type: Some(1),
+                raw_msg_id: MSG_ROUTE_GUIDANCE_UPDATE,
+                raw_param_summary: vec![(0x000A, 4)],
+                ..Default::default()
+            },
+        )));
+    }
+    let initial_evs = st.continuity_out.drain_all();
+    assert_eq!(initial_evs.len(), 9);
+
+    // Frame 10 (well past frame 8): unknown raw_state = 7 MUST log loudly with raw=[...] and
+    // skip emitting ContinuityEvent::RouteGuidance (never collapsing into NotSet).
+    cb.on_wifi_iap2_event(Iap2Event::RouteGuidance(Box::new(
+        RouteGuidanceUpdateData {
+            route_state: 7,
+            state_param_present: true,
+            distance_m: Some(800),
+            road_name: Some("State St".into()),
+            source_name: Some("Maps".into()),
+            source_supports_route_guidance: Some(true),
+            maneuver_type: Some(1),
+            raw_msg_id: MSG_ROUTE_GUIDANCE_UPDATE,
+            raw_param_summary: vec![(0x0000, 2), (0x0001, 1), (0x000A, 4)],
+            ..Default::default()
+        },
+    )));
+    assert!(
+        st.continuity_out.drain_all().is_empty(),
+        "unknown raw_state >= 7 must not emit destructive NotSet IPC event"
+    );
+
+    // Frame 11 (past frame 8): explicit cancel raw_state = 0 emits NotSet AND logs raw=[...].
+    cb.on_wifi_iap2_event(Iap2Event::RouteGuidance(Box::new(
+        RouteGuidanceUpdateData {
+            route_state: 0,
+            state_param_present: true,
+            source_name: Some("Maps".into()),
+            source_supports_route_guidance: Some(true),
+            raw_msg_id: MSG_ROUTE_GUIDANCE_UPDATE,
+            raw_param_summary: vec![(0x0000, 2), (0x0001, 1)],
+            ..Default::default()
+        },
+    )));
+    let cancel_evs = st.continuity_out.drain_all();
+    assert_eq!(cancel_evs.len(), 1);
+    let ContinuityEvent::RouteGuidance { guidance } = &cancel_evs[0] else {
+        panic!("expected RouteGuidance on explicit raw_state=0 cancel");
+    };
+    assert_eq!(guidance.route_state, CarPlayRouteState::NotSet);
+
+    let diag = log::snapshot_diag(0, 0);
+    assert!(
+        diag.lines.iter().any(|l| {
+            l.contains("ROUTE_GUIDANCE_RX:")
+                && l.contains("state=Unknown(7)")
+                && l.contains("raw_state=7")
+                && l.contains("has_state=true")
+                && l.contains("action=skip_ipc")
+                && l.contains("src=Some(\"Maps\")")
+                && l.contains("src_rg=Some(true)")
+                && l.contains("raw=[0x0000:2,0x0001:1,0x000a:4]")
+        }),
+        "expected loud Unknown(7) ROUTE_GUIDANCE_RX log with raw params past frame 8"
+    );
+    assert!(
+        diag.lines.iter().any(|l| {
+            l.contains("ROUTE_GUIDANCE_RX:")
+                && l.contains("state=NotSet")
+                && l.contains("raw_state=0")
+                && l.contains("has_state=true")
+                && l.contains("raw=[0x0000:2,0x0001:1]")
+        }),
+        "expected raw_state=0 transition log with raw params past frame 8"
+    );
 
     stop.store(true, Ordering::SeqCst);
     let _ = std::fs::remove_dir_all(&dir);

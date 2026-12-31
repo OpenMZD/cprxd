@@ -154,7 +154,7 @@ impl MixerCore {
     ) -> MixerEdgeEvents {
         let was_preempted = self.is_siri_or_call();
         match lane {
-            MixerLane::AltPrompt => self.alt_state.on_opened(),
+            MixerLane::AltPrompt => self.alt_state.on_opened(&self.alt),
             MixerLane::Voice => {
                 self.open_voice_streams += 1;
                 if !was_preempted {
@@ -365,6 +365,20 @@ impl MixerCore {
         self.media_state.has_draining_or_fade(&self.media)
             || self.alt.is_drainable()
             || self.voice.is_drainable()
+    }
+
+    /// Returns `true` when `AltPrompt` or `Media` is ready to drain (or about to auto-flush a
+    /// short chime) while `Voice` / speech preemption is inactive, signaling `MixerWorker` to
+    /// pre-fill an empty ALSA DMA ring with silence before popping `mix_period()`.
+    ///
+    /// Keeping `Voice` excluded preserves 0 ms instant attack for Siri chimes and telephony.
+    pub(super) fn should_prime_cold_dma(&self, now_ms: u64) -> bool {
+        if !self.voice.is_empty() || self.is_siri_or_call() {
+            return false;
+        }
+        self.media_state.has_draining_or_fade(&self.media)
+            || self.alt.is_drainable()
+            || self.alt_state.is_short_chime_flush_due(&self.alt, now_ms)
     }
 
     pub fn should_close_idle(&self, now_ms: u64) -> bool {

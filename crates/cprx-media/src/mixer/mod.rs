@@ -34,8 +34,12 @@ pub const PREFILL_FRAMES: usize = 3_360; // 70 ms @ 48 kHz
 /// (`JBL = 1000 ms`), absorbing iOS `420–450 ms` burst/quiet cycles with `>= 100 ms` margin.
 pub const MAIN_HIGH_PREFILL_FRAMES: usize = 26_400; // 550 ms @ 48 kHz
 /// 80 ms jitter prefill for `AltPrompt (101)` spoken nav/alerts (matching iOS negotiated `80 ms`
-/// `latency_ms` so `50–80 ms` 2.4 GHz Wi-Fi jitter bursts never hitch spoken navigation).
+/// `latency_ms` so `50-80 ms` 2.4 GHz Wi-Fi jitter bursts never hitch spoken navigation).
 pub const ALT_PREFILL_FRAMES: usize = 3_840; // 80 ms @ 48 kHz
+/// Safety ceiling (`100 ms @ 48 kHz`) on silent pre-priming of a freshly opened or dropped ALSA
+/// DMA ring before popping `AltPrompt`/`Media` periods so cold ALSA open never steals the lane's
+/// software jitter cushion while preventing runaway latency on huge fallback DMA buffers.
+pub const MAX_COLD_DMA_PRIME_FRAMES: usize = 4_800; // 100 ms @ 48 kHz
 /// Flush timeout for short `< 80 ms` `AltPrompt` alert chimes if no follow-up packet arrives
 /// while the stream remains open (short chimes also flush immediately on stream close).
 pub const ALT_SHORT_CHIME_FLUSH_MS: u64 = 80;

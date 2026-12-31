@@ -4,8 +4,8 @@
 use super::core::MixerCore;
 use super::engine::{MixerCallbacks, MixerShared};
 use super::{
-    AudioRingStats, MixerEdgeEvents, PERIOD_FRAMES, RING_STATS_ALERT_INTERVAL,
-    RING_STATS_LOG_INTERVAL, XRUN_LOG_INTERVAL,
+    AudioRingStats, MAX_COLD_DMA_PRIME_FRAMES, MixerEdgeEvents, PERIOD_FRAMES,
+    RING_STATS_ALERT_INTERVAL, RING_STATS_LOG_INTERVAL, XRUN_LOG_INTERVAL,
 };
 use crate::alsa::StereoPlaybackSink;
 use std::sync::Arc;
@@ -76,6 +76,8 @@ pub(super) struct MixerWorker<S: StereoPlaybackSink> {
     sink: S,
     open_err_logged: bool,
     was_open: bool,
+    dma_primed: bool,
+    dma_filled_frames: usize,
     last_xrun_log: Option<Instant>,
     suppressed_xruns: u32,
     ring_stats: RingStatsTracker,
@@ -90,10 +92,42 @@ impl<S: StereoPlaybackSink> MixerWorker<S> {
             sink,
             open_err_logged: false,
             was_open,
+            dma_primed: was_open,
+            dma_filled_frames: 0,
             last_xrun_log: None,
             suppressed_xruns: 0,
             ring_stats: RingStatsTracker::new(),
         }
+    }
+
+    fn reset_dma_fill(&mut self) {
+        self.dma_primed = false;
+        self.dma_filled_frames = 0;
+    }
+
+    fn check_alsa_opened(&mut self) {
+        let is_open_now = self.sink.is_open();
+        if !self.was_open
+            && is_open_now
+            && let Some(info) = self.sink.stream_info()
+        {
+            self.shared.cb.on_alsa_opened(info);
+        }
+        self.was_open = is_open_now;
+    }
+
+    fn handle_sink_error(&mut self, err: &std::io::Error) {
+        if !self.open_err_logged {
+            self.shared
+                .cb
+                .on_audio_error(&format!("ALSA playback error: {err}"));
+            self.open_err_logged = true;
+        }
+        self.sink.close();
+        self.drain_xruns();
+        self.was_open = false;
+        self.reset_dma_fill();
+        self.backoff_on_write_error();
     }
 
     fn drain_xruns(&mut self) {
@@ -136,38 +170,65 @@ impl<S: StereoPlaybackSink> MixerWorker<S> {
         }
     }
 
+    fn write_frames_checked(&mut self, period_buf: &[i16]) -> bool {
+        let written = match self.sink.write_frames(period_buf) {
+            Ok(n) => n,
+            Err(e) => {
+                self.handle_sink_error(&e);
+                return false;
+            }
+        };
+        self.dma_filled_frames = self.dma_filled_frames.saturating_add(written);
+        self.shared.aec_ref.push_stereo_48k_if_active(period_buf);
+        self.open_err_logged = false;
+        self.check_alsa_opened();
+        self.drain_xruns();
+        true
+    }
+
+    /// Pre-fills a freshly opened or dropped ALSA DMA ring with silence before popping
+    /// `AltPrompt`/`Media` audio so non-blocking cold DMA writes do not drain the lane's
+    /// software jitter prefill cushion in < 1 ms.
+    fn prime_cold_dma_with_silence(&mut self) -> bool {
+        if let Err(e) = self.sink.ensure_open() {
+            self.handle_sink_error(&e);
+            return false;
+        }
+        self.open_err_logged = false;
+        self.check_alsa_opened();
+        let target_frames = self
+            .sink
+            .stream_info()
+            .map_or(0, |info| info.buffer_frames)
+            .min(MAX_COLD_DMA_PRIME_FRAMES);
+        let rem_periods = target_frames.saturating_sub(self.dma_filled_frames) / PERIOD_FRAMES;
+        if rem_periods > 0 {
+            let silence = [0i16; PERIOD_FRAMES * 2];
+            for _ in 0..rem_periods {
+                if self.stop.load(Ordering::Acquire)
+                    || self.shared.flush_pending.load(Ordering::Acquire)
+                {
+                    return false;
+                }
+                if !self.write_frames_checked(&silence) {
+                    return false;
+                }
+            }
+        }
+        self.dma_primed = true;
+        true
+    }
+
     fn write_period_or_close(&mut self, period_buf: &[i16], should_close: bool) -> bool {
         if should_close {
             self.sink.close();
             self.drain_xruns();
             self.was_open = false;
             self.open_err_logged = false;
+            self.reset_dma_fill();
             return true;
         }
-        if let Err(e) = self.sink.write_frames(period_buf) {
-            if !self.open_err_logged {
-                self.shared
-                    .cb
-                    .on_audio_error(&format!("ALSA playback error: {e}"));
-                self.open_err_logged = true;
-            }
-            self.sink.close();
-            self.drain_xruns();
-            self.was_open = false;
-            self.backoff_on_write_error();
-            return false;
-        }
-        self.shared.aec_ref.push_stereo_48k_if_active(period_buf);
-        self.open_err_logged = false;
-        let is_open_now = self.sink.is_open();
-        if !self.was_open
-            && is_open_now
-            && let Some(info) = self.sink.stream_info()
-        {
-            self.shared.cb.on_alsa_opened(info);
-        }
-        self.was_open = is_open_now;
-        self.drain_xruns();
+        let _ = self.write_frames_checked(period_buf);
         false
     }
 
@@ -176,20 +237,24 @@ impl<S: StereoPlaybackSink> MixerWorker<S> {
         let mut period_buf = [0i16; PERIOD_FRAMES * 2];
 
         while !self.stop.load(Ordering::Acquire) {
-            let now = mono_ms();
-            if self.shared.flush_pending.swap(false, Ordering::AcqRel) {
-                let can_drop = self
-                    .shared
-                    .core
-                    .lock()
-                    .map(|mut c| c.flush_media())
-                    .unwrap_or(false);
-                if can_drop {
-                    self.sink.drop_and_prepare();
+            let Some((had_audio, should_close, edges, ring_emit)) = (loop {
+                if self.stop.load(Ordering::Acquire) {
+                    break None;
                 }
-            }
+                let now = mono_ms();
+                if self.shared.flush_pending.swap(false, Ordering::AcqRel) {
+                    let can_drop = self
+                        .shared
+                        .core
+                        .lock()
+                        .map(|mut c| c.flush_media())
+                        .unwrap_or(false);
+                    if can_drop {
+                        self.sink.drop_and_prepare();
+                        self.reset_dma_fill();
+                    }
+                }
 
-            let (had_audio, should_close, edges, ring_emit) = loop {
                 let Ok(mut c) = self.shared.core.lock() else {
                     self.sink.close();
                     self.drain_xruns();
@@ -198,12 +263,22 @@ impl<S: StereoPlaybackSink> MixerWorker<S> {
                 if c.take_preempt_alsa_drop(self.sink.is_open()) {
                     drop(c);
                     self.sink.drop_and_prepare();
+                    self.reset_dma_fill();
+                    continue;
+                }
+                if !self.dma_primed && c.should_prime_cold_dma(now) {
+                    drop(c);
+                    if !self.prime_cold_dma_with_silence() {
+                        break None;
+                    }
                     continue;
                 }
                 let (had, ed) = c.mix_period(&mut period_buf, now);
                 let idle = c.should_close_idle(now);
                 let emit = self.ring_stats.poll(&mut c, Instant::now());
-                break (had, idle, ed, emit);
+                break Some((had, idle, ed, emit));
+            }) else {
+                continue;
             };
             dispatch_edges(&*self.shared.cb, edges);
             if let Some(stats) = ring_emit {

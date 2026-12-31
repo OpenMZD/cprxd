@@ -56,17 +56,17 @@ cargo run -p cprxd -- --sim --run-dir /tmp/cprxd-sim --sim-auto-attach
 
 ### Installing Prebuilt Host Simulator Binaries (macOS ARM64 & Linux x86_64)
 
-Each GitHub Release publishes standalone, stripped host simulator binaries alongside the reproducible ARMv7 target assets (`cprxd-armhf`, `cprxd-layer-<ver>.tar.zst`, and `cprxd-sim-linux-x86_64` are verified in `SHA256SUMS`; `cprxd-sim-macos-arm64` is verified in its companion `cprxd-sim-macos-arm64.sha256` file):
+Each GitHub Release publishes standalone, stripped host simulator binaries alongside the reproducible ARMv7 target assets, all verified in a single `SHA256SUMS` manifest:
 
 ```bash
-# Apple Silicon macOS (verified via cprxd-sim-macos-arm64.sha256):
+# Apple Silicon macOS:
 curl -fsSLO https://github.com/OpenMZD/cprxd/releases/latest/download/cprxd-sim-macos-arm64
-curl -fsSLO https://github.com/OpenMZD/cprxd/releases/latest/download/cprxd-sim-macos-arm64.sha256
-shasum -a 256 -c cprxd-sim-macos-arm64.sha256
+curl -fsSLO https://github.com/OpenMZD/cprxd/releases/latest/download/SHA256SUMS
+grep ' cprxd-sim-macos-arm64$' SHA256SUMS | shasum -a 256 -c -
 chmod +x cprxd-sim-macos-arm64
 ./cprxd-sim-macos-arm64 --sim --run-dir /tmp/cprxd-sim --sim-auto-attach
 
-# Linux x86_64 (verified via SHA256SUMS, alongside ARMv7 release assets):
+# Linux x86_64:
 curl -fsSLO https://github.com/OpenMZD/cprxd/releases/latest/download/cprxd-sim-linux-x86_64
 curl -fsSLO https://github.com/OpenMZD/cprxd/releases/latest/download/SHA256SUMS
 grep ' cprxd-sim-linux-x86_64$' SHA256SUMS | sha256sum -c -

@@ -26,3 +26,5 @@
 {"v":1,"ts_ms":1026,"cmd":{"type":"set_nav_split","enabled":true,"hold":true}}
 {"v":1,"ts_ms":1027,"cmd":{"type":"set_audio_output_ready","ready":false}}
 {"v":1,"ts_ms":1028,"cmd":{"type":"set_audio_output_ready","ready":true}}
+{"v":1,"ts_ms":1029,"cmd":{"type":"set_media_muted","muted":true}}
+{"v":1,"ts_ms":1030,"cmd":{"type":"set_media_muted","muted":false}}

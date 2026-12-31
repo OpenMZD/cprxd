@@ -41,6 +41,12 @@ pub(super) struct SimActivePeer {
     pub(super) vpu_stream: Option<UnixStream>,
 }
 
+pub(super) struct SimAudioState {
+    pub(super) alt_audio_active: bool,
+    pub(super) output_ready: bool,
+    pub(super) media_muted: bool,
+}
+
 pub(super) struct SimState {
     pub(super) opts: SimOptions,
     pub(super) active_peer: Option<SimActivePeer>,
@@ -50,9 +56,8 @@ pub(super) struct SimState {
     pub(super) last_bt_mac: String,
     pub(super) paired_macs: Vec<String>,
     pub(super) wifi_priority: bool,
-    pub(super) alt_audio_active: bool,
+    pub(super) audio: SimAudioState,
     pub(super) location: SimLocationState,
-    pub(super) audio_output_ready: bool,
     pub(super) modes: ModeStateSnapshot,
     pub(super) call: CarPlayCallState,
     pub(super) guidance: Option<CarPlayRouteGuidance>,
@@ -61,6 +66,7 @@ pub(super) struct SimState {
 
 impl SimState {
     pub(super) fn new(cfg: &EnvConfig) -> Self {
+        let output_ready = !cfg.audio.start_audio_output_unready;
         Self {
             opts: SimOptions {
                 run_dir: cfg.run_dir.clone(),
@@ -76,10 +82,13 @@ impl SimState {
             last_bt_mac: DEFAULT_BT_MAC.into(),
             paired_macs: Vec::new(),
             wifi_priority: false,
-            alt_audio_active: false,
+            audio: SimAudioState {
+                alt_audio_active: false,
+                output_ready,
+                media_muted: false,
+            },
             location: SimLocationState::default(),
-            audio_output_ready: !cfg.audio.start_audio_output_unready,
-            modes: Self::base_modes(false, !cfg.audio.start_audio_output_unready),
+            modes: Self::base_modes(false, output_ready),
             call: Self::idle_call(),
             guidance: None,
             stats: SimRunStats::default(),
@@ -126,7 +135,7 @@ impl SimState {
             },
         ];
         if self.is_connected() {
-            if self.alt_audio_active {
+            if self.audio.alt_audio_active {
                 evs.push(ContinuityEvent::AltAudioState { active: true });
             }
             if self.call.status != CallStatus::Idle {
@@ -223,7 +232,7 @@ impl SimState {
             vpu_stream: None,
         });
         self.wifi_priority = true;
-        self.modes = Self::base_modes(true, self.audio_output_ready);
+        self.modes = Self::base_modes(true, self.audio.output_ready);
         log::inc_sessions_connected();
         self.touch_carplay_incoming();
         self.write_synthetic_vpu_keyframe();
@@ -242,7 +251,7 @@ impl SimState {
         let ended_session_id = self.active_peer.take().map(|p| p.session_id);
         self.clear_carplay_incoming();
         self.clear_session_substates(server);
-        self.modes = Self::base_modes(false, self.audio_output_ready);
+        self.modes = Self::base_modes(false, self.audio.output_ready);
         self.wifi_priority = false;
         if let Some(id) = ended_session_id {
             self.last_ended_session_id = id;

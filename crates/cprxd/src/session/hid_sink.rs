@@ -11,7 +11,7 @@ use cprx_hid::pulse::{HidPulseQueue, HidPulseSpec, HidPulseStep};
 use cprx_hid::touch::{TouchReport, build_touch_tap_report};
 use cprx_hid::wake::WakeNotifier;
 use cprx_media::alsa::AlsaStreamInfo;
-use cprx_media::mixer::{AudioRingStats, MixerCallbacks};
+use cprx_media::mixer::{AudioRingStats, AutoUnduckReason, MixerCallbacks};
 use cprx_media::screen::ScreenCallbacks;
 use cprx_rtsp::events::ReverseEventSender;
 use cprx_rtsp::timesync::TimeSyncBoostHandle;
@@ -177,8 +177,12 @@ pub struct DaemonMixerCallbacks {
 }
 
 impl MixerCallbacks for DaemonMixerCallbacks {
-    fn on_alt_audio_state(&self, active: bool) {
-        cprx_life!("CARPLAY_ALT_AUDIO_STATE", "active={active}");
+    fn on_alt_audio_state(&self, active: bool, wait_ms: u64) {
+        if active {
+            cprx_life!("CARPLAY_ALT_AUDIO_STATE", "active=true wait_ms={wait_ms}");
+        } else {
+            cprx_life!("CARPLAY_ALT_AUDIO_STATE", "active=false");
+        }
         self.state
             .continuity_out
             .push(ContinuityEvent::AltAudioState { active });
@@ -186,6 +190,14 @@ impl MixerCallbacks for DaemonMixerCallbacks {
 
     fn on_nav_split_state(&self, active: bool) {
         cprx_life!("CARPLAY_AUDIO_NAV_SPLIT", "active={active}");
+    }
+
+    fn on_auto_unduck(&self, reason: AutoUnduckReason) {
+        let reason_str = match reason {
+            AutoUnduckReason::AltGrace => "alt_grace",
+            AutoUnduckReason::Watchdog => "watchdog",
+        };
+        cprx_life!("CARPLAY_AUDIO_UNDUCK", "reason={reason_str}");
     }
 
     fn on_audio_error(&self, msg: &str) {

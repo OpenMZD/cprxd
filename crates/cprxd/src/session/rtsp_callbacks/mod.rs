@@ -332,10 +332,7 @@ impl RtspCallbacks for DaemonRtspCallbacks {
         self.state.reset_hid_session_flags();
         self.state.mark_hid_session_reset();
         media::close_all_audio_streams(&self.state);
-        self.state.media.clear_nav_split_hold();
-        if let Some(m) = self.state.audio_mixer() {
-            m.reset_session();
-        }
+        self.state.media.reset_audio_session();
         if !ended_out.from_disconnect_cmd && !self.state.is_mdns_autoconnect_suppressed() {
             self.state.clear_ctrl_inviter_pause();
             #[cfg(target_os = "linux")]
@@ -396,24 +393,31 @@ impl RtspCallbacks for DaemonRtspCallbacks {
     }
 
     fn on_duck_audio(&self, volume_db: f64, duration_ms: f64) {
-        let hw_split_bypass = self
+        let tel = self
             .state
             .audio_mixer()
             .map(|m| m.on_duck_audio(volume_db, duration_ms))
-            .unwrap_or(false);
+            .unwrap_or_else(|| cprx_media::mixer::DuckTelemetry {
+                hw_split_bypass: false,
+                media_muted: self.state.media.is_media_muted(),
+            });
         cprx_life!(
             "CARPLAY_AUDIO_DUCK",
-            "volume_db={volume_db:.1} duration_ms={duration_ms:.0} hw_split_bypass={hw_split_bypass}"
+            "volume_db={volume_db:.1} duration_ms={duration_ms:.0} hw_split_bypass={} media_muted={}",
+            tel.hw_split_bypass,
+            tel.media_muted
         );
     }
 
     fn on_unduck_audio(&self, volume_db: f64, duration_ms: f64) {
-        if let Some(m) = self.state.audio_mixer() {
-            m.on_unduck_audio(volume_db, duration_ms);
-        }
+        let media_muted = self
+            .state
+            .audio_mixer()
+            .map(|m| m.on_unduck_audio(volume_db, duration_ms))
+            .unwrap_or_else(|| self.state.media.is_media_muted());
         cprx_life!(
             "CARPLAY_AUDIO_UNDUCK",
-            "volume_db={volume_db:.1} duration_ms={duration_ms:.0}"
+            "volume_db={volume_db:.1} duration_ms={duration_ms:.0} media_muted={media_muted}"
         );
     }
 

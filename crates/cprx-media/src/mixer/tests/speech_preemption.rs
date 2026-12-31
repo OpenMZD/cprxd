@@ -242,22 +242,27 @@ fn preemption_with_open_idle_alt_prompt_allows_alsa_drop_while_active_alt_fades_
     // must fade click-free from post-split (0, 6000) -> (0, 0) with ZERO Ch 0 Left Media spike!
     let mut m_active_alt = MixerCore::new(true);
     m_active_alt.on_stream_opened(MixerLane::Media, 100);
-    let stereo_media = stereo_tone(PREFILL_FRAMES + PERIOD_FRAMES * 20, 10_000, 2_000);
+    let stereo_media = stereo_tone(PREFILL_FRAMES + PERIOD_FRAMES * 30, 10_000, 2_000);
     m_active_alt.push_pcm(MixerLane::Media, &stereo_media, 100);
     let _ = m_active_alt.on_duck_audio(-14.0, 500.0, 100);
-    let _ = m_active_alt.mix_period(&mut out, 110);
-    let (_, e_split) = m_active_alt.mix_period(&mut out, 120);
-    assert_eq!(e_split.alt_audio_state, Some(true));
+    let mut fired_split = false;
+    for step in 1..=8u64 {
+        let (_, ed) = m_active_alt.mix_period(&mut out, 100 + step * 10);
+        if ed.alt_audio_state == Some(true) {
+            fired_split = true;
+        }
+    }
+    assert!(fired_split);
     assert!((m_active_alt.split_alpha() - 1.0).abs() < 0.001);
 
-    m_active_alt.on_stream_opened(MixerLane::AltPrompt, 125);
+    m_active_alt.on_stream_opened(MixerLane::AltPrompt, 185);
     let nav_prompt = stereo_tone(ALT_PREFILL_FRAMES, 4_000, 4_000);
-    m_active_alt.push_pcm(MixerLane::AltPrompt, &nav_prompt, 125);
-    let _ = m_active_alt.mix_period(&mut out, 130);
+    m_active_alt.push_pcm(MixerLane::AltPrompt, &nav_prompt, 185);
+    let _ = m_active_alt.mix_period(&mut out, 190);
     assert_eq!(out[0], 4_000);
     assert!((out[1] - 6_000).abs() <= 10);
 
-    let e_preempt = m_active_alt.set_modes_preemption(true, 135);
+    let e_preempt = m_active_alt.set_modes_preemption(true, 195);
     assert_eq!(e_preempt.alt_audio_state, Some(false));
     assert_eq!(e_preempt.nav_split_state, Some(false));
     assert_eq!(m_active_alt.media_ring_frames(), 0);
@@ -267,7 +272,7 @@ fn preemption_with_open_idle_alt_prompt_allows_alsa_drop_while_active_alt_fades_
     );
     assert!(m_active_alt.media_declick_fade().is_active());
 
-    let (had_mix, _) = m_active_alt.mix_period(&mut out, 140);
+    let (had_mix, _) = m_active_alt.mix_period(&mut out, 200);
     assert!(had_mix);
     // Ch 0 Left had 0 Media under L/R split -> must stay pure AltPrompt (4000), ZERO Media spike!
     for i in 0..PERIOD_FRAMES {
@@ -337,7 +342,7 @@ impl StereoPlaybackSink for RecordingSink {
 
 struct NoopCb;
 impl MixerCallbacks for NoopCb {
-    fn on_alt_audio_state(&self, _active: bool) {}
+    fn on_alt_audio_state(&self, _active: bool, _wait_ms: u64) {}
     fn on_nav_split_state(&self, _active: bool) {}
     fn on_audio_error(&self, _msg: &str) {}
 }

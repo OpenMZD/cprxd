@@ -52,9 +52,15 @@ impl SimState {
             ContinuityCommand::SetOemIcons { .. }
             | ContinuityCommand::SetNavGain { .. }
             | ContinuityCommand::SetNavSplit { .. } => {}
+            ContinuityCommand::SetMediaMuted { muted } => {
+                if self.audio.media_muted != muted {
+                    self.audio.media_muted = muted;
+                    cprx_life!("SET_MEDIA_MUTED", "sim=true muted={muted}");
+                }
+            }
             ContinuityCommand::SetAudioOutputReady { ready } => {
-                let changed = self.audio_output_ready != ready;
-                self.audio_output_ready = ready;
+                let changed = self.audio.output_ready != ready;
+                self.audio.output_ready = ready;
                 cprx_life!("AUDIO_OUTPUT_READY", "sim=true ready={ready}");
                 if changed
                     && !ready
@@ -210,7 +216,7 @@ impl SimState {
                 false
             }
             SimAction::AltAudio { active } => {
-                self.alt_audio_active = active;
+                self.audio.alt_audio_active = active;
                 self.emit(server, ContinuityEvent::AltAudioState { active });
                 false
             }

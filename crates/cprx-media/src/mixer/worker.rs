@@ -2,10 +2,12 @@
 //! Background `cprx-alsa-mix` real-time worker loop, XRUN rate-limiting, and ring stats polling.
 
 use super::core::MixerCore;
+use super::duck_split::{DmaCommit, DmaPeriodFlags};
 use super::engine::{MixerCallbacks, MixerShared};
 use super::{
-    AudioRingStats, MAX_COLD_DMA_PRIME_FRAMES, MixerEdgeEvents, PERIOD_FRAMES,
-    RING_STATS_ALERT_INTERVAL, RING_STATS_LOG_INTERVAL, XRUN_LOG_INTERVAL,
+    AudioRingStats, MAX_COLD_DMA_PRIME_FRAMES, MAX_NAV_PRE_SPLIT_DMA_DRAIN_MS, MixerEdgeEvents,
+    NAV_PRE_SPLIT_DMA_DRAIN_MS, PERIOD_FRAMES, RING_STATS_ALERT_INTERVAL, RING_STATS_LOG_INTERVAL,
+    XRUN_LOG_INTERVAL, frames_to_ms_ceil,
 };
 use crate::alsa::StereoPlaybackSink;
 use std::sync::Arc;
@@ -77,6 +79,13 @@ enum PrimeOutcome {
     SinkError,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DmaWriteFeedback {
+    None,
+    Cleared,
+    Committed(DmaCommit),
+}
+
 pub(super) struct MixerWorker<S: StereoPlaybackSink> {
     shared: Arc<MixerShared>,
     stop: Arc<AtomicBool>,
@@ -85,6 +94,8 @@ pub(super) struct MixerWorker<S: StereoPlaybackSink> {
     was_open: bool,
     dma_primed: bool,
     dma_filled_frames: usize,
+    dma_feedback: DmaWriteFeedback,
+    observed_buf_ms: Option<u64>,
     last_xrun_log: Option<Instant>,
     suppressed_xruns: u32,
     ring_stats: RingStatsTracker,
@@ -101,6 +112,8 @@ impl<S: StereoPlaybackSink> MixerWorker<S> {
             was_open,
             dma_primed: was_open,
             dma_filled_frames: 0,
+            dma_feedback: DmaWriteFeedback::None,
+            observed_buf_ms: None,
             last_xrun_log: None,
             suppressed_xruns: 0,
             ring_stats: RingStatsTracker::new(),
@@ -110,6 +123,21 @@ impl<S: StereoPlaybackSink> MixerWorker<S> {
     fn reset_dma_fill(&mut self) {
         self.dma_primed = false;
         self.dma_filled_frames = 0;
+        self.dma_feedback = DmaWriteFeedback::Cleared;
+    }
+
+    fn current_dma_delay_ms(&self) -> u64 {
+        if let Some(delay) = self.sink.delay_frames()
+            && delay > 0
+        {
+            return frames_to_ms_ceil(delay as usize).clamp(1, MAX_NAV_PRE_SPLIT_DMA_DRAIN_MS);
+        }
+        if let Some(info) = self.sink.stream_info()
+            && info.buffer_frames > 0
+        {
+            return frames_to_ms_ceil(info.buffer_frames).clamp(1, MAX_NAV_PRE_SPLIT_DMA_DRAIN_MS);
+        }
+        NAV_PRE_SPLIT_DMA_DRAIN_MS
     }
 
     fn check_alsa_opened(&mut self) {
@@ -118,6 +146,11 @@ impl<S: StereoPlaybackSink> MixerWorker<S> {
             && is_open_now
             && let Some(info) = self.sink.stream_info()
         {
+            if info.buffer_frames > 0 {
+                self.observed_buf_ms = Some(
+                    frames_to_ms_ceil(info.buffer_frames).clamp(1, MAX_NAV_PRE_SPLIT_DMA_DRAIN_MS),
+                );
+            }
             self.shared.cb.on_alsa_opened(info);
         }
         self.was_open = is_open_now;
@@ -182,7 +215,7 @@ impl<S: StereoPlaybackSink> MixerWorker<S> {
         &mut self,
         period_buf: &[i16],
         reset_dma_on_xrun: bool,
-    ) -> Option<usize> {
+    ) -> Option<(usize, u32)> {
         let written = match self.sink.write_frames(period_buf) {
             Ok(n) => n,
             Err(e) => {
@@ -202,7 +235,7 @@ impl<S: StereoPlaybackSink> MixerWorker<S> {
         } else {
             self.dma_filled_frames = self.dma_filled_frames.saturating_add(written);
         }
-        Some(written)
+        Some((written, xrun_delta))
     }
 
     /// Pre-fills a freshly opened or dropped ALSA DMA ring with silence before popping
@@ -242,7 +275,7 @@ impl<S: StereoPlaybackSink> MixerWorker<S> {
             {
                 return PrimeOutcome::Interrupted;
             }
-            let Some(written) = self.write_frames_checked(&silence, true) else {
+            let Some((written, _)) = self.write_frames_checked(&silence, true) else {
                 return PrimeOutcome::SinkError;
             };
             writes += 1;
@@ -259,6 +292,7 @@ impl<S: StereoPlaybackSink> MixerWorker<S> {
         period_buf: &[i16],
         should_close: bool,
         had_audio: bool,
+        dma_flags: DmaPeriodFlags,
     ) -> bool {
         if should_close {
             self.sink.close();
@@ -268,7 +302,19 @@ impl<S: StereoPlaybackSink> MixerWorker<S> {
             self.reset_dma_fill();
             return true;
         }
-        let _ = self.write_frames_checked(period_buf, !had_audio);
+        if let Some((_, xrun_delta)) = self.write_frames_checked(period_buf, !had_audio) {
+            if dma_flags.nav_path_media || dma_flags.alt_prompt {
+                self.dma_feedback = DmaWriteFeedback::Committed(DmaCommit {
+                    at_ms: mono_ms(),
+                    dma_ms: self.current_dma_delay_ms(),
+                    flags: dma_flags,
+                    cleared_prior: xrun_delta > 0,
+                });
+            } else if xrun_delta > 0 {
+                // XRUN recovery called `PREPARE`, purging any prior Media/AltPrompt from ALSA DMA.
+                self.dma_feedback = DmaWriteFeedback::Cleared;
+            }
+        }
         false
     }
 
@@ -277,7 +323,7 @@ impl<S: StereoPlaybackSink> MixerWorker<S> {
         let mut period_buf = [0i16; PERIOD_FRAMES * 2];
 
         while !self.stop.load(Ordering::Acquire) {
-            let Some((had_audio, should_close, skip_write, edges, ring_emit)) = (loop {
+            let Some((had_audio, dma_flags, should_close, skip_write, edges, ring_emit)) = (loop {
                 if self.stop.load(Ordering::Acquire) {
                     break None;
                 }
@@ -300,6 +346,11 @@ impl<S: StereoPlaybackSink> MixerWorker<S> {
                     let _ = self.drain_xruns();
                     return;
                 };
+                apply_pending_dma_feedback(
+                    &mut self.observed_buf_ms,
+                    &mut self.dma_feedback,
+                    &mut c,
+                );
                 if c.take_preempt_alsa_drop(self.sink.is_open()) {
                     drop(c);
                     self.sink.drop_and_prepare();
@@ -319,20 +370,32 @@ impl<S: StereoPlaybackSink> MixerWorker<S> {
                             // (skipping `write_period_or_close()`) so rings, watchdogs, and
                             // `AltAudioState` edges always progress fail-soft.
                             skip_write = true;
-                            let Ok(next_c) = self.shared.core.lock() else {
+                            let Ok(mut next_c) = self.shared.core.lock() else {
                                 self.sink.close();
                                 let _ = self.drain_xruns();
                                 return;
                             };
+                            apply_pending_dma_feedback(
+                                &mut self.observed_buf_ms,
+                                &mut self.dma_feedback,
+                                &mut next_c,
+                            );
                             c = next_c;
                         }
                     }
                 }
                 let now_mix = if skip_write { mono_ms() } else { now };
-                let (had, ed) = c.mix_period(&mut period_buf, now_mix);
+                let mix = c.mix_period_for_worker(&mut period_buf, now_mix);
                 let idle = c.should_close_idle(now_mix);
                 let emit = self.ring_stats.poll(&mut c, Instant::now());
-                break Some((had, idle, skip_write, ed, emit));
+                break Some((
+                    mix.had_audio,
+                    mix.dma_flags,
+                    idle,
+                    skip_write,
+                    mix.edges,
+                    emit,
+                ));
             }) else {
                 continue;
             };
@@ -342,9 +405,10 @@ impl<S: StereoPlaybackSink> MixerWorker<S> {
             }
 
             let park_idle = if skip_write {
+                self.dma_feedback = DmaWriteFeedback::Cleared;
                 !had_audio && !self.sink.is_open()
             } else if had_audio || self.sink.is_open() {
-                self.write_period_or_close(&period_buf, should_close, had_audio)
+                self.write_period_or_close(&period_buf, should_close, had_audio, dma_flags)
             } else {
                 true
             };
@@ -363,6 +427,21 @@ impl<S: StereoPlaybackSink> MixerWorker<S> {
         }
         self.sink.close();
         let _ = self.drain_xruns();
+    }
+}
+
+fn apply_pending_dma_feedback(
+    observed_buf_ms: &mut Option<u64>,
+    dma_feedback: &mut DmaWriteFeedback,
+    c: &mut MixerCore,
+) {
+    if let Some(buf_ms) = observed_buf_ms.take() {
+        c.set_dma_drain_ms(buf_ms);
+    }
+    match std::mem::replace(dma_feedback, DmaWriteFeedback::None) {
+        DmaWriteFeedback::None => {}
+        DmaWriteFeedback::Cleared => c.clear_dma_history(),
+        DmaWriteFeedback::Committed(commit) => c.note_dma_committed(commit),
     }
 }
 
@@ -389,8 +468,11 @@ fn elevate_mixer_thread_priority(rt_sched_fifo: &AtomicBool) {
 }
 
 pub(super) fn dispatch_edges(cb: &dyn MixerCallbacks, edges: MixerEdgeEvents) {
+    if let Some(reason) = edges.auto_unduck {
+        cb.on_auto_unduck(reason);
+    }
     if let Some(a) = edges.alt_audio_state {
-        cb.on_alt_audio_state(a);
+        cb.on_alt_audio_state(a, edges.alt_audio_wait_ms);
     }
     if let Some(s) = edges.nav_split_state {
         cb.on_nav_split_state(s);

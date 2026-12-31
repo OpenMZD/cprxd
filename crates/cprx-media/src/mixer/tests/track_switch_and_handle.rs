@@ -89,7 +89,7 @@ fn mixer_condvar_wakes_immediately_on_pcm_push_and_tracks_watchdog_deadlines() {
     }
     struct NoopCb;
     impl MixerCallbacks for NoopCb {
-        fn on_alt_audio_state(&self, _active: bool) {}
+        fn on_alt_audio_state(&self, _active: bool, _wait_ms: u64) {}
         fn on_nav_split_state(&self, _active: bool) {}
         fn on_audio_error(&self, _msg: &str) {}
     }
@@ -182,7 +182,7 @@ fn mixer_handle_logs_alsa_open_once_per_open_and_tracks_rate_limited_xruns() {
         xrun_logs: Mutex<Vec<(u32, u32, u32)>>,
     }
     impl MixerCallbacks for RecordingCb {
-        fn on_alt_audio_state(&self, _active: bool) {}
+        fn on_alt_audio_state(&self, _active: bool, _wait_ms: u64) {}
         fn on_nav_split_state(&self, _active: bool) {}
         fn on_audio_error(&self, _msg: &str) {}
         fn on_alsa_opened(&self, info: AlsaStreamInfo) {

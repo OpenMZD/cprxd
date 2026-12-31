@@ -34,7 +34,7 @@ impl Probe {
 }
 
 impl MixerCallbacks for Probe {
-    fn on_alt_audio_state(&self, active: bool) {
+    fn on_alt_audio_state(&self, active: bool, _wait_ms: u64) {
         self.lock().alt_edges.push(active);
     }
     fn on_nav_split_state(&self, _active: bool) {}

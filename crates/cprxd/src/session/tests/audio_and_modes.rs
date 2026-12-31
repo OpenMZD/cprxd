@@ -15,7 +15,8 @@ use cprx_hap::store::PairingStore;
 use cprx_media::alsa::StereoPlaybackSink;
 use cprx_media::codecs::{AudioFormatSpec, DownlinkDecoder, UplinkEncoder};
 use cprx_media::mixer::{
-    AudioMixerHandle, AudioRingStats, MixerCallbacks, MixerCore, MixerLane, db_to_linear,
+    AudioMixerHandle, AudioRingStats, AutoUnduckReason, MixerCallbacks, MixerCore, MixerLane,
+    db_to_linear,
 };
 use cprx_rtsp::server::{AudioStreamSetup, RtspCallbacks, WireModesState};
 use std::net::{IpAddr, Ipv4Addr};
@@ -42,7 +43,7 @@ impl StereoPlaybackSink for NullSink {
 
 struct NullMixerCb;
 impl MixerCallbacks for NullMixerCb {
-    fn on_alt_audio_state(&self, _active: bool) {}
+    fn on_alt_audio_state(&self, _active: bool, _wait_ms: u64) {}
     fn on_nav_split_state(&self, _active: bool) {}
     fn on_audio_error(&self, _msg: &str) {}
 }
@@ -344,10 +345,18 @@ fn assert_modes_and_audio_diag_lines(marker: &str) {
             && l.contains("rtp_ooo=0 rtp_lost=0 rtp_rtx_tx=0 rtp_rtx_ok=0 alt_underruns=0")
     }));
     for expected in [
-        "CARPLAY_AUDIO_DUCK: volume_db=-12.0 duration_ms=500 hw_split_bypass=false",
-        "CARPLAY_AUDIO_DUCK: volume_db=-14.0 duration_ms=500 hw_split_bypass=false",
-        "CARPLAY_AUDIO_DUCK: volume_db=-14.0 duration_ms=500 hw_split_bypass=true",
-        "CARPLAY_AUDIO_DUCK: volume_db=-144.0 duration_ms=200 hw_split_bypass=false",
+        "CARPLAY_AUDIO_DUCK: volume_db=-12.0 duration_ms=500 hw_split_bypass=false media_muted=false",
+        "CARPLAY_AUDIO_DUCK: volume_db=-14.0 duration_ms=500 hw_split_bypass=false media_muted=false",
+        "CARPLAY_AUDIO_DUCK: volume_db=-14.0 duration_ms=500 hw_split_bypass=true media_muted=false",
+        "CARPLAY_AUDIO_DUCK: volume_db=-144.0 duration_ms=200 hw_split_bypass=false media_muted=false",
+        "CARPLAY_AUDIO_UNDUCK: volume_db=0.0 duration_ms=200 media_muted=false",
+        "SET_MEDIA_MUTED: muted=true",
+        "CARPLAY_AUDIO_DUCK: volume_db=-14.0 duration_ms=500 hw_split_bypass=true media_muted=true",
+        "CARPLAY_AUDIO_UNDUCK: volume_db=0.0 duration_ms=500 media_muted=true",
+        "SET_MEDIA_MUTED: muted=false",
+        "CARPLAY_AUDIO_UNDUCK: reason=alt_grace",
+        "CARPLAY_AUDIO_UNDUCK: reason=watchdog",
+        "CARPLAY_ALT_AUDIO_STATE: active=true wait_ms=82",
         "AUDIO_RING_STATS: depth_ms=420 min_ms=215 max_ms=780 target_ms=600 drift_ppm=0 underruns=0 alt_underruns=0 trims=0 alt_max_ms=40",
     ] {
         assert!(
@@ -444,9 +453,22 @@ fn modes_transition_and_audio_diagnostics_log_loudly_without_spam() {
     cb.on_duck_audio(-144.0, 200.0);
     cb.on_unduck_audio(0.0, 200.0);
 
+    // Sync head-unit entertainment mute -> reflected atomically in mixer & duck/unduck LIFE logs.
+    st.handle_continuity_command(ContinuityCommand::SetMediaMuted { muted: true });
+    assert!(st.media.is_media_muted());
+    assert!(st.audio_mixer().unwrap().is_media_muted());
+    cb.on_duck_audio(-14.0, 500.0);
+    cb.on_unduck_audio(0.0, 500.0);
+    st.handle_continuity_command(ContinuityCommand::SetMediaMuted { muted: false });
+    assert!(!st.media.is_media_muted());
+    assert!(!st.audio_mixer().unwrap().is_media_muted());
+
     let mixer_cb = DaemonMixerCallbacks {
         state: Arc::clone(&st),
     };
+    mixer_cb.on_alt_audio_state(true, 82);
+    mixer_cb.on_auto_unduck(AutoUnduckReason::AltGrace);
+    mixer_cb.on_auto_unduck(AutoUnduckReason::Watchdog);
     mixer_cb.on_audio_ring_stats(AudioRingStats {
         media_open: true,
         alt_open: true,
@@ -479,4 +501,78 @@ fn modes_transition_and_audio_diagnostics_log_loudly_without_spam() {
 
     stop.store(true, Ordering::SeqCst);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn set_media_muted_before_mixer_attach_seeds_mixer_and_survives_session_end() {
+    let (dir, st, stop) = make_test_state_with("media-mute-seed", |_, cfg, _| {
+        cfg.iap2.wifi_iap2 = false;
+    });
+    st.handle_continuity_command(ContinuityCommand::SetMediaMuted { muted: true });
+    assert!(st.media.is_media_muted());
+
+    let mixer = AudioMixerHandle::spawn(true, NullSink, Arc::new(NullMixerCb), Arc::clone(&stop));
+    st.set_audio_mixer(mixer);
+    assert!(
+        st.audio_mixer().unwrap().is_media_muted(),
+        "set_audio_mixer must apply cached head-unit media_muted state"
+    );
+
+    let cb = DaemonRtspCallbacks {
+        state: Arc::clone(&st),
+    };
+    cb.on_session_ended(1, "test_end");
+    assert!(st.media.is_media_muted());
+    assert!(
+        st.audio_mixer().unwrap().is_media_muted(),
+        "head-unit entertainment mute must persist across CarPlay session disconnects"
+    );
+
+    stop.store(true, Ordering::SeqCst);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn concurrent_set_audio_mixer_and_routing_commands_never_diverge() {
+    for round in 0..12u32 {
+        let (dir, st, stop) = make_test_state_with(&format!("race-{round}"), |_, cfg, _| {
+            cfg.iap2.wifi_iap2 = false;
+        });
+        let barrier = Arc::new(std::sync::Barrier::new(2));
+        let st_cmd = Arc::clone(&st);
+        let b_cmd = Arc::clone(&barrier);
+        let cmd_thread = std::thread::spawn(move || {
+            b_cmd.wait();
+            for step in 0..32u32 {
+                let muted = (step + round) % 2 == 0;
+                let enabled = (step + round) % 3 != 0;
+                let hold = enabled && (step % 4 == 0);
+                st_cmd.handle_continuity_command(ContinuityCommand::SetMediaMuted { muted });
+                st_cmd.handle_continuity_command(ContinuityCommand::SetNavSplit { enabled, hold });
+                st_cmd.handle_continuity_command(ContinuityCommand::SetNavGain {
+                    gain_db: if muted { -6.0 } else { 0.0 },
+                });
+            }
+        });
+
+        let mixer =
+            AudioMixerHandle::spawn(false, NullSink, Arc::new(NullMixerCb), Arc::clone(&stop));
+        barrier.wait();
+        st.set_audio_mixer(mixer);
+        cmd_thread.join().unwrap();
+
+        let installed = st.audio_mixer().expect("mixer installed");
+        assert_eq!(
+            installed.is_media_muted(),
+            st.media.is_media_muted(),
+            "round {round}: mixer and MediaRuntimeState media_muted diverged"
+        );
+        assert_eq!(
+            installed.nav_split_config(),
+            st.media.nav_split_state(),
+            "round {round}: mixer and MediaRuntimeState nav_split diverged"
+        );
+        stop.store(true, Ordering::SeqCst);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

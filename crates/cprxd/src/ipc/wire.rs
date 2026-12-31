@@ -81,6 +81,12 @@ pub enum ContinuityCommand {
         #[serde(default)]
         hold: bool,
     },
+    /// Synchronizes head-unit entertainment mute state into `cprxd`'s `Media` mixer lane
+    /// (`muted = true` smoothly ramps `Media` to `0.0` over `20 ms` while leaving `AltPrompt`
+    /// and `Voice` untouched; `muted = false` smoothly restores `Media` over `20 ms`).
+    SetMediaMuted {
+        muted: bool,
+    },
     /// Informs `cprxd` whether vehicle speakers / audio output are currently powered and ready
     /// (`ready = true` by default for backward compatibility; `ready = false` defers CarPlay
     /// handoff while an active Bluetooth phone call is detected via iAP2 `0x4154`/`0x4155`).
@@ -377,6 +383,7 @@ fn validate_command(cmd: &ContinuityCommand) -> io::Result<()> {
         | ContinuityCommand::RequestKeyframe
         | ContinuityCommand::SendHid { .. }
         | ContinuityCommand::SetNavSplit { .. }
+        | ContinuityCommand::SetMediaMuted { .. }
         | ContinuityCommand::SetAudioOutputReady { .. }
         | ContinuityCommand::SetPairingMode { .. }
         | ContinuityCommand::ClearPairings

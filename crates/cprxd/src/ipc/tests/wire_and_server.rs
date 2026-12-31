@@ -203,12 +203,12 @@ fn control_server_binds_symlink_safe_0660_sends_hello_and_roundtrips_commands() 
 }
 
 #[test]
-fn golden_ipc_v1_commands_fixture_parses_all_16_variants() {
+fn golden_ipc_v1_commands_fixture_parses_all_17_variants() {
     let fixture = include_str!(concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/../../fixtures/ipc_v1_commands.ndjson"
     ));
-    let mut seen = [false; 16];
+    let mut seen = [false; 17];
     let mut count = 0usize;
     for (idx, line) in fixture.lines().enumerate() {
         if line.trim().is_empty() {
@@ -237,14 +237,15 @@ fn golden_ipc_v1_commands_fixture_parses_all_16_variants() {
             ContinuityCommand::ConnectSession { .. } => 13,
             ContinuityCommand::SetNavSplit { .. } => 14,
             ContinuityCommand::SetAudioOutputReady { .. } => 15,
+            ContinuityCommand::SetMediaMuted { .. } => 16,
         };
         seen[slot] = true;
         count += 1;
     }
-    assert_eq!(count, 28);
+    assert_eq!(count, 30);
     assert!(
         seen.iter().all(|&b| b),
-        "every one of the 16 v1 command variants must be covered in golden fixture: {seen:?}"
+        "every one of the 17 v1 command variants must be covered in golden fixture: {seen:?}"
     );
 
     // Verify optional `hold` defaults cleanly to `false` for backward-compatible senders.
@@ -706,6 +707,10 @@ fn command_and_hid_deserializers_handle_field_order_nulls_and_rejections() {
         r#"{"v":1,"ts_ms":10,"cmd":{"type":"forget_device","controller_id":null,"controller_id":"cid-1"}}"#,
         r#"{"v":1,"ts_ms":11,"cmd":{"type":"send_location","fix":null,"fix":null,"nmea_sentences":[]}}"#,
         r#"{"v":1,"ts_ms":12,"cmd":{"type":"send_hid","action":{"kind":"acBack","pressed":true,"pressed":false}}}"#,
+        r#"{"v":1,"ts_ms":13,"cmd":{"type":"set_media_muted"}}"#,
+        r#"{"v":1,"ts_ms":14,"cmd":{"type":"set_media_muted","muted":null}}"#,
+        r#"{"v":1,"ts_ms":15,"cmd":{"type":"set_media_muted","muted":true,"muted":false}}"#,
+        r#"{"v":1,"ts_ms":16,"cmd":{"type":"set_media_muted","enabled":true}}"#,
     ] {
         assert!(
             ContinuityEnvelope::from_ndjson_line(bad).is_err(),

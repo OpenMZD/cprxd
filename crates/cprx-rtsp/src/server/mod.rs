@@ -23,9 +23,9 @@ pub use control::{
 };
 pub use listener::spawn_rtsp_server;
 pub use modes::{
-    MAIN_AUDIO_RETAKE_COOLDOWN, MAIN_AUDIO_RETAKE_MAX_ATTEMPTS, MAIN_AUDIO_TAKE_NEVER,
-    MAIN_AUDIO_UNTAKE_ANYTIME, WireModesState, build_change_modes_plist,
-    build_main_audio_take_never_plist, build_main_audio_untake_anytime_plist,
+    MAIN_AUDIO_BORROW_NEVER, MAIN_AUDIO_RETAKE_COOLDOWN, MAIN_AUDIO_RETAKE_MAX_ATTEMPTS,
+    MAIN_AUDIO_TAKE_NEVER, MAIN_AUDIO_UNBORROW, WireModesState, build_change_modes_plist,
+    build_main_audio_borrow_never_plist, build_main_audio_unborrow_plist,
 };
 pub use phase::RtspSessionPhase;
 

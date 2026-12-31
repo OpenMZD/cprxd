@@ -119,21 +119,21 @@ fn report_inbound_main_audio_action(action: InboundMainAudioAction, cb: &dyn Rts
         InboundMainAudioAction::HeldChangeModes => {
             cb.on_main_audio_hold("trigger=inbound_change_modes action=hold_accessory");
         }
-        InboundMainAudioAction::RetakeSent { attempt } => {
+        InboundMainAudioAction::ReborrowSent { attempt } => {
             cb.on_main_audio_hold(&format!(
-                "trigger=inbound_modes_changed action=retake_take_never attempt={attempt}"
+                "trigger=inbound_modes_changed action=reborrow_borrow_never attempt={attempt}"
             ));
         }
-        InboundMainAudioAction::RetakeDropped { attempt } => {
+        InboundMainAudioAction::ReborrowDropped { attempt } => {
             cb.on_main_audio_hold(&format!(
-                "trigger=inbound_modes_changed action=retake_take_never_dropped attempt={attempt}"
+                "trigger=inbound_modes_changed action=reborrow_borrow_never_dropped attempt={attempt}"
             ));
         }
-        InboundMainAudioAction::RetakeCooldown => {
-            cb.on_main_audio_hold("trigger=inbound_modes_changed action=retake_cooldown");
+        InboundMainAudioAction::ReborrowCooldown => {
+            cb.on_main_audio_hold("trigger=inbound_modes_changed action=reborrow_cooldown");
         }
-        InboundMainAudioAction::RetakeBudgetExhausted => {
-            cb.on_main_audio_hold("trigger=inbound_modes_changed action=retake_budget_exhausted");
+        InboundMainAudioAction::ReborrowBudgetExhausted => {
+            cb.on_main_audio_hold("trigger=inbound_modes_changed action=reborrow_budget_exhausted");
         }
     }
 }

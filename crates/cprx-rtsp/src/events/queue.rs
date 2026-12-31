@@ -207,6 +207,10 @@ impl ReverseEventSender {
             .unwrap_or(false)
     }
 
+    pub fn is_closed(&self) -> bool {
+        self.shared.queue.lock().map(|g| g.closed).unwrap_or(true)
+    }
+
     pub fn hid_ack_count(&self) -> u32 {
         self.shared.hid_acks.load(Ordering::Acquire)
     }

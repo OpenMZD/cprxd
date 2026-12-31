@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! End-to-end HAP-encrypted RTSP + Reverse Event TCP test for `MainAudio` withholding
-//! when `audio_output_ready == false`, proactive `RECORD` `Take(Never)`, inbound `SETUP 102`
-//! preservation, reactive `modesChanged` re-take, host `ChangeModes` clamp, and mid-session
-//! `Untake(Anytime)` / `Take(Never)` toggles.
+//! when `audio_output_ready == false`: `/info` `Borrow(Never, perm=1)` without double-borrowing
+//! at `RECORD`, host `ChangeModes` borrow suppression, inbound `SETUP 102` preservation, reactive
+//! `modesChanged` re-borrow depth draining, and mid-session bare `Unborrow` / `Borrow(Never)` toggles.
 
 use crate::harness::{
     MockCallbacks, complete_pair_verify, decode_bplist, encode_bplist, free_tcp_port,
@@ -111,7 +111,32 @@ impl RtspCallbacks for AudioReadyAwareCallbacks {
     }
 }
 
-fn read_and_ack_reverse_change_modes(ev_conn: &mut RtspConn) -> io::Result<(u64, u64, u64, u64)> {
+#[derive(Debug, PartialEq, Eq)]
+struct ObservedMainAudioTransfer {
+    transfer_type: u64,
+    priority: Option<u64>,
+    take_c: Option<u64>,
+    borrow_c: Option<u64>,
+    unborrow_c: Option<u64>,
+}
+
+const BORROW_NEVER: ObservedMainAudioTransfer = ObservedMainAudioTransfer {
+    transfer_type: 3,
+    priority: Some(500),
+    take_c: None,
+    borrow_c: None,
+    unborrow_c: Some(1000),
+};
+
+const BARE_UNBORROW: ObservedMainAudioTransfer = ObservedMainAudioTransfer {
+    transfer_type: 4,
+    priority: None,
+    take_c: None,
+    borrow_c: None,
+    unborrow_c: None,
+};
+
+fn read_and_ack_reverse_change_modes_raw(ev_conn: &mut RtspConn) -> io::Result<Plist> {
     let req = ev_conn
         .read_request()
         .map_err(|e| io::Error::other(e.to_string()))?
@@ -120,27 +145,6 @@ fn read_and_ack_reverse_change_modes(ev_conn: &mut RtspConn) -> io::Result<(u64,
     assert_eq!(req.uri, "/command");
     let pl = decode_bplist(&req.body)?;
     assert_eq!(pl.get("type").and_then(Plist::as_str), Some("changeModes"));
-    let res = pl
-        .get("params")
-        .and_then(|p| p.get("resources"))
-        .and_then(Plist::as_array)
-        .and_then(|arr| {
-            arr.iter()
-                .find(|r| r.get("resourceID").and_then(Plist::as_u64) == Some(2))
-        })
-        .ok_or_else(|| io::Error::other("missing MainAudio resourceID=2 in reverse changeModes"))?;
-    let tuple = (
-        res.get("transferType").and_then(Plist::as_u64).unwrap_or(0),
-        res.get("transferPriority")
-            .and_then(Plist::as_u64)
-            .unwrap_or(0),
-        res.get("takeConstraint")
-            .and_then(Plist::as_u64)
-            .unwrap_or(0),
-        res.get("borrowConstraint")
-            .and_then(Plist::as_u64)
-            .unwrap_or(0),
-    );
     let ok_body = encode_bplist(&Plist::dict(vec![("status", Plist::Int(0))]))?;
     let resp = RtspResponse::ok(
         req.cseq(),
@@ -150,15 +154,35 @@ fn read_and_ack_reverse_change_modes(ev_conn: &mut RtspConn) -> io::Result<(u64,
     ev_conn
         .write_all_rtsp(&resp.encode())
         .map_err(|e| io::Error::other(e.to_string()))?;
-    Ok(tuple)
+    Ok(pl)
+}
+
+fn read_and_ack_reverse_change_modes(
+    ev_conn: &mut RtspConn,
+) -> io::Result<ObservedMainAudioTransfer> {
+    let pl = read_and_ack_reverse_change_modes_raw(ev_conn)?;
+    let res = pl
+        .get("params")
+        .and_then(|p| p.get("resources"))
+        .and_then(Plist::as_array)
+        .and_then(|arr| {
+            arr.iter()
+                .find(|r| r.get("resourceID").and_then(Plist::as_u64) == Some(2))
+        })
+        .ok_or_else(|| io::Error::other("missing MainAudio resourceID=2 in reverse changeModes"))?;
+    Ok(ObservedMainAudioTransfer {
+        transfer_type: res.get("transferType").and_then(Plist::as_u64).unwrap_or(0),
+        priority: res.get("transferPriority").and_then(Plist::as_u64),
+        take_c: res.get("takeConstraint").and_then(Plist::as_u64),
+        borrow_c: res.get("borrowConstraint").and_then(Plist::as_u64),
+        unborrow_c: res.get("unborrowConstraint").and_then(Plist::as_u64),
+    })
 }
 
 fn assert_info_main_audio_mode(
     conn: &mut RtspConn,
     cseq: u32,
-    expected_prio: u64,
-    expected_constraint: u64,
-    expected_perm: u64,
+    audio_ready: bool,
 ) -> io::Result<()> {
     let r = send_rtsp_and_read(conn, "GET", "/info", cseq, None, &[])?;
     assert_eq!(r.status_code, 200);
@@ -174,19 +198,34 @@ fn assert_info_main_audio_mode(
                 .find(|r| r.get("resourceID").and_then(Plist::as_u64) == Some(2))
         })
         .ok_or_else(|| io::Error::other("missing MainAudio resource"))?;
-    assert_eq!(audio.get("transferType").and_then(Plist::as_u64), Some(1));
-    assert_eq!(
-        audio.get("transferPriority").and_then(Plist::as_u64),
-        Some(expected_prio)
-    );
-    assert_eq!(
-        audio.get("takeConstraint").and_then(Plist::as_u64),
-        Some(expected_constraint)
-    );
-    assert_eq!(
-        audio.get("borrowConstraint").and_then(Plist::as_u64),
-        Some(expected_constraint)
-    );
+    if audio_ready {
+        assert_eq!(audio.get("transferType").and_then(Plist::as_u64), Some(1));
+        assert_eq!(
+            audio.get("transferPriority").and_then(Plist::as_u64),
+            Some(100)
+        );
+        assert_eq!(
+            audio.get("takeConstraint").and_then(Plist::as_u64),
+            Some(100)
+        );
+        assert_eq!(
+            audio.get("borrowConstraint").and_then(Plist::as_u64),
+            Some(100)
+        );
+        assert_eq!(audio.get("unborrowConstraint"), None);
+    } else {
+        assert_eq!(audio.get("transferType").and_then(Plist::as_u64), Some(3));
+        assert_eq!(
+            audio.get("transferPriority").and_then(Plist::as_u64),
+            Some(500)
+        );
+        assert_eq!(
+            audio.get("unborrowConstraint").and_then(Plist::as_u64),
+            Some(1000)
+        );
+        assert_eq!(audio.get("takeConstraint"), None);
+        assert_eq!(audio.get("borrowConstraint"), None);
+    }
     let perm = modes
         .get("initialPermanentEntity")
         .and_then(Plist::as_array)
@@ -196,7 +235,7 @@ fn assert_info_main_audio_mode(
         })
         .and_then(|r| r.get("permanentEntity"))
         .and_then(Plist::as_u64);
-    assert_eq!(perm, Some(expected_perm));
+    assert_eq!(perm, Some(1));
     Ok(())
 }
 
@@ -303,15 +342,12 @@ fn verify_setup_media_allowed_and_inbound_retake(
         .status_code,
         200
     );
-    assert_eq!(
-        read_and_ack_reverse_change_modes(ev_conn)?,
-        (1, 500, 1000, 1000)
-    );
+    assert_eq!(read_and_ack_reverse_change_modes(ev_conn)?, BORROW_NEVER);
     Ok(())
 }
 
 #[test]
-fn audio_unready_e2e_info_record_take_setup_allowed_retake_host_clamp_and_ready_toggle() {
+fn audio_unready_e2e_info_record_borrow_setup_allowed_reborrow_host_clamp_and_ready_toggle() {
     let ctrl_id = "aaaaaaaa-bbbb-4ccc-8ddd-111111111111";
     let (tmp, store, ctrl_sk) = init_paired_store("audio-hold", ctrl_id, 0x44).unwrap();
     let inner = Arc::new(MockCallbacks::new(
@@ -339,47 +375,79 @@ fn audio_unready_e2e_info_record_take_setup_allowed_retake_host_clamp_and_ready_
     .unwrap();
 
     let (mut conn, shared) = complete_pair_verify(port, ctrl_id, &ctrl_sk, 0x88).unwrap();
-    // 1) Initial GET /info while unready advertises MainAudio Accessory Never (500/1000/1000/2).
-    assert_info_main_audio_mode(&mut conn, 3, 500, 1000, 2).unwrap();
+    // 1) Initial GET /info while unready advertises MainAudio Borrow(unborrowConstraint=Never, perm=1).
+    assert_info_main_audio_mode(&mut conn, 3, false).unwrap();
 
-    // 2) RECORD triggers immediate proactive reverse Take(Never/Never) on Reverse Event TCP.
+    // 2) RECORD MUST NOT emit a duplicate Borrow(Never) because GET /info already armed depth=1.
     let mut ev_conn = connect_reverse_events_and_record(&mut conn, &shared, &inner).unwrap();
+
+    // 3) Host ChangeModes with Screen + MainAudio Untake while already borrowed MUST forward ONLY
+    //    Screen on the wire (proving both RECORD and clamped host ChangeModes emitted zero extra
+    //    MainAudio Borrow frames that would bump iOS's borrow refcount past 1).
+    let paired_host = session_ctl.send_host_change_modes(
+        Some((1, 500, 100)),
+        Some((2, 100, 100)),
+        None,
+        None,
+        None,
+    );
+    assert!(paired_host.sent && paired_host.main_audio_clamped);
+    let first_wire = read_and_ack_reverse_change_modes_raw(&mut ev_conn).unwrap();
+    let first_res = first_wire
+        .get("params")
+        .and_then(|p| p.get("resources"))
+        .and_then(Plist::as_array)
+        .unwrap();
+    assert_eq!(first_res.len(), 1);
     assert_eq!(
-        read_and_ack_reverse_change_modes(&mut ev_conn).unwrap(),
-        (1, 500, 1000, 1000)
+        first_res[0].get("resourceID").and_then(Plist::as_u64),
+        Some(1)
     );
 
-    // 3-4) SETUP 102 allowed + inbound modesChanged reactive Take(Never).
+    // 4) Audio-only clamped host Untake while already borrowed emits zero wire frames.
+    let audio_only =
+        session_ctl.send_host_change_modes(None, Some((2, 100, 100)), None, None, None);
+    assert!(audio_only.sent && audio_only.main_audio_clamped);
+
+    // 5) Mid-session ready=true emits EXACTLY ONE bare Unborrow (transferType=4) and flips GET /info
+    //    to Anytime/Controller (confirming zero queued duplicate Borrows preceded it).
+    let to_ready = session_ctl.sync_audio_output_ready(true);
+    assert_eq!(to_ready.wire_action, AudioReadyWireAction::UnborrowSent);
+    assert_eq!(
+        read_and_ack_reverse_change_modes(&mut ev_conn).unwrap(),
+        BARE_UNBORROW
+    );
+    assert_info_main_audio_mode(&mut conn, 8, true).unwrap();
+
+    // 6) Mid-session ready=false arms Borrow(Never) (depth=1) and flips GET /info back to Borrow(Never).
+    let to_unready = session_ctl.sync_audio_output_ready(false);
+    assert_eq!(
+        to_unready.wire_action,
+        AudioReadyWireAction::BorrowNeverSent
+    );
+    assert_eq!(
+        read_and_ack_reverse_change_modes(&mut ev_conn).unwrap(),
+        BORROW_NEVER
+    );
+    assert_info_main_audio_mode(&mut conn, 9, false).unwrap();
+
+    // 7) SETUP 102 allowed + inbound modesChanged reactive Borrow(Never) (depth=2).
     verify_setup_media_allowed_and_inbound_retake(&mut conn, &mut ev_conn).unwrap();
 
-    // 5) Host ChangeModes attempting Untake(Anytime) while unready is clamped to Take(Never).
-    let host_out = session_ctl.send_host_change_modes(None, Some((2, 100, 100)), None, None, None);
-    assert!(host_out.sent && host_out.main_audio_clamped);
+    // 8) Flipping ready=true drains ALL active borrows (depth=2 -> two bare Unborrows).
+    let to_ready_drain = session_ctl.sync_audio_output_ready(true);
     assert_eq!(
-        read_and_ack_reverse_change_modes(&mut ev_conn).unwrap(),
-        (1, 500, 1000, 1000)
-    );
-
-    // 6) Mid-session ready=true emits Untake(Anytime) and flips GET /info to Anytime/Controller.
-    let to_ready = session_ctl.sync_audio_output_ready(true);
-    assert_eq!(
-        to_ready.wire_action,
-        AudioReadyWireAction::UntakeAnytimeSent
+        to_ready_drain.wire_action,
+        AudioReadyWireAction::UnborrowSent
     );
     assert_eq!(
         read_and_ack_reverse_change_modes(&mut ev_conn).unwrap(),
-        (2, 500, 100, 100)
+        BARE_UNBORROW
     );
-    assert_info_main_audio_mode(&mut conn, 8, 100, 100, 1).unwrap();
-
-    // 7) Mid-session ready=false re-arms Take(Never) and flips GET /info back to Accessory Never.
-    let to_unready = session_ctl.sync_audio_output_ready(false);
-    assert_eq!(to_unready.wire_action, AudioReadyWireAction::TakeNeverSent);
     assert_eq!(
         read_and_ack_reverse_change_modes(&mut ev_conn).unwrap(),
-        (1, 500, 1000, 1000)
+        BARE_UNBORROW
     );
-    assert_info_main_audio_mode(&mut conn, 9, 500, 1000, 2).unwrap();
 
     let _ = send_rtsp_and_read(&mut conn, "TEARDOWN", "rtsp://127.0.0.1/1", 10, None, &[]);
     assert!(wait_for_flag(
@@ -392,7 +460,69 @@ fn audio_unready_e2e_info_record_take_setup_allowed_retake_host_clamp_and_ready_
 }
 
 #[test]
-fn audio_unready_info_then_ready_before_record_emits_proactive_untake_e2e() {
+fn audio_ready_info_then_unready_before_record_emits_single_borrow_and_single_unborrow_e2e() {
+    let ctrl_id = "aaaaaaaa-bbbb-4ccc-8ddd-333333333333";
+    let (tmp, store, ctrl_sk) =
+        init_paired_store("audio-hold-pre-rec-false", ctrl_id, 0x66).unwrap();
+    let inner = Arc::new(MockCallbacks::new(
+        store.device_id().to_string(),
+        store.public_key_bytes(),
+    ));
+    let session_ctl = ActiveSessionControl::new();
+    assert!(session_ctl.is_audio_output_ready());
+    let cb = Arc::new(AudioReadyAwareCallbacks {
+        inner: Arc::clone(&inner),
+        session_ctl: session_ctl.clone(),
+    });
+
+    let port = free_tcp_port().unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    spawn_rtsp_server(
+        port,
+        0,
+        Arc::new(Mutex::new(store)),
+        None,
+        cb,
+        session_ctl.clone(),
+        Arc::clone(&stop),
+    )
+    .unwrap();
+
+    let (mut conn, shared) = complete_pair_verify(port, ctrl_id, &ctrl_sk, 0xAA).unwrap();
+    // 1) Peer fetches GET /info while ready -> ControllerAnytime (refcount = 0).
+    assert_info_main_audio_mode(&mut conn, 3, true).unwrap();
+
+    // 2) Host flips audio_output_ready=false BEFORE RECORD.
+    let pre_rec = session_ctl.sync_audio_output_ready(false);
+    assert_eq!(pre_rec.wire_action, AudioReadyWireAction::None);
+
+    // 3) RECORD MUST emit exactly ONE Borrow(Never) because /info did not hold MainAudio.
+    let mut ev_conn = connect_reverse_events_and_record(&mut conn, &shared, &inner).unwrap();
+    assert_eq!(
+        read_and_ack_reverse_change_modes(&mut ev_conn).unwrap(),
+        BORROW_NEVER
+    );
+
+    // 4) Flipping ready=true emits exactly ONE bare Unborrow.
+    let to_ready = session_ctl.sync_audio_output_ready(true);
+    assert_eq!(to_ready.wire_action, AudioReadyWireAction::UnborrowSent);
+    assert_eq!(
+        read_and_ack_reverse_change_modes(&mut ev_conn).unwrap(),
+        BARE_UNBORROW
+    );
+
+    let _ = send_rtsp_and_read(&mut conn, "TEARDOWN", "rtsp://127.0.0.1/1", 6, None, &[]);
+    assert!(wait_for_flag(
+        &inner.session_ended,
+        200,
+        Duration::from_millis(10),
+    ));
+    stop.store(true, Ordering::SeqCst);
+    let _ = std::fs::remove_file(&tmp);
+}
+
+#[test]
+fn audio_unready_info_then_ready_before_record_emits_proactive_unborrow_e2e() {
     let ctrl_id = "aaaaaaaa-bbbb-4ccc-8ddd-222222222222";
     let (tmp, store, ctrl_sk) = init_paired_store("audio-hold-pre-rec", ctrl_id, 0x55).unwrap();
     let inner = Arc::new(MockCallbacks::new(
@@ -420,19 +550,19 @@ fn audio_unready_info_then_ready_before_record_emits_proactive_untake_e2e() {
     .unwrap();
 
     let (mut conn, shared) = complete_pair_verify(port, ctrl_id, &ctrl_sk, 0x99).unwrap();
-    // 1) Peer fetches GET /info while unready -> receives AccessoryNever (500/1000/1000/2).
-    assert_info_main_audio_mode(&mut conn, 3, 500, 1000, 2).unwrap();
+    // 1) Peer fetches GET /info while unready -> receives AccessoryBorrowNever (3/500/unborrow=1000/perm=1).
+    assert_info_main_audio_mode(&mut conn, 3, false).unwrap();
 
     // 2) Host wakes audio output BEFORE RECORD while session is not yet live.
     let pre_rec = session_ctl.sync_audio_output_ready(true);
     assert_eq!(pre_rec.wire_action, AudioReadyWireAction::None);
 
-    // 3) SETUP + RECORD MUST immediately emit reverse Untake(Anytime/Anytime) so the peer
-    //    is never stranded in /info's AccessoryNever lock for the session.
+    // 3) SETUP + RECORD MUST immediately emit reverse bare Unborrow so the peer
+    //    is never stranded in /info's Borrow(Never) hold for the session.
     let mut ev_conn = connect_reverse_events_and_record(&mut conn, &shared, &inner).unwrap();
     assert_eq!(
         read_and_ack_reverse_change_modes(&mut ev_conn).unwrap(),
-        (2, 500, 100, 100)
+        BARE_UNBORROW
     );
 
     let _ = send_rtsp_and_read(&mut conn, "TEARDOWN", "rtsp://127.0.0.1/1", 6, None, &[]);

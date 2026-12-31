@@ -21,10 +21,14 @@ impl SimState {
         } else {
             Entity::Accessory
         };
-        let audio_owner = if connected && audio_output_ready {
-            Entity::Controller
+        let (audio_owner, audio_perm, audio_borrowed) = if connected {
+            if audio_output_ready {
+                (Entity::Controller, Entity::Controller, false)
+            } else {
+                (Entity::Accessory, Entity::Controller, true)
+            }
         } else {
-            Entity::Accessory
+            (Entity::Accessory, Entity::Accessory, false)
         };
         ModeStateSnapshot {
             carplay_connected: connected,
@@ -35,8 +39,8 @@ impl SimState {
             },
             main_audio: MainAudioModeSnapshot {
                 main_audio_owner: audio_owner,
-                main_audio_permanent_owner: audio_owner,
-                main_audio_borrowed: false,
+                main_audio_permanent_owner: audio_perm,
+                main_audio_borrowed: audio_borrowed,
             },
             turn_by_turn: None,
             phone_call: None,
@@ -157,10 +161,16 @@ impl SimState {
         }
         if let Some(tr) = req.main_audio {
             if !self.audio.output_ready {
+                let perm =
+                    if tr.transfer == ModeTransferType::Take && tr.entity == Entity::Accessory {
+                        Entity::Accessory
+                    } else {
+                        self.modes.main_audio.main_audio_permanent_owner
+                    };
                 self.modes.main_audio = MainAudioModeSnapshot {
                     main_audio_owner: Entity::Accessory,
-                    main_audio_permanent_owner: Entity::Accessory,
-                    main_audio_borrowed: false,
+                    main_audio_permanent_owner: perm,
+                    main_audio_borrowed: perm != Entity::Accessory,
                 };
             } else {
                 Self::apply_resource_transfer(

@@ -150,7 +150,7 @@ impl SharedRuntimeState {
         )
     }
 
-    pub fn cached_info_bplist_bytes(&self) -> Arc<[u8]> {
+    pub fn cached_info_bplist_snapshot(&self) -> (Arc<[u8]>, InitialMainAudioPolicy) {
         let night = self.night_mode.load(Ordering::Relaxed);
         let initial_main_audio =
             InitialMainAudioPolicy::from_audio_output_ready(self.policy.is_audio_output_ready());
@@ -169,7 +169,7 @@ impl SharedRuntimeState {
             && let Some((ref cached_key, ref bytes)) = *g
             && *cached_key == lookup_key
         {
-            return Arc::clone(bytes);
+            return (Arc::clone(bytes), initial_main_audio);
         }
 
         // Snapshot `(oem_label, oem_icons, oem_gen)` atomically under one lock and combine
@@ -199,7 +199,11 @@ impl SharedRuntimeState {
         if let Ok(mut g) = self.info.info_cache.lock() {
             *g = Some((store_key, Arc::clone(&encoded)));
         }
-        encoded
+        (encoded, initial_main_audio)
+    }
+
+    pub fn cached_info_bplist_bytes(&self) -> Arc<[u8]> {
+        self.cached_info_bplist_snapshot().0
     }
 
     /// Applies an IPC `SetOemIcons` command, validating every PNG path fail-closed, bumping

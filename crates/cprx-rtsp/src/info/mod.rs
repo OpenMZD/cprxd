@@ -42,8 +42,10 @@ pub enum InitialMainAudioPolicy {
     /// Host audio sink is ready: advertise Controller ownership with `Anytime` (`100`) constraints.
     #[default]
     ControllerAnytime,
-    /// Host audio sink is unready: advertise Accessory ownership with `Never` (`1000`) constraints.
-    AccessoryNever,
+    /// Host audio sink is unready: advertise Accessory `Borrow` (`3`) with
+    /// `unborrowConstraint = Never` (`1000`) while keeping `initialPermanentEntity = 1` (Controller),
+    /// so releasing via `Unborrow` (`4`) immediately restores Controller `MainAudio`.
+    AccessoryBorrowNever,
 }
 
 impl InitialMainAudioPolicy {
@@ -51,7 +53,7 @@ impl InitialMainAudioPolicy {
         if audio_output_ready {
             Self::ControllerAnytime
         } else {
-            Self::AccessoryNever
+            Self::AccessoryBorrowNever
         }
     }
 }

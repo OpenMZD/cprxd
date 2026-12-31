@@ -4,7 +4,7 @@
 use super::modes::WireModesState;
 use crate::bplist;
 use crate::events::{EVENT_TOUCH_DRAG_DEFAULT_INFLIGHT, EventTelemetryKind, ReverseEventSender};
-use crate::info::{AccessoryInfoConfig, build_info_plist};
+use crate::info::{AccessoryInfoConfig, InitialMainAudioPolicy, build_info_plist};
 use crate::rtsp_wire::SessionLivenessSnapshot;
 use crate::timesync::TimeSyncConfig;
 use cprx_iap2::control::{Iap2Event, Iap2SessionConfig};
@@ -61,9 +61,20 @@ pub enum DisableBluetoothAction {
 /// Callbacks wired by `cprxd` to connect RTSP session events to Media, HID, BlueZ, and Continuity IPC.
 pub trait RtspCallbacks: Send + Sync + 'static {
     fn info_config(&self) -> AccessoryInfoConfig;
+    /// Returns the encoded `GET /info` binary plist paired atomically with the exact
+    /// [`InitialMainAudioPolicy`] encoded inside those bytes (eliminating TOCTOU races between
+    /// `/info` serialization and `SetAudioOutputReady` transitions).
+    fn info_bplist_snapshot(&self) -> (Arc<[u8]>, InitialMainAudioPolicy) {
+        let cfg = self.info_config();
+        let initial_main_audio = cfg.initial_main_audio;
+        let info = build_info_plist(&cfg);
+        (
+            bplist::encode(&info).unwrap_or_default().into(),
+            initial_main_audio,
+        )
+    }
     fn info_bplist_bytes(&self) -> Arc<[u8]> {
-        let info = build_info_plist(&self.info_config());
-        bplist::encode(&info).unwrap_or_default().into()
+        self.info_bplist_snapshot().0
     }
     fn wifi_iap2_config(&self) -> Option<Iap2SessionConfig>;
     fn ev_ac_vo(&self) -> bool;

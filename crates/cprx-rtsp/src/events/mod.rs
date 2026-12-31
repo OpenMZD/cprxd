@@ -12,6 +12,7 @@ mod channel;
 mod coalesce;
 mod commands;
 mod queue;
+mod reply;
 mod telemetry;
 #[cfg(test)]
 mod tests;
@@ -54,6 +55,8 @@ pub enum EventTelemetryKind {
     HidEventCadence,
     HidSlowAck,
     TimeSyncCadence,
+    ReverseCmdReply,
+    ReverseCmdError,
 }
 
 impl EventTelemetryKind {
@@ -62,6 +65,8 @@ impl EventTelemetryKind {
             Self::HidEventCadence => "HID_EVENT_CADENCE",
             Self::HidSlowAck => "HID_SLOW_ACK",
             Self::TimeSyncCadence => "TIMESYNC_CADENCE",
+            Self::ReverseCmdReply => "REVERSE_CMD_REPLY",
+            Self::ReverseCmdError => "REVERSE_CMD_ERR",
         }
     }
 }

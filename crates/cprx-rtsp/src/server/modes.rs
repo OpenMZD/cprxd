@@ -6,11 +6,13 @@ use std::time::{Duration, Instant};
 
 /// AirPlay `MainAudio` transfer tuple: Accessory `Take` (`1`) with `Never` (`1000`) take/borrow constraints.
 pub const MAIN_AUDIO_TAKE_NEVER: (u8, u16, u16) = (1, 1000, 1000);
-/// AirPlay `MainAudio` transfer tuple: Accessory `Untake` (`2`) with `Anytime` (`100`) take/borrow constraints.
-pub const MAIN_AUDIO_UNTAKE_ANYTIME: (u8, u16, u16) = (2, 100, 100);
-/// Maximum reactive `Take(Never)` re-asserts sent per unready episode in response to inbound `modesChanged`.
+/// AirPlay `MainAudio` transfer tuple: Accessory `Borrow` (`3`) with `Never` (`1000`) `unborrowConstraint`.
+pub const MAIN_AUDIO_BORROW_NEVER: (u8, u16, u16) = (3, 1000, 1000);
+/// AirPlay `MainAudio` transfer tuple: Accessory `Unborrow` (`4`) releasing a temporary borrow back to `permanentEntity`.
+pub const MAIN_AUDIO_UNBORROW: (u8, u16, u16) = (4, 100, 100);
+/// Maximum reactive `Borrow(Never)` re-asserts sent per unready episode in response to inbound `modesChanged`.
 pub const MAIN_AUDIO_RETAKE_MAX_ATTEMPTS: u8 = 3;
-/// Minimum spacing between reactive `Take(Never)` re-asserts to avoid peer ping-pong floods.
+/// Minimum spacing between reactive `Borrow(Never)` re-asserts to avoid peer ping-pong floods.
 pub const MAIN_AUDIO_RETAKE_COOLDOWN: Duration = Duration::from_millis(250);
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -161,6 +163,28 @@ impl WireModesState {
     }
 }
 
+fn build_resource_transfer_plist(resource_id: u64, tt: u8, tc: u16, bc: u16) -> Plist {
+    match tt {
+        1 => Plist::dict(vec![
+            ("resourceID", Plist::UInt(resource_id)),
+            ("transferType", Plist::UInt(1)),
+            ("transferPriority", Plist::UInt(500)),
+            ("takeConstraint", Plist::UInt(u64::from(tc))),
+            ("borrowConstraint", Plist::UInt(u64::from(bc))),
+        ]),
+        3 => Plist::dict(vec![
+            ("resourceID", Plist::UInt(resource_id)),
+            ("transferType", Plist::UInt(3)),
+            ("transferPriority", Plist::UInt(500)),
+            ("unborrowConstraint", Plist::UInt(u64::from(tc.max(bc)))),
+        ]),
+        _ => Plist::dict(vec![
+            ("resourceID", Plist::UInt(resource_id)),
+            ("transferType", Plist::UInt(u64::from(tt))),
+        ]),
+    }
+}
+
 /// Converts a high-level mode transfer request into an AirPlay `/command changeModes` plist.
 /// Constraint values are exact AirPlay wire constants (`100` Anytime, `500` UserInitiated, `1000` Never).
 pub fn build_change_modes_plist(
@@ -172,22 +196,10 @@ pub fn build_change_modes_plist(
 ) -> Plist {
     let mut resources = Vec::new();
     if let Some((tt, tc, bc)) = screen_transfer {
-        resources.push(Plist::dict(vec![
-            ("resourceID", Plist::UInt(1)),
-            ("transferType", Plist::UInt(u64::from(tt))),
-            ("transferPriority", Plist::UInt(500)),
-            ("takeConstraint", Plist::UInt(u64::from(tc))),
-            ("borrowConstraint", Plist::UInt(u64::from(bc))),
-        ]));
+        resources.push(build_resource_transfer_plist(1, tt, tc, bc));
     }
     if let Some((tt, tc, bc)) = audio_transfer {
-        resources.push(Plist::dict(vec![
-            ("resourceID", Plist::UInt(2)),
-            ("transferType", Plist::UInt(u64::from(tt))),
-            ("transferPriority", Plist::UInt(500)),
-            ("takeConstraint", Plist::UInt(u64::from(tc))),
-            ("borrowConstraint", Plist::UInt(u64::from(bc))),
-        ]));
+        resources.push(build_resource_transfer_plist(2, tt, tc, bc));
     }
     let mut app_states = Vec::new();
     if let Some((ent, sm)) = speech {
@@ -219,16 +231,16 @@ pub fn build_change_modes_plist(
     Plist::dict(entries)
 }
 
-/// Builds a reverse `POST /command changeModes` plist taking `MainAudio` (`resourceID = 2`)
-/// for the Accessory with `Never` (`1000`) take/borrow constraints.
-pub fn build_main_audio_take_never_plist() -> Plist {
-    build_change_modes_plist(None, Some(MAIN_AUDIO_TAKE_NEVER), None, None, None)
+/// Builds a reverse `POST /command changeModes` plist temporarily borrowing `MainAudio`
+/// (`resourceID = 2`) for the Accessory with `unborrowConstraint = Never` (`1000`).
+pub fn build_main_audio_borrow_never_plist() -> Plist {
+    build_change_modes_plist(None, Some(MAIN_AUDIO_BORROW_NEVER), None, None, None)
 }
 
-/// Builds a reverse `POST /command changeModes` plist releasing `MainAudio` (`resourceID = 2`)
-/// via `Untake` (`2`) with `Anytime` (`100`) take/borrow constraints.
-pub fn build_main_audio_untake_anytime_plist() -> Plist {
-    build_change_modes_plist(None, Some(MAIN_AUDIO_UNTAKE_ANYTIME), None, None, None)
+/// Builds a reverse `POST /command changeModes` plist releasing a temporary `MainAudio`
+/// (`resourceID = 2`) borrow via bare `Unborrow` (`4`) so iOS restores `permanentEntity`.
+pub fn build_main_audio_unborrow_plist() -> Plist {
+    build_change_modes_plist(None, Some(MAIN_AUDIO_UNBORROW), None, None, None)
 }
 
 /// Returns `true` when a mode command `params` dictionary includes a `resourceID = 2` (`MainAudio`) entry.
@@ -244,7 +256,7 @@ pub(super) fn params_updates_main_audio_resource(params: &Plist) -> bool {
 }
 
 /// Returns `true` when an inbound `changeModes` `params` dictionary requests `MainAudio`
-/// (`resourceID = 2`) for the Controller (`Take` / `Borrow` / explicit `entity = 1` / `permanentEntity = 1`).
+/// (`resourceID = 2`) for the Controller (`Take` / `Borrow` / `Unborrow` / explicit `entity = 1`).
 pub(super) fn params_requests_main_audio_for_controller(params: &Plist) -> bool {
     params
         .get("resources")
@@ -256,8 +268,7 @@ pub(super) fn params_requests_main_audio_for_controller(params: &Plist) -> bool 
                 }
                 let tt = r.get("transferType").and_then(Plist::as_u64);
                 let ent = r.get("entity").and_then(Plist::as_u64);
-                let perm = r.get("permanentEntity").and_then(Plist::as_u64);
-                matches!(tt, Some(1 | 3)) || ent == Some(1) || perm == Some(1)
+                matches!(tt, Some(1 | 3 | 4)) || ent == Some(1)
             })
         })
 }
@@ -270,33 +281,58 @@ pub(super) enum MainAudioRetakeDecision {
     BudgetExhausted,
 }
 
-/// Per-session bounded re-take loop guard for `MainAudio` withholding (`!audio_output_ready`).
+/// Per-session bounded re-borrow loop guard and AirPlay `Borrow` reference-count tracker for
+/// `MainAudio` withholding (`!audio_output_ready`).
 ///
-/// Caps reactive `Take(Never)` re-asserts to [`MAIN_AUDIO_RETAKE_MAX_ATTEMPTS`] per unready
+/// iOS reference-counts AirPlay `MainAudio` `Borrow` holds (`GET /info` initial `Borrow` starts
+/// at depth `1` and each subsequent wire `Borrow` increments the count by `1`), so each bare
+/// `Unborrow` decrements by `1`. Tracking `borrow_depth` prevents double-borrowing at `RECORD`
+/// or on clamped host `ChangeModes`, and guarantees `audio_output_ready: false -> true` drains
+/// every active hold back to depth `0`.
+///
+/// Caps reactive `Borrow(Never)` re-asserts to [`MAIN_AUDIO_RETAKE_MAX_ATTEMPTS`] per unready
 /// episode with [`MAIN_AUDIO_RETAKE_COOLDOWN`] spacing, and resets cleanly on `audio_output_ready`
 /// transitions or new sessions.
 #[derive(Debug, Default)]
 pub(super) struct MainAudioHoldGuard {
     retake_count: u8,
     last_retake_at: Option<Instant>,
-    never_lock_armed: bool,
+    borrow_depth: u8,
 }
 
 impl MainAudioHoldGuard {
     pub(super) fn reset(&mut self) {
         self.retake_count = 0;
         self.last_retake_at = None;
-        self.never_lock_armed = false;
+        self.borrow_depth = 0;
     }
 
-    pub(super) fn arm_never_lock(&mut self) {
+    pub(super) fn arm_from_info(&mut self) {
         self.retake_count = 0;
         self.last_retake_at = None;
-        self.never_lock_armed = true;
+        self.borrow_depth = 1;
     }
 
-    pub(super) fn is_never_lock_armed(&self) -> bool {
-        self.never_lock_armed
+    pub(super) fn arm_borrowed(&mut self) {
+        self.retake_count = 0;
+        self.last_retake_at = None;
+        self.borrow_depth = self.borrow_depth.saturating_add(1);
+    }
+
+    pub(super) fn record_reborrow_sent(&mut self) {
+        self.borrow_depth = self.borrow_depth.saturating_add(1);
+    }
+
+    pub(super) fn consume_unborrows(&mut self, sent_count: u8) {
+        self.borrow_depth = self.borrow_depth.saturating_sub(sent_count);
+    }
+
+    pub(super) fn is_borrowed_hold_active(&self) -> bool {
+        self.borrow_depth > 0
+    }
+
+    pub(super) fn borrow_depth(&self) -> u8 {
+        self.borrow_depth
     }
 
     pub(super) fn on_controller_assert(&mut self, now: Instant) -> MainAudioRetakeDecision {
@@ -310,7 +346,6 @@ impl MainAudioHoldGuard {
         }
         self.retake_count = self.retake_count.saturating_add(1);
         self.last_retake_at = Some(now);
-        self.never_lock_armed = true;
         MainAudioRetakeDecision::SendRetake {
             attempt: self.retake_count,
         }

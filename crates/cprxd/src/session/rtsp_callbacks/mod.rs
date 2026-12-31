@@ -17,7 +17,7 @@ use crate::log;
 use crate::{cprx_err, cprx_info, cprx_life};
 use cprx_iap2::control::{Iap2Event, Iap2SessionConfig};
 use cprx_rtsp::events::{EventTelemetryKind, ReverseEventSender};
-use cprx_rtsp::info::AccessoryInfoConfig;
+use cprx_rtsp::info::{AccessoryInfoConfig, InitialMainAudioPolicy};
 use cprx_rtsp::rtsp_wire::SessionLivenessSnapshot;
 use cprx_rtsp::server::{
     AudioStreamPorts, AudioStreamSetup, DisableBluetoothAction, RtspCallbacks, ScreenStreamSetup,
@@ -40,7 +40,7 @@ impl RtspCallbacks for DaemonRtspCallbacks {
         self.state.build_info_config()
     }
 
-    fn info_bplist_bytes(&self) -> Arc<[u8]> {
+    fn info_bplist_snapshot(&self) -> (Arc<[u8]>, InitialMainAudioPolicy) {
         if self.state.info.oem_icon_count() == 0 {
             let label = self.state.info.oem_label_or(&self.state.cfg.oem_icon_label);
             cprx_life!(
@@ -49,7 +49,7 @@ impl RtspCallbacks for DaemonRtspCallbacks {
                 self.state.cfg.oem_icon_dir
             );
         }
-        self.state.cached_info_bplist_bytes()
+        self.state.cached_info_bplist_snapshot()
     }
 
     fn wifi_iap2_config(&self) -> Option<Iap2SessionConfig> {
@@ -481,7 +481,10 @@ impl RtspCallbacks for DaemonRtspCallbacks {
     }
 
     fn on_event_telemetry(&self, kind: EventTelemetryKind, detail: &str) {
-        cprx_life!(kind.as_tag(), "{detail}");
+        match kind {
+            EventTelemetryKind::ReverseCmdError => cprx_err!("{}: {detail}", kind.as_tag()),
+            _ => cprx_life!(kind.as_tag(), "{detail}"),
+        }
     }
 
     fn on_main_audio_hold(&self, detail: &str) {

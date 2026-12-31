@@ -765,6 +765,13 @@ and expect `200 OK` with binary plist `{ "status": 0 }` (or `{ "status": 0, "par
 | `appStateID` | `1` = `Speech`, `2` = `PhoneCall`, `3` = `TurnByTurn` |
 | `speechMode` | `-1` = `None`, `1` = `Speaking`, `2` = `RecognizingSpeech` |
 
+**Per-`transferType` Resource Wire Keys & iOS `Borrow` / `Untake` Semantics (Live-Silicon Verified):**
+- **`Take` (`transferType = 1`):** Emit `resourceID`, `transferType = 1`, `transferPriority`, `takeConstraint`, and `borrowConstraint` (never `unborrowConstraint`).
+- **`Borrow` (`transferType = 3`):** Emit `resourceID`, `transferType = 3`, `transferPriority`, and **`unborrowConstraint`** — **never** `takeConstraint` or `borrowConstraint`! Real iOS immediately rejects `Borrow` carrying `takeConstraint`/`borrowConstraint` with **`HTTP 400 Bad Request`** (empty body).
+- **`Untake` (`transferType = 2`) & `Unborrow` (`transferType = 4`):** Emit bare `{ resourceID, transferType }` with no priority or constraint keys.
+- **iOS `Untake` vs. `Borrow`/`Unborrow` on `MainAudio`:** Accessory `Untake` (`transferType = 2`) on `MainAudio` returns `200 OK` (`status = 0`, `{ entity: 2, permanentEntity: 2 }`) and **only** permits future user-initiated `Take`; it does **not** transfer `MainAudio` back to `Controller` (`entity = 1`). To temporarily withhold `MainAudio` (e.g. while `!audio_output_ready`) and later restore active CarPlay playback automatically without manual Pause/Play, use `Borrow(unborrowConstraint = 1000)` with `initialPermanentEntity = 1` and release via bare `Unborrow` (`transferType = 4`).
+- **Reference-Counted `Borrow`:** iOS reference-counts AirPlay `Borrow` holds (`GET /info` initial `Borrow` starts at count `1`; every subsequent reverse `changeModes` `Borrow` increments by `+1`; each bare `Unborrow` decrements by `-1`, restoring `permanentEntity` only when the count reaches `0`, while extra `Unborrow`s at count `0` are benign `200 OK` no-ops). Never send a redundant `Borrow` at `RECORD` or on clamped host `changeModes` when a hold is already active, and drain the exact borrow depth on release.
+
 **Hot-Screen OEM Return Icon Behavior (`CPRX_OEM_RETURN_TAKE_SCREEN`, default `0`):**
 - When iOS sends `POST /command` with `type = "requestUI"` (user tapped the in-CarPlay OEM Return Icon):
   - Reply `200 OK` `{ "status": 0 }` immediately.

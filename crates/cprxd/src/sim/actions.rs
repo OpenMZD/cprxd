@@ -62,17 +62,25 @@ impl SimState {
                 let changed = self.audio.output_ready != ready;
                 self.audio.output_ready = ready;
                 cprx_life!("AUDIO_OUTPUT_READY", "sim=true ready={ready}");
-                if changed
-                    && !ready
-                    && self.is_connected()
-                    && (self.modes.main_audio.main_audio_owner != Entity::Accessory
-                        || self.modes.main_audio.main_audio_permanent_owner != Entity::Accessory
-                        || self.modes.main_audio.main_audio_borrowed)
-                {
-                    self.modes.main_audio.main_audio_owner = Entity::Accessory;
-                    self.modes.main_audio.main_audio_permanent_owner = Entity::Accessory;
-                    self.modes.main_audio.main_audio_borrowed = false;
-                    self.emit_modes(server);
+                if changed && self.is_connected() {
+                    if !ready {
+                        let perm = self.modes.main_audio.main_audio_permanent_owner;
+                        let borrowed = perm != Entity::Accessory;
+                        if self.modes.main_audio.main_audio_owner != Entity::Accessory
+                            || self.modes.main_audio.main_audio_borrowed != borrowed
+                        {
+                            self.modes.main_audio.main_audio_owner = Entity::Accessory;
+                            self.modes.main_audio.main_audio_borrowed = borrowed;
+                            self.emit_modes(server);
+                        }
+                    } else if self.modes.main_audio.main_audio_borrowed
+                        && self.modes.main_audio.main_audio_owner == Entity::Accessory
+                    {
+                        self.modes.main_audio.main_audio_owner =
+                            self.modes.main_audio.main_audio_permanent_owner;
+                        self.modes.main_audio.main_audio_borrowed = false;
+                        self.emit_modes(server);
+                    }
                 }
             }
             ContinuityCommand::SendLocation { nmea_sentences, .. } => {

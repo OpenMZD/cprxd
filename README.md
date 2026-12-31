@@ -41,12 +41,13 @@ OpenMZD/cprxd (this repo)          Standalone head-unit-agnostic GPL-3.0 Wireles
 ## Building & Testing
 
 ```bash
-# Run full workspace clippy + unit, loopback RTSP E2E, and golden IPC/iOS wire fixture tests
+# Run full workspace format, clippy, and unit/E2E/fixture test gates
+cargo fmt --all -- --check
 cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo test --workspace --locked
 
 # Cross-compile stripped ARMv7 Cortex-A9 + NEON release binary (< 3.0 MiB soft guardrail, GLIBC <= 2.34, zero libatomic)
-./scripts/build-armhf.sh ./target-armhf/cprxd
+cargo xtask build-armhf --out-dir ./target-armhf
 
 # Run standalone simulated CarPlay daemon locally on macOS or Linux (no phone/BT/Wi-Fi/MFi needed)
 cargo run -p cprxd -- --sim --run-dir /tmp/cprxd-sim --sim-auto-attach

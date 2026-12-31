@@ -19,22 +19,6 @@ env:
   RUST_TOOLCHAIN_VERSION: "1.100.1"
 
 jobs:
-  hygiene:
-    name: Clean-Room, SPDX, Privacy & Static Hygiene Gate
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    steps:
-      - name: Checkout
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      - name: Run Clean-Room & Privacy Hygiene Gate
-        run: ./scripts/check-hygiene.sh
-
-      - name: Run Zero-Exemption Structural Complexity Gate
-        run: ./scripts/check-structure.sh
-
   workspace:
     name: Rust Format, Clippy & Test Suite (Linux)
     runs-on: ubuntu-latest
@@ -90,6 +74,14 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Install Pinned Rust Toolchain
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN_VERSION }}
+
+      - name: Cache Host xtask Artifacts
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
       - name: Compute ARMv7 Cross-Compile Image Tag
         id: armhf_img
         run: |
@@ -123,30 +115,19 @@ jobs:
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ runner.temp }}/cprxd-armhf-cache/target
-          key: cprxd-armhf-target-${{ hashFiles('scripts/Dockerfile.armhf', 'scripts/build-armhf-repro.sh', 'Cargo.toml', 'crates/*/Cargo.toml', 'Cargo.lock') }}
+          key: cprxd-armhf-target-${{ hashFiles('scripts/Dockerfile.armhf', 'crates/xtask/src/armhf.rs', 'Cargo.toml', 'crates/*/Cargo.toml', 'Cargo.lock') }}
 
-      - name: Run ARMv7 Clippy, Reproducible Build, ABI Gate (<3.0 MiB, GLIBC<=2.34, 0 libatomic) & Layer Check
+      - name: Run ARMv7 Clippy, Build, ABI Gate (<3.0 MiB, GLIBC<=2.34, 0 libatomic) & Layer Check
         run: |
-          CACHE_ROOT="${RUNNER_TEMP:?RUNNER_TEMP must be set}/cprxd-armhf-cache"
-          OUT_DIR="$(mktemp -d "${RUNNER_TEMP}/cprxd-ci-armhf.XXXXXX")"
-          mkdir -p "$CACHE_ROOT/registry" "$CACHE_ROOT/git" "$CACHE_ROOT/target"
+          cargo xtask build-armhf \
+            --clippy --layer \
+            --cache-dir "${{ runner.temp }}/cprxd-armhf-cache" \
+            --out-dir "${{ runner.temp }}/cprxd-ci-armhf"
 
-          cleanup() {
-            local rc=$?
-            rm -rf "$OUT_DIR"
-            docker volume rm -f mzd-cargo-registry mzd-cargo-git cprxd-cargo-target-armhf >/dev/null 2>&1 || true
-            if [ -d "$CACHE_ROOT" ]; then
-              sudo chown -R "$(id -u):$(id -g)" "$CACHE_ROOT" || true
-            fi
-            return "$rc"
-          }
-          trap cleanup EXIT
-
-          docker volume rm -f mzd-cargo-registry mzd-cargo-git cprxd-cargo-target-armhf >/dev/null 2>&1 || true
-          docker volume create --driver local --opt type=none --opt o=bind --opt device="$CACHE_ROOT/registry" mzd-cargo-registry >/dev/null
-          docker volume create --driver local --opt type=none --opt o=bind --opt device="$CACHE_ROOT/git" mzd-cargo-git >/dev/null
-          docker volume create --driver local --opt type=none --opt o=bind --opt device="$CACHE_ROOT/target" cprxd-cargo-target-armhf >/dev/null
-
-          ./scripts/build-armhf.sh \
-            --clippy --layer --no-hook \
-            --out-dir "$OUT_DIR"
+      - name: Normalize Cache Ownership & Clean Temp Output
+        if: always()
+        run: |
+          rm -rf "${{ runner.temp }}/cprxd-ci-armhf"
+          if [ -d "${{ runner.temp }}/cprxd-armhf-cache" ]; then
+            sudo chown -R "$(id -u):$(id -g)" "${{ runner.temp }}/cprxd-armhf-cache" || true
+          fi

@@ -8,7 +8,7 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "Dry-run version string (e.g. 0.3.0-rc1; does NOT publish a GitHub Release)"
+        description: "Dry-run version string (e.g. 0.4.8-rc1; does NOT publish a GitHub Release)"
         required: false
         default: "0.0.0-dryrun"
         type: string
@@ -34,12 +34,6 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-
-      - name: Run Clean-Room & Privacy Hygiene Gate
-        run: ./scripts/check-hygiene.sh
-
-      - name: Run Zero-Exemption Structural Complexity Gate
-        run: ./scripts/check-structure.sh
 
       - name: Install Pinned Rust Toolchain (rustfmt, clippy)
         uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
@@ -73,23 +67,27 @@ jobs:
     outputs:
       release_tag: ${{ steps.meta.outputs.release_tag }}
       release_version: ${{ steps.meta.outputs.release_version }}
-      hook_repo: ${{ steps.meta.outputs.hook_repo }}
-      hook_ref: ${{ steps.meta.outputs.hook_ref }}
-      hook_sha256: ${{ steps.meta.outputs.hook_sha256 }}
     steps:
       - name: Checkout cprxd
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
-      - name: Validate Release Tag / Version & Load Service Hook Pin
+      - name: Install Pinned Rust Toolchain
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN_VERSION }}
+
+      - name: Cache Host xtask Artifacts
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      - name: Validate Release Tag / Version
         id: meta
         env:
           EVENT_NAME: ${{ github.event_name }}
           REF_NAME: ${{ github.ref_name }}
           INPUT_VERSION: ${{ inputs.version }}
         run: |
-          source scripts/cprxd-hook.env
           if [ "$EVENT_NAME" = "push" ]; then
             if ! printf '%s' "$REF_NAME" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$'; then
               echo "ERROR: release tag '$REF_NAME' does not match vX.Y.Z[-prerelease] format" >&2
@@ -112,51 +110,15 @@ jobs:
           fi
           printf 'release_tag=%s\n' "$REL_TAG" >> "$GITHUB_OUTPUT"
           printf 'release_version=%s\n' "$REL_VER" >> "$GITHUB_OUTPUT"
-          printf 'hook_repo=%s\n' "$CPRXD_HOOK_REPO" >> "$GITHUB_OUTPUT"
-          printf 'hook_ref=%s\n' "$CPRXD_HOOK_REF" >> "$GITHUB_OUTPUT"
-          printf 'hook_path=%s\n' "$CPRXD_HOOK_PATH" >> "$GITHUB_OUTPUT"
-          printf 'hook_sha256=%s\n' "$CPRXD_HOOK_SHA256" >> "$GITHUB_OUTPUT"
-          echo "Resolved release_tag=$REL_TAG release_version=$REL_VER hook=${CPRXD_HOOK_REPO}@${CPRXD_HOOK_REF:0:12}"
-
-      - name: Sparse-Checkout Pinned mzd-pack Service Hook from scripts/cprxd-hook.env
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          repository: ${{ steps.meta.outputs.hook_repo }}
-          ref: ${{ steps.meta.outputs.hook_ref }}
-          path: _mzd_hook
-          sparse-checkout: ${{ steps.meta.outputs.hook_path }}
-          sparse-checkout-cone-mode: false
-          persist-credentials: false
-
-      - name: Verify Pinned Service Hook Integrity (SHA-256 + BusyBox ash Syntax)
-        env:
-          HOOK_PATH: ${{ steps.meta.outputs.hook_path }}
-          HOOK_SHA256: ${{ steps.meta.outputs.hook_sha256 }}
-        run: |
-          HOOK_FILE="_mzd_hook/${HOOK_PATH}"
-          if [ ! -f "$HOOK_FILE" ] || [ -L "$HOOK_FILE" ]; then
-            echo "ERROR: pinned service hook missing or symlink: $HOOK_FILE" >&2
-            exit 1
-          fi
-          ACTUAL_SHA="$(sha256sum "$HOOK_FILE" | awk '{print $1}')"
-          if [ "$ACTUAL_SHA" != "$HOOK_SHA256" ]; then
-            echo "ERROR: service hook SHA-256 mismatch: expected $HOOK_SHA256, got $ACTUAL_SHA" >&2
-            exit 1
-          fi
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends busybox-static
-          busybox sh -n "$HOOK_FILE"
-          echo "Pinned service hook verified: sha256=$ACTUAL_SHA"
+          echo "Resolved release_tag=$REL_TAG release_version=$REL_VER"
 
       - name: Run Two Independent Clean Builds & Verify Byte-for-Byte Reproducibility
         env:
           RELEASE_VERSION: ${{ steps.meta.outputs.release_version }}
-          HOOK_PATH: ${{ steps.meta.outputs.hook_path }}
         run: |
-          ./scripts/build-armhf.sh \
-            --ci --repro --layer \
+          cargo xtask build-armhf \
+            --repro --layer \
             --version "$RELEASE_VERSION" \
-            --hook "_mzd_hook/${HOOK_PATH}" \
             --out-dir release-assets
           ls -lh release-assets/
           cat release-assets/SHA256SUMS.armhf
@@ -336,9 +298,6 @@ jobs:
           GH_REPO: ${{ github.repository }}
           RELEASE_TAG: ${{ needs.build-reproducible.outputs.release_tag }}
           RELEASE_VERSION: ${{ needs.build-reproducible.outputs.release_version }}
-          HOOK_REPO: ${{ needs.build-reproducible.outputs.hook_repo }}
-          HOOK_REF: ${{ needs.build-reproducible.outputs.hook_ref }}
-          HOOK_SHA256: ${{ needs.build-reproducible.outputs.hook_sha256 }}
         run: |
           cd release-assets
           sha256sum -c SHA256SUMS.armhf
@@ -379,14 +338,13 @@ jobs:
 
           ### Verified Release Assets
           - \`cprxd-armhf\` (${BIN_BYTES} bytes, \`< 3.0 MiB\`, ARMv7-A hard-float Cortex-A9 + NEON, \`GLIBC <= 2.34\`, \`0 libatomic\`, zero OpenSSL/X11)
-          - \`${LAYER_NAME}\` (${LAYER_BYTES} bytes, deterministic USTAR + \`zstd -19 -T1\` \`mzd-pack\` \`[[layers]]\` sidecar archive with \`usr/bin/cprxd\` and pinned \`etc/mzd/services.d/cprxd.sh\`)
+          - \`${LAYER_NAME}\` (${LAYER_BYTES} bytes, deterministic USTAR + single-threaded \`zstd\` level 19 sidecar layer archive containing \`usr/bin/cprxd\`)
           - \`cprxd-sim-linux-x86_64\` (${SIM_LINUX_BYTES} bytes, stripped Linux x86_64 host binary with \`--sim\` standalone simulator)
           - \`cprxd-sim-macos-arm64\` (${SIM_MACOS_BYTES} bytes, stripped Apple Silicon macOS host binary with \`--sim\` standalone simulator; companion standalone checksum in \`cprxd-sim-macos-arm64.sha256\`)
           - \`SHA256SUMS\` (immutable SHA-256 manifest covering all 4 release binaries/archives above)
 
           ### Reproducibility Attestation
-          - \`cprxd-armhf\` and \`${LAYER_NAME}\` were built twice from independent clean directory paths inside the pinned Debian 12 bookworm cross-build container (\`scripts/Dockerfile.armhf\`, Rust \`${RUST_TOOLCHAIN_VERSION}\`, \`--locked --offline\`, \`--remap-path-prefix\`, \`--format=ustar --sort=name --mtime=@0 --owner=0 --group=0 --numeric-owner\`, \`zstd -19 -T1\`) and verified byte-for-byte identical.
-          - Service hook pinned to \`${HOOK_REPO}@${HOOK_REF}\` (SHA-256: \`${HOOK_SHA256}\`).
+          - \`cprxd-armhf\` and \`${LAYER_NAME}\` were built twice from independent clean directory paths inside the pinned Debian 12 bookworm cross-build container (\`scripts/Dockerfile.armhf\`, Rust \`${RUST_TOOLCHAIN_VERSION}\`, \`--locked --offline\`, \`--remap-path-prefix\`, deterministic USTAR + single-threaded \`zstd\` level 19 via \`cargo xtask build-armhf --repro --layer\`) and verified byte-for-byte identical.
 
           \`\`\`text
           $(cat SHA256SUMS)

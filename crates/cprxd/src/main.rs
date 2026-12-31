@@ -8,7 +8,7 @@
 ))]
 compile_error!(
     "ARMv7 Linux cprxd MUST be built with `--features bluez-dbus,arm-neon` \
-     (use scripts/build-armhf-repro.sh) so Wireless CarPlay iAP2/EIR profiles \
+     (use cargo xtask build-armhf) so Wireless CarPlay iAP2/EIR profiles \
      and NEON ChaCha20/L16 SIMD cannot be silently compiled out"
 );
 

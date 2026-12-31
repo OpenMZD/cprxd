@@ -23,7 +23,7 @@ All contributors and automated tools working in `OpenMZD/cprxd` **must** obey ev
 
 **`fail loud compile time >>>> fail loud runtime >>>> swallowing`**
 
-1. **Fail loud at compile time first:** Use `compile_error!`, `#[must_use]`, strong types, exhaustive `match`, and build/ABI gate assertions whenever an invalid build configuration or contract violation can be caught statically (for example, refusing to compile or build ARMv7 Linux `cprxd` without **both** `--features bluez-dbus,arm-neon` and verifying ELF/BlueZ/NEON invariants in `scripts/build-armhf-repro.sh` and `scripts/verify-armhf-abi.sh`).
+1. **Fail loud at compile time first:** Use `compile_error!`, `#[must_use]`, strong types, exhaustive `match`, and build/ABI gate assertions whenever an invalid build configuration or contract violation can be caught statically (for example, refusing to compile or build ARMv7 Linux `cprxd` without **both** `--features bluez-dbus,arm-neon` and verifying ELF/BlueZ/NEON invariants via `cargo xtask build-armhf`).
 2. **Fail loud at runtime second:** When a failure can only be detected at runtime (I/O, D-Bus, audio decrypt/decode/uplink TX, thread spawn, malformed IPC/HID packets, missing OEM icons, unexpected RTSP/audio `SETUP` or Wi-Fi iAP2 rejection), emit explicit, structured, rate-limited/bounded diagnostics (`LIFE` / `ERR` + flight-recorder counters) with actionable fields or propagate `Result`.
 3. **Never silently swallow errors (P1 Blocking Review Items):** The following are automatic **P1 blocking defects** in code review:
    - Silent command, IPC, HID, audio, Bluetooth, or hardware error swallows (`let _ = ...`, `.ok()`, or bare `return`/`continue` dropping meaningful errors without logging or propagation).
@@ -36,6 +36,8 @@ All contributors and automated tools working in `OpenMZD/cprxd` **must** obey ev
 - `cprxd` is a greenfield project: choose modern, minimal, actively maintained dependencies and protocols, and **delete legacy compatibility shims with prejudice** unless strictly mandated by Apple CarPlay / iAP2 / HAP / AirPlay protocol interoperability with iOS devices.
 - **Latest-Only Lockstep IPC ABI (No Backward Compatibility Shims):** `cprxd` and `greenlight` ship strictly in lockstep inside the same OS bundle. Never carry legacy wire fallbacks, `#[serde(default)]` compatibility shims, optional legacy wire fields, or old-protocol branches for prior `cprxd` or `greenlight` versions; keep wire contracts strict and latest-only, and delete superseded paths in the same change.
 - Keep strictly single-purpose, lean crates: stripped ARMv7 `cprxd` carries a `< 3.0 MiB` soft bloat-regression guardrail alongside hard ABI invariants (`GLIBC <= 2.34`, `0 libatomic`, zero panicking `Instant::now() - Duration` cold-boot subtractions, and zero X11 or desktop framework dependencies).
+- **No Shell Scripting & No Python (100% Rust Tooling):** Do not add or maintain `.sh` shell scripts or `.py` Python scripts for build, packaging, verification, or CI tooling. Implement workspace build/packaging tooling in typed, compiler-checked Rust inside `crates/xtask` (only thin GitHub Actions YAML `run:` invocations of `cargo` are permitted).
+- **Use Standard Crates, Never Hand-Roll Standard Formats:** Use well-maintained, GPL-3.0-compatible standard crates (`clap`, `tar`, `zstd`, `goblin`, `serde`, `serde_json`, `sha2`, `anyhow`, etc.) instead of hand-rolling CLI, tar, zstd, ELF, or JSON parsers. Delete redundant legacy glue instead of porting it line-for-line into Rust.
 - **Never code-golf around a soft limit:** Do not distort idiomatic, maintainable code (for example, hand-rolling boilerplate deserializers, stripping diagnostics, or obfuscating logic) just to squeeze under a soft CI size cap or heuristic threshold. When legitimate functionality approaches or exceeds a soft limit, inspect what grew, verify there is no unintended bloat or performance/boot-time regression, justify the delta clearly, and raise the soft guardrail cleanly. Only hard physical, flash-partition, protocol, or ABI boundaries are rigid ceilings.
 
 ## 5. Event-Driven State Machines & Immutable Identity (No Heuristic Timers)
@@ -53,6 +55,6 @@ Before committing or opening a PR, all of the following **must** exit `0`:
 
 ```bash
 cargo fmt --all -- --check
-cargo clippy --workspace --all-targets -- -D warnings
-cargo test --workspace
+cargo clippy --workspace --all-targets --locked -- -D warnings
+cargo test --workspace --locked
 ```

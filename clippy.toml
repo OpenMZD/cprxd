@@ -1,5 +1,4 @@
-# Workspace Clippy structural thresholds (enforced as -D warnings in CI and check-ci-local.sh
-# with zero exemptions verified by scripts/check-structure.sh).
+# Workspace Clippy structural thresholds (enforced as -D warnings in CI).
 too-many-lines-threshold = 120
 cognitive-complexity-threshold = 25
 max-struct-bools = 3

@@ -32,7 +32,6 @@ pub use protocol::{
     open_cached_with_retries_and_cert_cache,
 };
 
-use std::fmt;
 use std::thread;
 use std::time::Duration;
 
@@ -70,46 +69,21 @@ pub struct MfiChipInfo {
     pub cert_len: u16,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum MfiError {
+    #[error("MFi I/O error: {0}")]
     Io(String),
+    #[error("invalid MFi certificate length {0} (expected 64..=1280)")]
     InvalidCertificateLength(usize),
+    #[error("invalid MFi challenge length {0} (expected 1..=128)")]
     InvalidChallengeLength(usize),
+    #[error("invalid MFi signature length {0} (expected 1..=256)")]
     InvalidSignatureLength(usize),
+    #[error("MFi coprocessor error: status=0x{status:02x} error_code=0x{error_code:02x}")]
     CoprocessorError { status: u8, error_code: u8 },
+    #[error("MFi signature timed out (last_status=0x{last_status:02x})")]
     SignTimeout { last_status: u8 },
 }
-
-impl fmt::Display for MfiError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Io(msg) => write!(f, "MFi I/O error: {msg}"),
-            Self::InvalidCertificateLength(n) => {
-                write!(f, "invalid MFi certificate length {n} (expected 64..=1280)")
-            }
-            Self::InvalidChallengeLength(n) => {
-                write!(f, "invalid MFi challenge length {n} (expected 1..=128)")
-            }
-            Self::InvalidSignatureLength(n) => {
-                write!(f, "invalid MFi signature length {n} (expected 1..=256)")
-            }
-            Self::CoprocessorError { status, error_code } => {
-                write!(
-                    f,
-                    "MFi coprocessor error: status=0x{status:02x} error_code=0x{error_code:02x}"
-                )
-            }
-            Self::SignTimeout { last_status } => {
-                write!(
-                    f,
-                    "MFi signature timed out (last_status=0x{last_status:02x})"
-                )
-            }
-        }
-    }
-}
-
-impl std::error::Error for MfiError {}
 
 /// Low-level register bus abstraction for MFi 2.0C (real Linux I2C or deterministic mock).
 pub trait MfiBus: Send {

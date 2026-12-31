@@ -660,3 +660,144 @@ fn explicit_drag_cap_three_sustains_three_inflight_drags_then_coalesces_and_bypa
         "unexpected explicit 3-drag cadence summary: {cadence}"
     );
 }
+
+fn run_reply_probe_peer(mut peer_conn: RtspConn) {
+    use crate::rtsp_wire::RtspResponse;
+
+    let mut change_modes_seen = 0u8;
+    for _ in 0..4 {
+        let req = peer_conn.read_request().unwrap().unwrap();
+        let pl = bplist::decode(&req.body).expect("decode outbound bplist");
+        let cmd_type = pl.get("type").and_then(Plist::as_str).unwrap_or("");
+        let resp = match cmd_type {
+            "changeModes" if change_modes_seen == 0 => {
+                change_modes_seen += 1;
+                let body = bplist::encode(&Plist::dict(vec![
+                    ("status", Plist::Int(0)),
+                    (
+                        "params",
+                        Plist::dict(vec![(
+                            "resources",
+                            Plist::Array(vec![Plist::dict(vec![
+                                ("resourceID", Plist::UInt(2)),
+                                ("entity", Plist::UInt(1)),
+                                ("permanentEntity", Plist::UInt(1)),
+                            ])]),
+                        )]),
+                    ),
+                ]))
+                .unwrap();
+                RtspResponse::ok(req.cseq(), Some("application/x-apple-binary-plist"), body)
+            }
+            "changeModes" => {
+                change_modes_seen += 1;
+                let body =
+                    bplist::encode(&Plist::dict(vec![("status", Plist::Int(-6705))])).unwrap();
+                RtspResponse::ok(req.cseq(), Some("application/x-apple-binary-plist"), body)
+            }
+            "requestUI" => RtspResponse::status(400, "Bad Request", req.cseq()),
+            "hidSendReport" => {
+                let body = bplist::encode(&Plist::dict(vec![("status", Plist::Int(0))])).unwrap();
+                RtspResponse::ok(req.cseq(), Some("application/x-apple-binary-plist"), body)
+            }
+            other => panic!("unexpected outbound cmd_type: {other}"),
+        };
+        peer_conn.write_all_rtsp(&resp.encode()).unwrap();
+    }
+    thread::sleep(Duration::from_millis(30));
+}
+
+#[test]
+fn reverse_event_channel_decodes_and_logs_change_modes_params_and_errors() {
+    use super::super::EventPriority;
+
+    let secret = [0xb7u8; 32];
+    let stop = Arc::new(SessionStopSignal::new());
+    let liveness = Arc::new(SessionLiveness::new(Instant::now()));
+    let logs = Arc::new(Mutex::new(Vec::<(EventTelemetryKind, String)>::new()));
+    let logs_cb = Arc::clone(&logs);
+    let on_event_log: EventTelemetryCallback = Arc::new(move |kind, detail| {
+        logs_cb.lock().unwrap().push((kind, detail.to_string()));
+    });
+    let (port, tx) = spawn_reverse_event_channel(
+        secret,
+        false,
+        Arc::clone(&stop),
+        Arc::clone(&liveness),
+        Some(on_event_log),
+    )
+    .unwrap();
+
+    let peer_conn = connect_encrypted_peer(port, &tx, &secret);
+    let peer_handle = thread::spawn(move || run_reply_probe_peer(peer_conn));
+
+    assert!(tx.send_command("changeModes", Plist::dict(vec![]), EventPriority::Control));
+    assert!(tx.send_command("changeModes", Plist::dict(vec![]), EventPriority::Control));
+    assert!(tx.send_request_ui("nowplaying:"));
+    assert!(tx.send_hid_report("media-uuid", &[0x00]));
+
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while tx.hid_ack_count() < 1 && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(tx.hid_ack_count(), 1);
+    for _ in 0..40 {
+        if logs
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(k, _)| {
+                matches!(
+                    k,
+                    EventTelemetryKind::ReverseCmdReply | EventTelemetryKind::ReverseCmdError
+                )
+            })
+            .count()
+            >= 3
+        {
+            break;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+
+    stop.trigger(StopReason::DaemonShutdown);
+    tx.close();
+    peer_handle.join().unwrap();
+
+    let captured = logs.lock().unwrap();
+    let replies: Vec<&(EventTelemetryKind, String)> = captured
+        .iter()
+        .filter(|(k, _)| {
+            matches!(
+                k,
+                EventTelemetryKind::ReverseCmdReply | EventTelemetryKind::ReverseCmdError
+            )
+        })
+        .collect();
+    assert_eq!(replies.len(), 3, "unexpected replies: {replies:?}");
+    assert!(
+        replies.iter().any(|(k, d)| {
+            *k == EventTelemetryKind::ReverseCmdReply
+                && d.contains("cmd=changeModes")
+                && d.contains("status=0")
+                && d.contains("entity:1,permanentEntity:1,resourceID:2")
+        }),
+        "missing changeModes params reply: {replies:?}"
+    );
+    assert!(
+        replies.iter().any(|(k, d)| {
+            *k == EventTelemetryKind::ReverseCmdError
+                && d.contains("cmd=changeModes")
+                && d.contains("status=-6705")
+        }),
+        "missing non-zero status error: {replies:?}"
+    );
+    assert!(
+        replies.iter().any(|(k, d)| {
+            *k == EventTelemetryKind::ReverseCmdError
+                && d.contains("cmd=requestUI")
+                && d.contains("http=400(Bad_Request)")
+        }),
+        "missing non-200 HTTP error: {replies:?}"
+    );
+}

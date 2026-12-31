@@ -2,6 +2,7 @@
 //! Reverse Event TCP accept, full-duplex encrypted writer/reader workers, and pipeline flow control.
 
 use super::queue::ReverseEventSender;
+use super::reply::{ReverseCmdTag, ReverseReplyInspector};
 use super::telemetry::{EventTelemetry, InflightEntry, InflightState};
 use super::wire::encode_outbound_command_into;
 use super::{
@@ -9,8 +10,9 @@ use super::{
     EVENT_WRITE_TIMEOUT, EventCommandKind, EventTelemetryCallback, EventTelemetryKind, PacingClass,
 };
 use crate::rtsp_wire::{
-    RtspConn, SessionLiveness, SessionStopSignal, StopReason, bind_dual_stack_tcp_qos,
-    query_event_tcp_info, set_socket_qos, set_tcp_keepalive, set_tcp_quickack,
+    RtspConn, RtspResponse, SessionLiveness, SessionStopSignal, StopReason,
+    bind_dual_stack_tcp_qos, query_event_tcp_info, set_socket_qos, set_tcp_keepalive,
+    set_tcp_quickack,
 };
 use cprx_hap::HapError;
 use cprx_hap::hkdf::derive_event_keys;
@@ -103,6 +105,7 @@ struct EventReader {
     sender: ReverseEventSender,
     on_event_log: Option<EventTelemetryCallback>,
     telemetry: EventTelemetry,
+    reply_inspector: ReverseReplyInspector,
 }
 
 impl EventReader {
@@ -147,7 +150,7 @@ impl EventReader {
         }
     }
 
-    fn handle_response_ack(&mut self) {
+    fn handle_response_ack(&mut self, resp: RtspResponse) {
         let acked_at = Instant::now();
         self.liveness.record_event_ack(acked_at);
         let entry = self.inflight.0.lock().ok().and_then(|mut st| {
@@ -161,6 +164,11 @@ impl EventReader {
         self.sender.on_inflight_acked(entry.pacing);
         self.sender.record_ack(entry.kind);
         if let Some(ref log_cb) = self.on_event_log {
+            if let Some((ev_kind, reply_line)) =
+                self.reply_inspector.inspect(&entry, &resp, acked_at)
+            {
+                log_cb(ev_kind, &reply_line);
+            }
             let fd = self.read_conn.raw_fd();
             if let Some(slow_line) = self
                 .telemetry
@@ -187,7 +195,7 @@ impl EventReader {
                 ReaderWait::Pending => {}
             }
             match self.read_conn.read_response() {
-                Ok(Some(_resp)) => self.handle_response_ack(),
+                Ok(Some(resp)) => self.handle_response_ack(resp),
                 Ok(None) => {
                     rx_drop = Some(StopReason::EventEof);
                     break;
@@ -234,6 +242,8 @@ struct EventWriter {
 impl EventWriter {
     fn register_inflight(
         &self,
+        cseq: u32,
+        cmd: ReverseCmdTag,
         kind: EventCommandKind,
         pacing: PacingClass,
         enqueued_at: Instant,
@@ -249,6 +259,8 @@ impl EventWriter {
         }
         let inflight_depth = st.pending.len() + 1;
         st.pending.push_back(InflightEntry {
+            cseq,
+            cmd,
             kind,
             pacing,
             enqueued_at,
@@ -267,16 +279,19 @@ impl EventWriter {
         let mut wire_buf = Vec::with_capacity(512);
 
         while let Some(cmd) = self.sender.pop_ready(&self.stop) {
+            let req_cseq = cseq;
+            let cmd_tag = ReverseCmdTag::from_payload(&cmd.payload);
             let kind = cmd.kind;
             let pacing = cmd.pacing;
             let enqueued_at = cmd.enqueued_at;
-            if !encode_outbound_command_into(cmd, cseq, &mut bplist_buf, &mut wire_buf) {
+            if !encode_outbound_command_into(cmd, req_cseq, &mut bplist_buf, &mut wire_buf) {
                 self.sender.on_inflight_acked(pacing);
                 continue;
             }
             cseq = cseq.wrapping_add(1).max(1);
 
-            if !self.register_inflight(kind, pacing, enqueued_at, Instant::now()) {
+            if !self.register_inflight(req_cseq, cmd_tag, kind, pacing, enqueued_at, Instant::now())
+            {
                 self.sender.on_inflight_acked(pacing);
                 break;
             }
@@ -376,6 +391,7 @@ pub fn spawn_reverse_event_channel_with_drag_cap(
                 sender: sender_t.clone(),
                 on_event_log,
                 telemetry: EventTelemetry::new(Instant::now()),
+                reply_inspector: ReverseReplyInspector::default(),
             };
             let Ok(reader_handle) = thread::Builder::new()
                 .name("cprx-events-rx".into())

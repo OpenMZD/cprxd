@@ -12,6 +12,7 @@ use crate::ipc::{
 use crate::{cprx_err, cprx_info, cprx_life};
 use cprx_hap::store::is_read_only_fs_error;
 use cprx_iap2::bt_cache::normalize_mac;
+use cprx_rtsp::server::HostChangeModesStatus;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
@@ -86,36 +87,48 @@ fn handle_change_modes(state: &SharedRuntimeState, request: ModeChangeRequest) {
     let outcome = state
         .session_ctl
         .send_host_change_modes(screen, audio, tbt, call, speech);
-    if !outcome.has_session {
-        cprx_life!("CHANGE_MODES_IGNORED", "reason=no_active_session");
-        return;
-    }
-    if matches!(screen_tt, Some(1 | 3)) {
-        // Host taking or borrowing MainScreen (e.g. Home/Settings or Reverse camera)
-        // -> expect clean Screen TCP EOF right alongside RTSP TEARDOWN streams:[110].
-        state.mark_screen_expect_teardown();
-    }
-    if outcome.main_audio_clamped {
-        cprx_life!(
-            "CHANGE_MODES_TX",
-            "dir=host {summary} main_audio_clamped=accessory_never"
-        );
-    } else {
-        cprx_life!("CHANGE_MODES_TX", "dir=host {summary}");
-    }
-    if outcome.sent {
-        if let Some(ref b) = outcome.timesync_boost {
-            apply_host_screen_timesync_update(
-                screen_tt,
-                b,
-                state.cfg.timesync_cfg.boost_duration(),
+    match outcome.status {
+        HostChangeModesStatus::NoSession => {
+            cprx_life!("CHANGE_MODES_IGNORED", "reason=no_active_session");
+            return;
+        }
+        HostChangeModesStatus::WireSent => {
+            if matches!(screen_tt, Some(1 | 3)) {
+                // Host taking or borrowing MainScreen (e.g. Home/Settings or Reverse camera)
+                // -> expect clean Screen TCP EOF right alongside RTSP TEARDOWN streams:[110].
+                state.mark_screen_expect_teardown();
+            }
+            if outcome.main_audio_clamped {
+                cprx_life!(
+                    "CHANGE_MODES_TX",
+                    "dir=host {summary} main_audio_clamped=accessory_never"
+                );
+            } else {
+                cprx_life!("CHANGE_MODES_TX", "dir=host {summary}");
+            }
+        }
+        HostChangeModesStatus::SuppressedLocal => {
+            let reason = if audio.is_some() {
+                "main_audio_already_borrowed"
+            } else {
+                "empty_request"
+            };
+            cprx_life!(
+                "CHANGE_MODES_SUPPRESSED",
+                "dir=host {summary} reason={reason} main_audio_clamped={}",
+                outcome.main_audio_clamped
             );
         }
-        if let Some(ref modes) = outcome.updated_modes {
-            super::rtsp_callbacks::notify_modes_changed(state, modes, "host");
+        HostChangeModesStatus::Dropped => {
+            cprx_err!("CHANGE_MODES_DROP: reverse event channel closed {summary}");
+            return;
         }
-    } else {
-        cprx_err!("CHANGE_MODES_DROP: reverse event channel closed {summary}");
+    }
+    if let Some(ref b) = outcome.timesync_boost {
+        apply_host_screen_timesync_update(screen_tt, b, state.cfg.timesync_cfg.boost_duration());
+    }
+    if let Some(ref modes) = outcome.updated_modes {
+        super::rtsp_callbacks::notify_modes_changed(state, modes, "host");
     }
 }
 

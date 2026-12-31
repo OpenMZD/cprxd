@@ -4,7 +4,9 @@
 mod audio_hold;
 
 pub(super) use audio_hold::InboundMainAudioAction;
-pub use audio_hold::{AudioOutputReadyTransition, AudioReadyWireAction, HostChangeModesOutcome};
+pub use audio_hold::{
+    AudioOutputReadyTransition, AudioReadyWireAction, HostChangeModesOutcome, HostChangeModesStatus,
+};
 
 use super::modes::{MainAudioHoldGuard, WireModesState};
 use crate::events::ReverseEventSender;

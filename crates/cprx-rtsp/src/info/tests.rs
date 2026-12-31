@@ -207,7 +207,7 @@ fn info_bplist_initial_main_audio_policy_withholds_main_audio_without_touching_s
     assert_eq!(find_initial_perm(ready_modes, 1), Some(1));
 
     let unready_cfg = AccessoryInfoConfig {
-        initial_main_audio: InitialMainAudioPolicy::AccessoryNever,
+        initial_main_audio: InitialMainAudioPolicy::AccessoryBorrowNever,
         ..sample_info_config()
     };
     let unready_pl = build_info_plist(&unready_cfg);
@@ -215,7 +215,7 @@ fn info_bplist_initial_main_audio_policy_withholds_main_audio_without_touching_s
     let unready_audio = find_mode_resource(unready_modes, 2);
     assert_eq!(
         unready_audio.get("transferType").and_then(Plist::as_u64),
-        Some(1)
+        Some(3)
     );
     assert_eq!(
         unready_audio
@@ -224,16 +224,14 @@ fn info_bplist_initial_main_audio_policy_withholds_main_audio_without_touching_s
         Some(500)
     );
     assert_eq!(
-        unready_audio.get("takeConstraint").and_then(Plist::as_u64),
-        Some(1000)
-    );
-    assert_eq!(
         unready_audio
-            .get("borrowConstraint")
+            .get("unborrowConstraint")
             .and_then(Plist::as_u64),
         Some(1000)
     );
-    assert_eq!(find_initial_perm(unready_modes, 2), Some(2));
+    assert!(unready_audio.get("takeConstraint").is_none());
+    assert!(unready_audio.get("borrowConstraint").is_none());
+    assert_eq!(find_initial_perm(unready_modes, 2), Some(1));
 
     // MainScreen must remain untouched while MainAudio is withheld.
     let screen = find_mode_resource(unready_modes, 1);

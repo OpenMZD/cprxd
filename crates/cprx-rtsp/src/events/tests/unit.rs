@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Pure unit tests for Reverse Event queue coalescing and telemetry formatting.
 
+use super::super::reply::ReverseCmdTag;
 use super::super::telemetry::{EventTelemetry, InflightEntry};
 use super::super::wire::{encode_hid_report_bplist_into, encode_outbound_command_into};
 use super::super::{
@@ -302,6 +303,8 @@ fn event_telemetry_formats_cadence_percentiles_and_resets_window() {
         let ack = wr + Duration::from_micros(wire_us);
         let slow = tel.record_ack(
             InflightEntry {
+                cseq: (idx + 1) as u32,
+                cmd: ReverseCmdTag::HidSendReport,
                 kind,
                 pacing: PacingClass::Immediate,
                 enqueued_at: enq,
@@ -358,6 +361,8 @@ fn event_telemetry_slow_ack_threshold_and_500ms_rate_limit_suppression() {
     // 79.9 ms knob -> strictly below 80 ms threshold, no alert
     let below = tel.record_ack(
         InflightEntry {
+            cseq: 1,
+            cmd: ReverseCmdTag::HidSendReport,
             kind: EventCommandKind::Knob,
             pacing: PacingClass::Immediate,
             enqueued_at: t0,
@@ -374,6 +379,8 @@ fn event_telemetry_slow_ack_threshold_and_500ms_rate_limit_suppression() {
     let first = tel
         .record_ack(
             InflightEntry {
+                cseq: 2,
+                cmd: ReverseCmdTag::HidSendReport,
                 kind: EventCommandKind::Touch,
                 pacing: PacingClass::Immediate,
                 enqueued_at: t1,
@@ -396,6 +403,8 @@ fn event_telemetry_slow_ack_threshold_and_500ms_rate_limit_suppression() {
         let ack_t = t1 + Duration::from_millis(80 + delta_ms);
         let sup = tel.record_ack(
             InflightEntry {
+                cseq: 3,
+                cmd: ReverseCmdTag::HidSendReport,
                 kind: EventCommandKind::Knob,
                 pacing: PacingClass::Immediate,
                 enqueued_at: enq,
@@ -415,6 +424,8 @@ fn event_telemetry_slow_ack_threshold_and_500ms_rate_limit_suppression() {
     let second = tel
         .record_ack(
             InflightEntry {
+                cseq: 4,
+                cmd: ReverseCmdTag::HidSendReport,
                 kind: EventCommandKind::Knob,
                 pacing: PacingClass::Immediate,
                 enqueued_at: enq_emit,

@@ -135,9 +135,20 @@ fn build_hid_devices(cfg: &AccessoryInfoConfig, disp_w: u16, disp_h: u16) -> Vec
 }
 
 fn build_initial_modes(main_audio_policy: InitialMainAudioPolicy) -> Plist {
-    let (audio_prio, audio_take_c, audio_borrow_c, audio_perm_ent) = match main_audio_policy {
-        InitialMainAudioPolicy::AccessoryNever => (500u64, 1000u64, 1000u64, 2u64),
-        InitialMainAudioPolicy::ControllerAnytime => (100u64, 100u64, 100u64, 1u64),
+    let audio_resource = match main_audio_policy {
+        InitialMainAudioPolicy::AccessoryBorrowNever => Plist::dict(vec![
+            ("resourceID", Plist::UInt(2)),            // MainAudio
+            ("transferType", Plist::UInt(3)),          // Borrow
+            ("transferPriority", Plist::UInt(500)),    // UserInitiated
+            ("unborrowConstraint", Plist::UInt(1000)), // Never
+        ]),
+        InitialMainAudioPolicy::ControllerAnytime => Plist::dict(vec![
+            ("resourceID", Plist::UInt(2)),         // MainAudio
+            ("transferType", Plist::UInt(1)),       // Take
+            ("transferPriority", Plist::UInt(100)), // NiceToHave
+            ("takeConstraint", Plist::UInt(100)),   // Anytime
+            ("borrowConstraint", Plist::UInt(100)), // Anytime
+        ]),
     };
     Plist::dict(vec![
         (
@@ -167,13 +178,7 @@ fn build_initial_modes(main_audio_policy: InitialMainAudioPolicy) -> Plist {
                     ("takeConstraint", Plist::UInt(100)),   // Anytime
                     ("borrowConstraint", Plist::UInt(100)), // Anytime
                 ]),
-                Plist::dict(vec![
-                    ("resourceID", Plist::UInt(2)),                    // MainAudio
-                    ("transferType", Plist::UInt(1)),                  // Take
-                    ("transferPriority", Plist::UInt(audio_prio)), // NiceToHave or UserInitiated
-                    ("takeConstraint", Plist::UInt(audio_take_c)), // Anytime or Never
-                    ("borrowConstraint", Plist::UInt(audio_borrow_c)), // Anytime or Never
-                ]),
+                audio_resource,
             ]),
         ),
         ("reasonStr", Plist::String("initial".into())),
@@ -182,7 +187,7 @@ fn build_initial_modes(main_audio_policy: InitialMainAudioPolicy) -> Plist {
             Plist::Array(vec![
                 Plist::dict(vec![
                     ("resourceID", Plist::UInt(2)),
-                    ("permanentEntity", Plist::UInt(audio_perm_ent)), // Controller or Accessory
+                    ("permanentEntity", Plist::UInt(1)), // Controller
                 ]),
                 Plist::dict(vec![
                     ("resourceID", Plist::UInt(1)),

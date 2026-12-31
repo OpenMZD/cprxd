@@ -8,7 +8,7 @@ use super::control::ActiveSessionControl;
 use super::modes::WireModesState;
 use super::phase::RtspSessionPhase;
 use crate::bplist::{self, Plist};
-use crate::info::encode_airplay_txt_record;
+use crate::info::{InitialMainAudioPolicy, encode_airplay_txt_record};
 use crate::rtsp_wire::{RtspConn, RtspRequest, RtspResponse, SessionLiveness, SessionStopSignal};
 use cprx_hap::auth_setup::handle_auth_setup as run_mfi_auth_setup;
 use cprx_hap::hkdf::derive_control_keys;
@@ -293,15 +293,12 @@ pub(super) fn handle_info(
             RtspResponse::encode_ok_slice(cseq, Some("application/x-apple-binary-plist"), &body);
         (len, bytes)
     } else {
-        // Sample strictly before (and after) encoding `/info` so a concurrent
-        // `SetAudioOutputReady(true)` cannot race past an `AccessoryNever` response
-        // and leave the peer stranded in `Never/Never` at `RECORD`.
-        let pre_unready = !ctx.session_ctl.is_audio_output_ready();
-        let body = ctx.cb.info_bplist_bytes();
-        let post_unready = !ctx.session_ctl.is_audio_output_ready();
-        if pre_unready || post_unready {
-            *ctx.info_advertised_audio_unready = true;
-        }
+        // Record the exact `InitialMainAudioPolicy` encoded inside the served `/info` bytes so
+        // `RECORD` knows whether iOS already holds an initial `Borrow(Never)` refcount (1 vs 0)
+        // with zero TOCTOU race against concurrent `SetAudioOutputReady` toggles.
+        let (body, initial_main_audio) = ctx.cb.info_bplist_snapshot();
+        *ctx.info_advertised_audio_unready =
+            initial_main_audio == InitialMainAudioPolicy::AccessoryBorrowNever;
         let len = body.len();
         let bytes =
             RtspResponse::encode_ok_slice(cseq, Some("application/x-apple-binary-plist"), &body);

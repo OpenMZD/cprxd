@@ -228,7 +228,7 @@ impl SharedRuntimeState {
 
     /// Updates `audio_output_ready` from `ContinuityCommand::SetAudioOutputReady`.
     /// Invalidates cached `/info`, atomically syncs live-session `MainAudio` withholding
-    /// (`Take Never/Never` on `false`, `Untake Anytime/Anytime` on `true`), and releases any
+    /// (`Borrow unborrowConstraint=Never` on `false`, bare `Unborrow` on `true`), and releases any
     /// deferred `ctrl_invite` / mDNS discovery when transitioning to ready.
     pub fn set_audio_output_ready(&self, ready: bool) {
         let (tr, sync) = self

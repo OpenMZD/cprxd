@@ -184,7 +184,7 @@ checksum = "8f7f11958434c85b6efac08f8299dc08bd263184ce080232e2168940cda4368e"
 
 [[package]]
 name = "cprx-hap"
-version = "0.4.8"
+version = "0.4.9"
 dependencies = [
  "aes",
  "cprx-mfi",
@@ -208,14 +208,14 @@ dependencies = [
 
 [[package]]
 name = "cprx-hid"
-version = "0.4.8"
+version = "0.4.9"
 dependencies = [
  "libc",
 ]
 
 [[package]]
 name = "cprx-iap2"
-version = "0.4.8"
+version = "0.4.9"
 dependencies = [
  "cprx-mfi",
  "dbus",
@@ -224,7 +224,7 @@ dependencies = [
 
 [[package]]
 name = "cprx-media"
-version = "0.4.8"
+version = "0.4.9"
 dependencies = [
  "cprx-hap",
  "libc",
@@ -235,7 +235,7 @@ dependencies = [
 
 [[package]]
 name = "cprx-mfi"
-version = "0.4.8"
+version = "0.4.9"
 dependencies = [
  "libc",
  "thiserror",
@@ -243,7 +243,7 @@ dependencies = [
 
 [[package]]
 name = "cprx-rtsp"
-version = "0.4.8"
+version = "0.4.9"
 dependencies = [
  "cprx-hap",
  "cprx-hid",
@@ -257,7 +257,7 @@ dependencies = [
 
 [[package]]
 name = "cprxd"
-version = "0.4.8"
+version = "0.4.9"
 dependencies = [
  "cprx-hap",
  "cprx-hid",
@@ -977,7 +977,7 @@ dependencies = [
 
 [[package]]
 name = "xtask"
-version = "0.4.8"
+version = "0.4.9"
 dependencies = [
  "anyhow",
  "clap",

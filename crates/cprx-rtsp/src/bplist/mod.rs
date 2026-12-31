@@ -9,8 +9,6 @@ mod tests;
 pub use decode::decode;
 pub use encode::encode;
 
-use std::fmt;
-
 pub(super) const BPLIST_MAGIC: &[u8; 8] = b"bplist00";
 pub(super) const MAX_PLIST_DEPTH: usize = 32;
 
@@ -106,13 +104,6 @@ impl Plist {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("bplist00 error: {0}")]
 pub struct PlistError(pub String);
-
-impl fmt::Display for PlistError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "bplist00 error: {}", self.0)
-    }
-}
-
-impl std::error::Error for PlistError {}

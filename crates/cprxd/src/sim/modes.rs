@@ -89,8 +89,8 @@ impl SimState {
     }
 
     pub(super) fn clear_session_substates(&mut self, server: &mut ControlServer) {
-        if self.alt_audio_active {
-            self.alt_audio_active = false;
+        if self.audio.alt_audio_active {
+            self.audio.alt_audio_active = false;
             self.emit(server, ContinuityEvent::AltAudioState { active: false });
         }
         if self.call.status != CallStatus::Idle {
@@ -156,7 +156,7 @@ impl SimState {
                 && tr.reason == Some(BorrowReason::ReverseCamera);
         }
         if let Some(tr) = req.main_audio {
-            if !self.audio_output_ready {
+            if !self.audio.output_ready {
                 self.modes.main_audio = MainAudioModeSnapshot {
                     main_audio_owner: Entity::Accessory,
                     main_audio_permanent_owner: Entity::Accessory,

@@ -13,7 +13,7 @@ mod worker;
 mod tests;
 
 pub use core::MixerCore;
-pub use duck_split::{DuckActivity, PreSplitPhase};
+pub use duck_split::{AutoUnduckReason, DuckActivity, DuckTelemetry, PreSplitPhase};
 pub use engine::{AudioMixerHandle, MixerCallbacks};
 pub use ring::MediaDeclickFade;
 
@@ -73,11 +73,21 @@ pub const ALT_AUTO_UNDUCK_GRACE_MS: u64 = 500;
 pub const DUCK_WATCHDOG_MS: u64 = 25_000;
 pub const IDLE_CLOSE_MS: u64 = 1_500;
 pub const NAV_SPLIT_RAMP_FRAMES: f32 = 960.0; // 20 ms @ 48 kHz
+/// Smooth head-unit entertainment mute ramp duration (`20 ms` = `960` frames @ 48 kHz) applied
+/// strictly to the `Media` lane via `SetMediaMuted` (`AltPrompt` and `Voice` stay untouched).
+pub const MEDIA_MUTE_RAMP_FRAMES: u16 = 960;
 /// `split_alpha` completion threshold before emitting `AltAudioState(true)` when L/R split is enabled.
 pub const NAV_PRE_SPLIT_ALPHA_THRESHOLD: f32 = 0.99;
-/// Safety ceiling (`<= 30 ms`) for completing pre-split before emitting `AltAudioState(true)` if
-/// Media stops draining mid-ramp.
+/// Safety ceiling (`<= 30 ms`) for completing pre-split / mute ramp before advancing if Media
+/// stops draining mid-ramp.
 pub const NAV_PRE_SPLIT_TIMEOUT_MS: u64 = 30;
+/// Nominal ALSA playback DMA drain window (`60 ms`, matching `6 × 10 ms` `hw:0,0` ring) waited
+/// after unsplit/unmuted `Media` stops entering the Nav-unmuted DAC path before emitting
+/// `AltAudioState(true)`.
+pub const NAV_PRE_SPLIT_DMA_DRAIN_MS: u64 = 60;
+/// Safety ceiling (`100 ms`) on ALSA DMA drain gating before emitting `AltAudioState(true)` so
+/// oversized fallback DMA buffers never stall spoken navigation interrupts.
+pub const MAX_NAV_PRE_SPLIT_DMA_DRAIN_MS: u64 = 100;
 pub const NAV_SILENCE_HOLD_MS: u64 = 180;
 pub const NON_SILENT_PEAK_THRESHOLD: i16 = 64;
 /// Click-free linear fade-out ramp (`2 ms` = `96` frames @ 48 kHz) applied when a freshly
@@ -196,10 +206,22 @@ pub struct AudioRingStats {
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct MixerEdgeEvents {
     pub alt_audio_state: Option<bool>,
+    /// Elapsed pre-split ramp + ALSA DMA drain gating delay (`ms`) when `alt_audio_state == Some(true)`.
+    pub alt_audio_wait_ms: u64,
     pub nav_split_state: Option<bool>,
+    pub auto_unduck: Option<AutoUnduckReason>,
 }
 
 #[inline]
 pub(super) fn frames_to_ms(frames: usize) -> u32 {
     ((frames as u64).saturating_mul(1_000) / u64::from(MIXER_RATE_HZ)) as u32
+}
+
+#[inline]
+pub(super) fn frames_to_ms_ceil(frames: usize) -> u64 {
+    let rate = u64::from(MIXER_RATE_HZ);
+    (frames as u64)
+        .saturating_mul(1_000)
+        .saturating_add(rate - 1)
+        / rate
 }

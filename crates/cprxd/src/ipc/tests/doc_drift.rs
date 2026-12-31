@@ -94,7 +94,7 @@ fn verify_command_fixtures_in_doc(doc: &str, cmd_fixture: &str) -> BTreeSet<Stri
         collect_keys(&orig_val["cmd"], &mut cmd_keys);
         collect_keys(&rt_cmd_val, &mut cmd_keys);
     }
-    assert_eq!(cmd_types.len(), 16, "expected all 16 v1 command types");
+    assert_eq!(cmd_types.len(), 17, "expected all 17 v1 command types");
     for ct in &cmd_types {
         assert_doc_token(doc, ct, "command type");
     }
@@ -213,6 +213,7 @@ fn verify_exhaustive_commands_in_doc(doc: &str) {
             enabled: true,
             hold: true,
         },
+        ContinuityCommand::SetMediaMuted { muted: true },
         ContinuityCommand::SetAudioOutputReady { ready: false },
         ContinuityCommand::DisconnectSession {
             clear_bt_last: true,
@@ -241,6 +242,7 @@ fn verify_exhaustive_commands_in_doc(doc: &str) {
             | ContinuityCommand::SendLocation { .. }
             | ContinuityCommand::SetNavGain { .. }
             | ContinuityCommand::SetNavSplit { .. }
+            | ContinuityCommand::SetMediaMuted { .. }
             | ContinuityCommand::SetAudioOutputReady { .. }
             | ContinuityCommand::DisconnectSession { .. }
             | ContinuityCommand::ConnectSession { .. }
@@ -719,8 +721,8 @@ fn verify_doc_ndjson_examples(
         "docs/IPC_V1.md concrete event examples must cover every v1 event type"
     );
     assert!(
-        validated_doc_cmds >= 16,
-        "expected >= 16 live-validated command examples in docs/IPC_V1.md, found {validated_doc_cmds}"
+        validated_doc_cmds >= 17,
+        "expected >= 17 live-validated command examples in docs/IPC_V1.md, found {validated_doc_cmds}"
     );
     assert!(
         validated_doc_evts >= 14,

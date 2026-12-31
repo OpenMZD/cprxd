@@ -51,6 +51,7 @@ fn alt_audio_classifier_covers_all_three_patterns_watchdogs_and_siri_preemption(
     // 25 s watchdog expires at 4_000 + 25_001 = 29_001
     let e6 = m.recompute_edges(29_001);
     assert_eq!(e6.alt_audio_state, Some(false));
+    assert_eq!(e6.auto_unduck, Some(AutoUnduckReason::Watchdog));
 }
 
 #[test]
@@ -88,7 +89,7 @@ fn setup_pre_split_media_mixer(out: &mut [i16; PERIOD_FRAMES * 2]) -> MixerCore 
     let mut m = MixerCore::new(false);
     let _ = m.set_nav_split(true, false, 100);
     assert_eq!(m.nav_split_config(), (true, false));
-    let media2 = stereo_tone(PREFILL_FRAMES + PERIOD_FRAMES * 12, 10_000, 2_000);
+    let media2 = stereo_tone(PREFILL_FRAMES + PERIOD_FRAMES * 25, 10_000, 2_000);
     m.push_pcm(MixerLane::Media, &media2, 100);
     let e_duck = m.on_duck_audio(-6.0206, 10.0, 100);
     assert_eq!(
@@ -104,25 +105,51 @@ fn setup_pre_split_media_mixer(out: &mut [i16; PERIOD_FRAMES * 2]) -> MixerCore 
     assert!(!m.effective_alt());
     assert!((m.split_alpha() - 0.5).abs() < 0.02);
 
-    // Period 2 (+20 ms): split_alpha reaches 1.0 -> Ch 0 Left has 0 Media AND AltAudioState(true) fires!
+    // Period 2 (+20 ms): split_alpha reaches 1.0 -> Ch 0 Left now has 0 Media in mixed output,
+    // and NavSplitController enters DrainingDma for NAV_PRE_SPLIT_DMA_DRAIN_MS (60 ms) while
+    // pre-split Media drains out of ALSA DMA.
     let (_, e_p2) = m.mix_period(out, 120);
     assert_eq!(
-        e_p2.alt_audio_state,
-        Some(true),
-        "AltAudioState(true) must emit once 20 ms pre-split completes"
+        e_p2.alt_audio_state, None,
+        "AltAudioState(true) must wait for pre-split ALSA DMA drain after alpha reaches 1.0"
     );
-    assert!(m.effective_alt());
+    assert!(!m.effective_alt());
     assert!((m.split_alpha() - 1.0).abs() < 0.001);
+    assert_eq!(
+        m.pre_split_phase(),
+        PreSplitPhase::DrainingDma {
+            ready_at_ms: 120 + NAV_PRE_SPLIT_DMA_DRAIN_MS,
+        }
+    );
     assert_eq!(
         out[(PERIOD_FRAMES - 1) * 2],
         0,
-        "Ch 0 Left must have exact 0.000 Media signal before AltAudioState(true) fires"
+        "Ch 0 Left must have exact 0.000 Media signal once split completes"
     );
     let r_mono = out[(PERIOD_FRAMES - 1) * 2 + 1];
     assert!(
         (r_mono - 6000).abs() <= 10,
         "expected unity mono R=6000 under hardware split, got {r_mono}"
     );
+
+    // Periods 3..7 (+30..+70 ms): Ch 0 Left carries exact 0.000 Media while DMA drains.
+    for step in 1..6u64 {
+        let (_, ed) = m.mix_period(out, 120 + step * 10);
+        assert_eq!(ed.alt_audio_state, None);
+        assert!(!m.effective_alt());
+        assert!(out.as_chunks::<2>().0.iter().all(|lr| lr[0] == 0));
+    }
+
+    // Period 8 (+80 ms = 20 ms ramp + 60 ms DMA drain): pre-split Media has exited DAC -> fire!
+    let (_, e_done) = m.mix_period(out, 120 + NAV_PRE_SPLIT_DMA_DRAIN_MS);
+    assert_eq!(
+        e_done.alt_audio_state,
+        Some(true),
+        "AltAudioState(true) must emit once pre-split ALSA DMA drain finishes"
+    );
+    assert_eq!(e_done.alt_audio_wait_ms, 20 + NAV_PRE_SPLIT_DMA_DRAIN_MS);
+    assert!(m.effective_alt());
+    assert_eq!(m.pre_split_phase(), PreSplitPhase::Idle);
     m
 }
 
@@ -133,10 +160,10 @@ fn nav_split_pre_splits_media_before_alt_audio_state_and_supports_dynamic_hold()
 
     // Spoken AltPrompt arrives while pre-split is already at 1.0 -> pure Nav on Ch 0 Left
     // and unity mono Media on Ch 1 Right!
-    m.on_stream_opened(MixerLane::AltPrompt, 125);
+    m.on_stream_opened(MixerLane::AltPrompt, 185);
     let alt_pcm = vec![8_000i16; ALT_PREFILL_FRAMES * 2];
-    m.push_pcm(MixerLane::AltPrompt, &alt_pcm, 125);
-    let _ = m.mix_period(&mut out, 130);
+    m.push_pcm(MixerLane::AltPrompt, &alt_pcm, 185);
+    let _ = m.mix_period(&mut out, 190);
     assert!(
         (out[0] - 8_000).abs() <= 10,
         "Ch 0 Left = pure Nav (8000), got {}",
@@ -149,12 +176,12 @@ fn nav_split_pre_splits_media_before_alt_audio_state_and_supports_dynamic_hold()
     );
 
     // Host sets `hold=true` for post-prompt Volume HUD hold before prompt/duck ends
-    let _ = m.set_nav_split(true, true, 135);
-    let _ = m.on_stream_closed(MixerLane::AltPrompt, 135);
-    let _ = m.on_unduck_audio(0.0, 10.0, 135);
+    let _ = m.set_nav_split(true, true, 195);
+    let _ = m.on_stream_closed(MixerLane::AltPrompt, 195);
+    let _ = m.on_unduck_audio(0.0, 10.0, 195);
     let mut saw_alt_false = false;
     for step in 0..9u64 {
-        let (_, ed) = m.mix_period(&mut out, 140 + step * 10);
+        let (_, ed) = m.mix_period(&mut out, 200 + step * 10);
         if ed.alt_audio_state == Some(false) {
             saw_alt_false = true;
         }
@@ -173,14 +200,32 @@ fn nav_split_pre_splits_media_before_alt_audio_state_and_supports_dynamic_hold()
     assert!((out[(PERIOD_FRAMES - 1) * 2 + 1] - 6000).abs() <= 10);
 
     // Host releases `hold=false` -> split_alpha smoothly ramps 1.0 -> 0.0 over 20 ms!
-    let e_rel = m.set_nav_split(true, false, 230);
+    let e_rel = m.set_nav_split(true, false, 290);
     assert_eq!(e_rel.nav_split_state, Some(false));
-    let _ = m.mix_period(&mut out, 240);
+    let _ = m.mix_period(&mut out, 300);
     assert!((m.split_alpha() - 0.5).abs() < 0.02);
-    let _ = m.mix_period(&mut out, 250);
+    let _ = m.mix_period(&mut out, 310);
     assert!(m.split_alpha() <= 0.001);
     assert!((out[(PERIOD_FRAMES - 1) * 2] - 10_000).abs() <= 10);
     assert!((out[(PERIOD_FRAMES - 1) * 2 + 1] - 2_000).abs() <= 10);
+}
+
+fn assert_partial_unduck_gates_then_clears(m: &mut MixerCore, out: &mut [i16; PERIOD_FRAMES * 2]) {
+    let e_part = m.on_unduck_audio(-6.0206, 10.0, 800);
+    assert_eq!(e_part.alt_audio_state, None);
+    let mut part_fired = false;
+    for step in 1..=8u64 {
+        let (_, ed) = m.mix_period(out, 800 + step * 10);
+        if step < 8 {
+            assert_eq!(ed.alt_audio_state, None);
+        } else {
+            assert_eq!(ed.alt_audio_state, Some(true));
+            part_fired = true;
+        }
+    }
+    assert!(part_fired);
+    let e_full = m.on_unduck_audio(0.0, 10.0, 890);
+    assert_eq!(e_full.alt_audio_state, Some(false));
 }
 
 #[test]
@@ -193,11 +238,12 @@ fn duck_audio_decibels_alt_tail_teardown_and_auto_unduck() {
 
     let mut m = MixerCore::new(true);
     let mut out = [0i16; PERIOD_FRAMES * 2];
-    let media = vec![10_000i16; (PREFILL_FRAMES + PERIOD_FRAMES * 20) * 2];
+    let media = vec![10_000i16; (PREFILL_FRAMES + PERIOD_FRAMES * 30) * 2];
     m.push_pcm(MixerLane::Media, &media, 100);
     m.on_duck_audio(-14.0, 10.0, 100);
-    let _ = m.mix_period(&mut out, 110);
-    let _ = m.mix_period(&mut out, 120);
+    for step in 1..=8u64 {
+        let _ = m.mix_period(&mut out, 100 + step * 10);
+    }
     let split_r = out[(PERIOD_FRAMES - 1) * 2 + 1];
     assert!(
         (split_r - 10_000).abs() <= 30,
@@ -206,7 +252,7 @@ fn duck_audio_decibels_alt_tail_teardown_and_auto_unduck() {
     assert_eq!(out[(PERIOD_FRAMES - 1) * 2], 0);
     assert!(m.effective_alt());
 
-    // Open AltPrompt, buffer 2 periods (20 ms < 40 ms prefill), then immediately close stream:
+    // Open AltPrompt, buffer 2 periods (20 ms < 80 ms prefill), then immediately close stream:
     m.on_stream_opened(MixerLane::AltPrompt, 200);
     let alt_tail = vec![6_000i16; PERIOD_FRAMES * 4]; // 2 periods
     m.push_pcm(MixerLane::AltPrompt, &alt_tail, 200);
@@ -232,20 +278,13 @@ fn duck_audio_decibels_alt_tail_teardown_and_auto_unduck() {
     assert!(m.effective_alt());
     let e_auto = m.recompute_edges(720);
     assert_eq!(e_auto.alt_audio_state, Some(false));
+    assert_eq!(e_auto.auto_unduck, Some(AutoUnduckReason::AltGrace));
     assert!(!m.effective_alt());
     let _ = m.mix_period(&mut out, 730);
     let _ = m.mix_period(&mut out, 740);
     assert!(m.split_alpha() <= 0.001);
 
-    // Partial unduck (-6.0206 dB) while Media is draining pre-splits over 20 ms then emits
-    // AltAudioState(true); 0.0 dB clears it immediately!
-    let e_part = m.on_unduck_audio(-6.0206, 10.0, 800);
-    assert_eq!(e_part.alt_audio_state, None);
-    let _ = m.mix_period(&mut out, 810);
-    let (_, e_part_done) = m.mix_period(&mut out, 820);
-    assert_eq!(e_part_done.alt_audio_state, Some(true));
-    let e_full = m.on_unduck_audio(0.0, 10.0, 830);
-    assert_eq!(e_full.alt_audio_state, Some(false));
+    assert_partial_unduck_gates_then_clears(&mut m, &mut out);
 }
 
 #[test]
@@ -360,14 +399,21 @@ fn hardware_split_bypasses_polite_software_duck_honors_deep_mute_and_preserves_n
     m_hw.on_duck_audio(-14.0, 500.0, 100);
     assert!(m_hw.hw_split_bypass_active(100));
     let _ = m_hw.mix_period(&mut out, 110);
-    let (_, e_split) = m_hw.mix_period(&mut out, 120);
-    assert_eq!(e_split.alt_audio_state, Some(true));
+    let (_, e_ramp_done) = m_hw.mix_period(&mut out, 120);
+    assert_eq!(e_ramp_done.alt_audio_state, None);
     assert_eq!(out[(PERIOD_FRAMES - 1) * 2], 0);
     assert!((out[(PERIOD_FRAMES - 1) * 2 + 1] - 6_000).abs() <= 10);
+    let mut fired_at = None;
     for step in 0..10u64 {
-        let _ = m_hw.mix_period(&mut out, 130 + step * 10);
+        let t = 130 + step * 10;
+        let (_, ed) = m_hw.mix_period(&mut out, t);
+        if ed.alt_audio_state == Some(true) {
+            fired_at = Some(t);
+        }
+        assert_eq!(out[(PERIOD_FRAMES - 1) * 2], 0);
         assert!((out[(PERIOD_FRAMES - 1) * 2 + 1] - 6_000).abs() <= 10);
     }
+    assert_eq!(fired_at, Some(120 + NAV_PRE_SPLIT_DMA_DRAIN_MS));
     let e_unduck = m_hw.on_unduck_audio(0.0, 500.0, 230);
     assert_eq!(e_unduck.alt_audio_state, Some(false));
     assert!(!m_hw.hw_split_bypass_active(230));
@@ -402,6 +448,36 @@ fn hardware_split_bypasses_polite_software_duck_honors_deep_mute_and_preserves_n
     let _ = m_sw.mix_period(&mut out, 110);
     assert!((out[(PERIOD_FRAMES - 1) * 2] - 1_995).abs() <= 30);
     assert!((out[(PERIOD_FRAMES - 1) * 2 + 1] - 399).abs() <= 20);
+}
+
+fn assert_stalled_presplit_transitions_to_draining_dma(m: &mut MixerCore) {
+    let _ = m.on_unduck_audio(0.0, 10.0, 1_100);
+    let mut out = [0i16; PERIOD_FRAMES * 2];
+    let _ = m.mix_period(&mut out, 1_110);
+    let _ = m.mix_period(&mut out, 1_120);
+    assert!(m.split_alpha() <= 0.001);
+    let _ = m.mix_period(&mut out, 1_130); // wrote unsplit Media at t=1130 -> clear at 1190
+    let _ = m.on_duck_audio(-14.0, 200.0, 1_130);
+    assert_eq!(
+        m.pre_split_phase(),
+        PreSplitPhase::Ramping { started_ms: 1_130 }
+    );
+    let e_stall = m.recompute_edges(1_130 + NAV_PRE_SPLIT_TIMEOUT_MS);
+    assert_eq!(e_stall.alt_audio_state, None);
+    assert_eq!(
+        m.pre_split_phase(),
+        PreSplitPhase::DrainingDma {
+            ready_at_ms: 1_130 + NAV_PRE_SPLIT_DMA_DRAIN_MS,
+        }
+    );
+    assert_eq!(
+        m.next_idle_wait(1_160),
+        Some(Duration::from_millis(NAV_PRE_SPLIT_DMA_DRAIN_MS - 30))
+    );
+    let e_drained = m.recompute_edges(1_130 + NAV_PRE_SPLIT_DMA_DRAIN_MS);
+    assert_eq!(e_drained.alt_audio_state, Some(true));
+    assert_eq!(e_drained.alt_audio_wait_ms, NAV_PRE_SPLIT_DMA_DRAIN_MS);
+    assert_eq!(m.pre_split_phase(), PreSplitPhase::Idle);
 }
 
 #[test]
@@ -452,15 +528,18 @@ fn typed_duck_presplit_and_declick_fade_state_transitions() {
         Some(Duration::from_millis(NAV_PRE_SPLIT_TIMEOUT_MS - 10))
     );
 
-    // If Media stops mixing mid-ramp, the 30 ms safety cap snaps alpha=1.0 and clears Ramping!
+    // If Media stops mixing mid-ramp with zero prior DMA writes, the 30 ms safety cap snaps
+    // alpha=1.0 and clears Ramping immediately!
     let e_cap = m.recompute_edges(1_000 + NAV_PRE_SPLIT_TIMEOUT_MS);
     assert_eq!(e_cap.alt_audio_state, Some(true));
     assert_eq!(m.pre_split_phase(), PreSplitPhase::Idle);
     assert!((m.split_alpha() - 1.0).abs() < 0.001);
 
+    assert_stalled_presplit_transitions_to_draining_dma(&mut m);
+
     // Disabling nav split clears PreSplitPhase; unducking clears DuckActivity back to Inactive
-    let _ = m.on_unduck_audio(0.0, 50.0, 1_100);
+    let _ = m.on_unduck_audio(0.0, 50.0, 1_250);
     assert_eq!(m.duck_activity(), DuckActivity::Inactive);
-    let _ = m.set_nav_split(false, false, 1_110);
+    let _ = m.set_nav_split(false, false, 1_260);
     assert_eq!(m.pre_split_phase(), PreSplitPhase::Idle);
 }

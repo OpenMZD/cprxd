@@ -2,6 +2,7 @@
 //! Thread-safe `AudioMixerHandle` facade and `MixerCallbacks` trait.
 
 use super::core::MixerCore;
+use super::duck_split::{AutoUnduckReason, DuckTelemetry};
 use super::worker::{MixerWorker, dispatch_edges, mono_ms};
 use super::{AudioRingStats, MediaLaneProfile, MixerLane};
 use crate::aec::AecRefRing;
@@ -13,7 +14,13 @@ use std::thread;
 /// Callbacks emitted by the audio mixer on state edges and diagnostics.
 pub trait MixerCallbacks: Send + Sync + 'static {
     fn on_alt_audio_state(&self, active: bool);
+    /// Fired on `AltAudioState` transitions with the elapsed pre-split + DMA drain wait (`ms`).
+    fn on_alt_audio_state_with_wait(&self, active: bool, _wait_ms: u64) {
+        self.on_alt_audio_state(active);
+    }
     fn on_nav_split_state(&self, active: bool);
+    /// Fired when the mixer automatically clears a duck via post-`AltPrompt` grace or 25 s watchdog.
+    fn on_auto_unduck(&self, _reason: AutoUnduckReason) {}
     fn on_audio_error(&self, msg: &str);
     /// Fired once each time the lazy ALSA playback sink transitions from closed to open.
     fn on_alsa_opened(&self, _info: AlsaStreamInfo) {}
@@ -163,28 +170,36 @@ impl AudioMixerHandle {
         }
     }
 
-    /// Applies an incoming AirPlay `duckAudio` command and returns whether external hardware L/R
-    /// split is actively bypassing software ducking to unity `1.0` (`hw_split_bypass`).
-    pub fn on_duck_audio(&self, volume_db: f64, duration_ms: f64) -> bool {
+    /// Applies an incoming AirPlay `duckAudio` command and returns atomic telemetry
+    /// (`hw_split_bypass`, `media_muted`) for `CARPLAY_AUDIO_DUCK`.
+    pub fn on_duck_audio(&self, volume_db: f64, duration_ms: f64) -> DuckTelemetry {
         if let Ok(mut c) = self.shared.core.lock() {
             let now = mono_ms();
             let edges = c.on_duck_audio(volume_db, duration_ms, now);
-            let hw_split_bypass = volume_db.is_finite() && c.hw_split_bypass_active(now);
+            let tel = DuckTelemetry {
+                hw_split_bypass: volume_db.is_finite() && c.hw_split_bypass_active(now),
+                media_muted: c.is_media_muted(),
+            };
             self.shared.wake.notify_one();
             drop(c);
             dispatch_edges(&*self.shared.cb, edges);
-            hw_split_bypass
+            tel
         } else {
-            false
+            DuckTelemetry::default()
         }
     }
 
-    pub fn on_unduck_audio(&self, volume_db: f64, duration_ms: f64) {
+    /// Applies an incoming AirPlay `unduckAudio` command and returns the current `media_muted` state.
+    pub fn on_unduck_audio(&self, volume_db: f64, duration_ms: f64) -> bool {
         if let Ok(mut c) = self.shared.core.lock() {
             let edges = c.on_unduck_audio(volume_db, duration_ms, mono_ms());
+            let media_muted = c.is_media_muted();
             self.shared.wake.notify_one();
             drop(c);
             dispatch_edges(&*self.shared.cb, edges);
+            media_muted
+        } else {
+            false
         }
     }
 
@@ -201,6 +216,23 @@ impl AudioMixerHandle {
             drop(c);
             dispatch_edges(&*self.shared.cb, edges);
         }
+    }
+
+    pub fn set_media_muted(&self, muted: bool) {
+        if let Ok(mut c) = self.shared.core.lock() {
+            let edges = c.set_media_muted(muted, mono_ms());
+            self.shared.wake.notify_one();
+            drop(c);
+            dispatch_edges(&*self.shared.cb, edges);
+        }
+    }
+
+    pub fn is_media_muted(&self) -> bool {
+        self.shared
+            .core
+            .lock()
+            .map(|c| c.is_media_muted())
+            .unwrap_or(false)
     }
 
     pub fn nav_split_config(&self) -> (bool, bool) {

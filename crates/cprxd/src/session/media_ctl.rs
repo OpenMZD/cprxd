@@ -17,6 +17,7 @@ use std::time::Instant;
 struct AudioRoutingState {
     nav_gain_db: f32,
     nav_split: (bool, bool),
+    media_muted: bool,
 }
 
 /// Owns live screen receiver, audio mixer, active RTP audio streams, and nav routing settings.
@@ -33,6 +34,7 @@ impl MediaRuntimeState {
             routing: Mutex::new(AudioRoutingState {
                 nav_gain_db: 0.0,
                 nav_split: (init_nav_split, false),
+                media_muted: false,
             }),
             screen_handle: Mutex::new(None),
             audio_mixer: Mutex::new(None),
@@ -91,6 +93,21 @@ impl MediaRuntimeState {
         if let Ok(mut r) = self.routing.lock() {
             r.nav_split = (enabled, enabled && hold);
         }
+    }
+
+    /// Updates cached head-unit entertainment mute state and returns `true` iff the state changed.
+    pub(super) fn set_media_muted(&self, muted: bool) -> bool {
+        if let Ok(mut r) = self.routing.lock() {
+            let changed = r.media_muted != muted;
+            r.media_muted = muted;
+            changed
+        } else {
+            false
+        }
+    }
+
+    pub(super) fn is_media_muted(&self) -> bool {
+        self.routing.lock().map(|r| r.media_muted).unwrap_or(false)
     }
 
     pub(super) fn clear_nav_split_hold(&self) {
@@ -259,6 +276,9 @@ impl SharedRuntimeState {
                 mixer.set_nav_gain_db(r.nav_gain_db);
             }
             mixer.set_nav_split(r.nav_split.0, r.nav_split.1);
+            if r.media_muted {
+                mixer.set_media_muted(true);
+            }
         }
         if let Ok(mut g) = self.media.audio_mixer.lock() {
             *g = Some(mixer);

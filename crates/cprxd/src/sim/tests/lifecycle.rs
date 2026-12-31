@@ -130,6 +130,8 @@ fn send_live_lifecycle_commands(writer: &mut UnixStream, hid_sock: &std::path::P
         writer,
         r#"{"type":"set_nav_split","enabled":true,"hold":false}"#,
     );
+    send_cmd(writer, r#"{"type":"set_media_muted","muted":true}"#);
+    send_cmd(writer, r#"{"type":"set_media_muted","muted":false}"#);
     send_cmd(writer, r#"{"type":"dump_diag"}"#);
 
     let hid_tx = UnixDatagram::unbound().unwrap();

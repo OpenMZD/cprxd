@@ -17,14 +17,16 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-type RouteGuidanceLogSig = (
-    CarPlayRouteState,
-    CarPlayManeuverType,
-    Option<u16>,
-    Option<i16>,
-    Option<String>,
-    Option<String>,
-);
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct RouteGuidanceLogKey {
+    pub(super) raw_route_state: u8,
+    pub(super) mapped_route_state: Option<CarPlayRouteState>,
+    pub(super) maneuver: CarPlayManeuverType,
+    pub(super) maneuver_raw_code: Option<u16>,
+    pub(super) junction_exit_angle_deg: Option<i16>,
+    pub(super) road_name: Option<String>,
+    pub(super) current_road_name: Option<String>,
+}
 
 const ROUTE_GUIDANCE_INITIAL_RAW_FRAMES: u32 = 8;
 const ROUTE_GUIDANCE_LOG_MIN_INTERVAL: Duration = Duration::from_secs(2);
@@ -34,7 +36,7 @@ const MAX_TRACKED_UNHANDLED_IAP2_MSGS: usize = 64;
 pub(super) struct RouteGuidanceLogState {
     frames_seen: u32,
     last_logged_at: Option<Instant>,
-    last_sig: Option<RouteGuidanceLogSig>,
+    last_key: Option<RouteGuidanceLogKey>,
     unhandled_msg_ids: Vec<u16>,
 }
 
@@ -42,28 +44,35 @@ impl RouteGuidanceLogState {
     pub(super) fn reset(&mut self) {
         self.frames_seen = 0;
         self.last_logged_at = None;
-        self.last_sig = None;
+        self.last_key = None;
         self.unhandled_msg_ids.clear();
     }
 
     /// Returns `(should_log, include_raw_summary)`:
     /// - First 8 frames of each session ALWAYS log including `raw=[...]`.
-    /// - Subsequent frames log on state/maneuver/angle/road transition OR every `>= 2.0 s`.
+    /// - Every `raw_route_state` / `mapped_route_state` transition (and every unknown raw state)
+    ///   ALWAYS logs including `raw=[...]`, even hours into a drive.
+    /// - Subsequent identical-state frames log on maneuver/angle/road transition OR every `>= 2.0 s`.
     pub(super) fn on_route_guidance(
         &mut self,
         now: Instant,
-        sig: RouteGuidanceLogSig,
+        key: RouteGuidanceLogKey,
     ) -> (bool, bool) {
         self.frames_seen = self.frames_seen.saturating_add(1);
         let in_initial = self.frames_seen <= ROUTE_GUIDANCE_INITIAL_RAW_FRAMES;
-        let changed = self.last_sig.as_ref() != Some(&sig);
+        let state_changed = self.last_key.as_ref().is_none_or(|prev| {
+            prev.raw_route_state != key.raw_route_state
+                || prev.mapped_route_state != key.mapped_route_state
+        });
+        let unknown_state = key.mapped_route_state.is_none();
+        let changed = self.last_key.as_ref() != Some(&key);
         let periodic = self
             .last_logged_at
             .is_none_or(|t| now.saturating_duration_since(t) >= ROUTE_GUIDANCE_LOG_MIN_INTERVAL);
         if in_initial || changed || periodic {
             self.last_logged_at = Some(now);
-            self.last_sig = Some(sig);
-            (true, in_initial)
+            self.last_key = Some(key);
+            (true, in_initial || state_changed || unknown_state)
         } else {
             (false, false)
         }
@@ -230,27 +239,11 @@ impl SharedRuntimeState {
         }
     }
 
-    pub(super) fn should_log_route_guidance(
-        &self,
-        route_state: CarPlayRouteState,
-        maneuver: CarPlayManeuverType,
-        maneuver_raw_code: Option<u16>,
-        junction_exit_angle_deg: Option<i16>,
-        road_name: Option<&str>,
-        current_road_name: Option<&str>,
-    ) -> (bool, bool) {
-        let sig = (
-            route_state,
-            maneuver,
-            maneuver_raw_code,
-            junction_exit_angle_deg,
-            road_name.map(str::to_string),
-            current_road_name.map(str::to_string),
-        );
+    pub(super) fn should_log_route_guidance(&self, key: RouteGuidanceLogKey) -> (bool, bool) {
         self.telemetry
             .route_guidance_log
             .lock()
-            .map(|mut g| g.on_route_guidance(Instant::now(), sig))
+            .map(|mut g| g.on_route_guidance(Instant::now(), key))
             .unwrap_or((false, false))
     }
 

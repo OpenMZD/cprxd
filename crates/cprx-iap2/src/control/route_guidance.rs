@@ -41,9 +41,16 @@ pub struct RouteGuidanceManeuverEntry {
     pub exit_number: Option<u8>,
 }
 
+/// Highest known Apple iAP2 `0x5201 RouteGuidanceUpdate` `RouteGuidanceState` enum value
+/// (`0` NoRouteSet, `1` RouteSet, `2` Arrived, `3` Loading, `4` Locating, `5` Rerouting,
+/// `6` ProceedToRoute). Values `> MAX_KNOWN_IAP2_ROUTE_STATE` are surfaced as raw observations
+/// without poisoning active tracker state.
+pub const MAX_KNOWN_IAP2_ROUTE_STATE: u8 = 6;
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RouteGuidanceUpdateData {
     pub route_state: u8,
+    pub state_param_present: bool,
     pub maneuver_state: Option<u8>,
     pub current_road: Option<String>,
     pub destination: Option<String>,
@@ -110,6 +117,7 @@ impl RouteGuidanceTracker {
         self.active_maneuver_index = None;
         self.last_guidance.route_state = 0;
         self.last_guidance.maneuver_state = None;
+        self.last_guidance.current_road = None;
         self.last_guidance.destination = None;
         self.last_guidance.estimated_time_of_arrival = None;
         self.last_guidance.eta_seconds = None;
@@ -124,6 +132,15 @@ impl RouteGuidanceTracker {
         self.clear_active_maneuver_fields();
     }
 
+    fn apply_source_metadata(&mut self, msg: &CsmMessage) {
+        if let Some(src) = msg.find_str(0x0010) {
+            self.last_guidance.source_name = non_empty_str(src);
+        }
+        if let Some(sup) = msg.find_u16_flex(0x0011) {
+            self.last_guidance.source_supports_route_guidance = Some(sup != 0);
+        }
+    }
+
     fn apply_maneuver_entry(&mut self, entry: &RouteGuidanceManeuverEntry) {
         self.last_guidance.maneuver_type = entry.maneuver_type;
         self.last_guidance.road_name = entry.after_maneuver_road_name.clone();
@@ -136,77 +153,104 @@ impl RouteGuidanceTracker {
     }
 
     fn apply_active_maneuver_selection(&mut self, msg: &CsmMessage) {
-        if self.last_guidance.route_state == 0 || msg.find(0x000D).is_none() {
+        if self.last_guidance.route_state == 0 {
             return;
         }
-        let list = msg.find_all_u16_list(0x000D);
-        let prev_active = self.active_maneuver_index;
-        let new_active = list.first().copied();
-        self.active_maneuver_index = new_active;
-        self.last_guidance.active_maneuver_index = new_active;
-        if let Some(idx) = new_active {
-            if let Some(entry) = self.maneuver_cache.iter().find(|e| e.index == idx).cloned() {
-                self.apply_maneuver_entry(&entry);
-            } else if prev_active != Some(idx) {
+        if msg.find(0x000D).is_some() {
+            let list = msg.find_all_u16_list(0x000D);
+            let prev_active = self.active_maneuver_index;
+            let new_active = list.first().copied();
+            self.active_maneuver_index = new_active;
+            self.last_guidance.active_maneuver_index = new_active;
+            if let Some(idx) = new_active {
+                if let Some(entry) = self.maneuver_cache.iter().find(|e| e.index == idx).cloned() {
+                    self.apply_maneuver_entry(&entry);
+                } else if prev_active != Some(idx) {
+                    self.clear_active_maneuver_fields();
+                }
+            } else {
                 self.clear_active_maneuver_fields();
             }
-        } else {
-            self.clear_active_maneuver_fields();
+            return;
+        }
+        // If `0x5202` pre-cached maneuver index 0 while `route_state == 0` and the activating
+        // `0x5201` omits `0x000D`, promote cached index 0 once active guidance begins.
+        if self.active_maneuver_index.is_none()
+            && self.last_guidance.maneuver_type.is_none()
+            && let Some(entry) = self.maneuver_cache.iter().find(|e| e.index == 0).cloned()
+        {
+            self.apply_maneuver_entry(&entry);
         }
     }
 
     pub fn handle_update(&mut self, msg: &CsmMessage) -> Iap2Event {
         let raw_param_summary = msg.param_summary();
-        if let Some(st) = msg.find_u8(0x0001) {
+        let raw_state_param = msg.find_u8(0x0001);
+        self.apply_source_metadata(msg);
+
+        if let Some(st) = raw_state_param
+            && st > MAX_KNOWN_IAP2_ROUTE_STATE
+        {
+            // Surface unknown extended states verbatim for wire logging without overwriting
+            // `self.last_guidance.route_state` or poisoning subsequent delta updates.
+            let mut unknown_snapshot = self.last_guidance.clone();
+            unknown_snapshot.route_state = st;
+            unknown_snapshot.state_param_present = true;
+            unknown_snapshot.raw_msg_id = MSG_ROUTE_GUIDANCE_UPDATE;
+            unknown_snapshot.raw_param_summary = raw_param_summary;
+            return Iap2Event::RouteGuidance(Box::new(unknown_snapshot));
+        }
+
+        if let Some(st) = raw_state_param {
             if st == 0 {
                 self.clear_on_no_route();
             } else {
                 self.last_guidance.route_state = st;
             }
         }
-        if let Some(ms) = msg.find_u8(0x0002) {
-            self.last_guidance.maneuver_state = Some(ms);
-        }
-        if let Some(road) = msg.find_str(0x0003) {
-            self.last_guidance.current_road = non_empty_str(road);
-        }
-        if let Some(dest) = msg.find_str(0x0004) {
-            self.last_guidance.destination = non_empty_str(dest);
-        }
-        if let Some(eta_ts) = msg.find_u64_flex(0x0005) {
-            self.last_guidance.estimated_time_of_arrival = Some(eta_ts);
-        }
-        if let Some(eta_rem) = msg.find_u64_flex(0x0006) {
-            self.last_guidance.eta_seconds = Some(eta_rem.min(u64::from(u32::MAX)) as u32);
-        }
-        if let Some(dist_rem) = msg.find_u64_flex(0x0007) {
-            self.last_guidance.distance_remaining_m =
-                Some(dist_rem.min(u64::from(u32::MAX)) as u32);
-        }
-        if let Some(dist_rem_str) = msg.find_str(0x0008) {
-            self.last_guidance.distance_remaining_display = non_empty_str(dist_rem_str);
-        }
-        if let Some(dist_rem_units) = msg.find_u8(0x0009) {
-            self.last_guidance.distance_remaining_units = Some(dist_rem_units);
-        }
-        if let Some(dist_next) = msg.find_u64_flex(0x000A) {
-            self.last_guidance.distance_m = Some(dist_next.min(u64::from(u32::MAX)) as u32);
-        }
-        if let Some(dist_str) = msg.find_str(0x000B) {
-            self.last_guidance.distance_display = non_empty_str(dist_str);
-        }
-        if let Some(units) = msg.find_u8(0x000C) {
-            self.last_guidance.distance_units = Some(units);
-        }
-        self.apply_active_maneuver_selection(msg);
-        if let Some(cnt) = msg.find_u16_flex(0x000E) {
-            self.last_guidance.maneuver_count = Some(cnt);
-        }
-        if let Some(src) = msg.find_str(0x0010) {
-            self.last_guidance.source_name = non_empty_str(src);
-        }
-        if let Some(sup) = msg.find_u16_flex(0x0011) {
-            self.last_guidance.source_supports_route_guidance = Some(sup != 0);
+        self.last_guidance.state_param_present = raw_state_param.is_some();
+
+        // While `route_state == 0` (`NoRouteSet`), keep all route/maneuver fields cleared so
+        // co-resident params on a cancel frame (or idle metadata frames) never repopulate state.
+        if self.last_guidance.route_state != 0 {
+            if let Some(ms) = msg.find_u8(0x0002) {
+                self.last_guidance.maneuver_state = Some(ms);
+            }
+            if let Some(road) = msg.find_str(0x0003) {
+                self.last_guidance.current_road = non_empty_str(road);
+            }
+            if let Some(dest) = msg.find_str(0x0004) {
+                self.last_guidance.destination = non_empty_str(dest);
+            }
+            if let Some(eta_ts) = msg.find_u64_flex(0x0005) {
+                self.last_guidance.estimated_time_of_arrival = Some(eta_ts);
+            }
+            if let Some(eta_rem) = msg.find_u64_flex(0x0006) {
+                self.last_guidance.eta_seconds = Some(eta_rem.min(u64::from(u32::MAX)) as u32);
+            }
+            if let Some(dist_rem) = msg.find_u64_flex(0x0007) {
+                self.last_guidance.distance_remaining_m =
+                    Some(dist_rem.min(u64::from(u32::MAX)) as u32);
+            }
+            if let Some(dist_rem_str) = msg.find_str(0x0008) {
+                self.last_guidance.distance_remaining_display = non_empty_str(dist_rem_str);
+            }
+            if let Some(dist_rem_units) = msg.find_u8(0x0009) {
+                self.last_guidance.distance_remaining_units = Some(dist_rem_units);
+            }
+            if let Some(dist_next) = msg.find_u64_flex(0x000A) {
+                self.last_guidance.distance_m = Some(dist_next.min(u64::from(u32::MAX)) as u32);
+            }
+            if let Some(dist_str) = msg.find_str(0x000B) {
+                self.last_guidance.distance_display = non_empty_str(dist_str);
+            }
+            if let Some(units) = msg.find_u8(0x000C) {
+                self.last_guidance.distance_units = Some(units);
+            }
+            self.apply_active_maneuver_selection(msg);
+            if let Some(cnt) = msg.find_u16_flex(0x000E) {
+                self.last_guidance.maneuver_count = Some(cnt);
+            }
         }
         self.last_guidance.raw_msg_id = MSG_ROUTE_GUIDANCE_UPDATE;
         self.last_guidance.raw_param_summary = raw_param_summary;
@@ -266,9 +310,10 @@ impl RouteGuidanceTracker {
         let is_active = self.active_maneuver_index == Some(index)
             || (self.active_maneuver_index.is_none() && index == 0);
         let mtype = entry.maneuver_type;
-        if is_active {
+        if is_active && self.last_guidance.route_state != 0 {
             self.apply_maneuver_entry(&entry);
             self.upsert_maneuver_cache(entry);
+            self.last_guidance.state_param_present = false;
             self.last_guidance.raw_msg_id = MSG_ROUTE_GUIDANCE_MANEUVER;
             self.last_guidance.raw_param_summary = raw_param_summary;
             Iap2Event::RouteGuidance(Box::new(self.last_guidance.clone()))

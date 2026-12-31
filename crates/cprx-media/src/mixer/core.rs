@@ -301,7 +301,8 @@ impl MixerCore {
             MixerLane::Media => self.media.push_stereo(stereo_48k),
             MixerLane::AltPrompt => {
                 self.alt.push_stereo(stereo_48k);
-                self.alt_state.on_pushed(&self.alt, now_ms);
+                self.alt_state
+                    .on_pushed(&self.alt, stereo_48k.len() / 2, now_ms);
             }
             MixerLane::Voice => {
                 self.voice.push_stereo(stereo_48k);

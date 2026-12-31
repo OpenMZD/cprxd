@@ -344,10 +344,10 @@ fn assert_modes_and_audio_diag_lines(marker: &str) {
             && l.contains("rtp_ooo=0 rtp_lost=0 rtp_rtx_tx=0 rtp_rtx_ok=0 alt_underruns=0")
     }));
     for expected in [
-        "CARPLAY_AUDIO_DUCK: volume_db=-12.0 duration_ms=500 hw_split_bypass=false",
-        "CARPLAY_AUDIO_DUCK: volume_db=-14.0 duration_ms=500 hw_split_bypass=false",
-        "CARPLAY_AUDIO_DUCK: volume_db=-14.0 duration_ms=500 hw_split_bypass=true",
-        "CARPLAY_AUDIO_DUCK: volume_db=-144.0 duration_ms=200 hw_split_bypass=false",
+        "CARPLAY_AUDIO_DUCK: volume_db=-12.0 duration_ms=500 hw_split_bypass=false media_muted=false",
+        "CARPLAY_AUDIO_DUCK: volume_db=-14.0 duration_ms=500 hw_split_bypass=false media_muted=false",
+        "CARPLAY_AUDIO_DUCK: volume_db=-14.0 duration_ms=500 hw_split_bypass=true media_muted=false",
+        "CARPLAY_AUDIO_DUCK: volume_db=-144.0 duration_ms=200 hw_split_bypass=false media_muted=false",
         "AUDIO_RING_STATS: depth_ms=420 min_ms=215 max_ms=780 target_ms=600 drift_ppm=0 underruns=0 alt_underruns=0 trims=0 alt_max_ms=40",
     ] {
         assert!(
@@ -476,6 +476,54 @@ fn modes_transition_and_audio_diagnostics_log_loudly_without_spam() {
     let marker = format!("SETUP_AUDIO_FAILED: test_marker_{}", log::mono_us());
     cb.on_log_warn(&marker);
     assert_modes_and_audio_diag_lines(&marker);
+
+    stop.store(true, Ordering::SeqCst);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn set_media_muted_propagates_to_mixer_persists_across_session_end_and_logs() {
+    let (dir, st, stop) = make_test_state_with("media-mute-session", |_, cfg, _| {
+        cfg.iap2.wifi_iap2 = false;
+    });
+    // SetNavSplit and SetMediaMuted received BEFORE mixer spawn must propagate on set_audio_mixer().
+    st.handle_continuity_command(ContinuityCommand::SetNavSplit {
+        enabled: true,
+        hold: false,
+    });
+    st.handle_continuity_command(ContinuityCommand::SetMediaMuted { muted: true });
+    assert!(st.media.media_muted());
+    let mixer = AudioMixerHandle::spawn(true, NullSink, Arc::new(NullMixerCb), Arc::clone(&stop));
+    st.set_audio_mixer(mixer);
+    assert!(st.audio_mixer().unwrap().media_muted());
+
+    let cb = DaemonRtspCallbacks {
+        state: Arc::clone(&st),
+    };
+    cb.on_duck_audio(-14.0, 200.0);
+    cb.on_unduck_audio(0.0, 200.0);
+    cb.on_session_ended(1, "test_end");
+    assert!(
+        st.media.media_muted(),
+        "on_session_ended must preserve host-owned media_muted state"
+    );
+    assert!(st.audio_mixer().unwrap().media_muted());
+
+    st.handle_continuity_command(ContinuityCommand::SetMediaMuted { muted: false });
+    assert!(!st.media.media_muted());
+    assert!(!st.audio_mixer().unwrap().media_muted());
+
+    let diag = log::snapshot_diag(0, 0);
+    for expected in [
+        "SET_MEDIA_MUTED: muted=true",
+        "CARPLAY_AUDIO_DUCK: volume_db=-14.0 duration_ms=200 hw_split_bypass=true media_muted=true",
+        "SET_MEDIA_MUTED: muted=false",
+    ] {
+        assert!(
+            diag.lines.iter().any(|l| l.contains(expected)),
+            "missing `{expected}` in flight recorder"
+        );
+    }
 
     stop.store(true, Ordering::SeqCst);
     let _ = std::fs::remove_dir_all(&dir);

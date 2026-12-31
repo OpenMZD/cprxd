@@ -203,12 +203,12 @@ fn control_server_binds_symlink_safe_0660_sends_hello_and_roundtrips_commands() 
 }
 
 #[test]
-fn golden_ipc_v1_commands_fixture_parses_all_16_variants() {
+fn golden_ipc_v1_commands_fixture_parses_all_17_variants() {
     let fixture = include_str!(concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/../../fixtures/ipc_v1_commands.ndjson"
     ));
-    let mut seen = [false; 16];
+    let mut seen = [false; 17];
     let mut count = 0usize;
     for (idx, line) in fixture.lines().enumerate() {
         if line.trim().is_empty() {
@@ -237,14 +237,15 @@ fn golden_ipc_v1_commands_fixture_parses_all_16_variants() {
             ContinuityCommand::ConnectSession { .. } => 13,
             ContinuityCommand::SetNavSplit { .. } => 14,
             ContinuityCommand::SetAudioOutputReady { .. } => 15,
+            ContinuityCommand::SetMediaMuted { .. } => 16,
         };
         seen[slot] = true;
         count += 1;
     }
-    assert_eq!(count, 28);
+    assert_eq!(count, 30);
     assert!(
         seen.iter().all(|&b| b),
-        "every one of the 16 v1 command variants must be covered in golden fixture: {seen:?}"
+        "every one of the 17 v1 command variants must be covered in golden fixture: {seen:?}"
     );
 
     // Verify optional `hold` defaults cleanly to `false` for backward-compatible senders.

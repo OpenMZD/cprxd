@@ -94,7 +94,7 @@ fn verify_command_fixtures_in_doc(doc: &str, cmd_fixture: &str) -> BTreeSet<Stri
         collect_keys(&orig_val["cmd"], &mut cmd_keys);
         collect_keys(&rt_cmd_val, &mut cmd_keys);
     }
-    assert_eq!(cmd_types.len(), 16, "expected all 16 v1 command types");
+    assert_eq!(cmd_types.len(), 17, "expected all 17 v1 command types");
     for ct in &cmd_types {
         assert_doc_token(doc, ct, "command type");
     }
@@ -214,6 +214,7 @@ fn verify_exhaustive_commands_in_doc(doc: &str) {
             hold: true,
         },
         ContinuityCommand::SetAudioOutputReady { ready: false },
+        ContinuityCommand::SetMediaMuted { muted: true },
         ContinuityCommand::DisconnectSession {
             clear_bt_last: true,
             bt_mac: Some("02:00:00:00:00:01".into()),
@@ -242,6 +243,7 @@ fn verify_exhaustive_commands_in_doc(doc: &str) {
             | ContinuityCommand::SetNavGain { .. }
             | ContinuityCommand::SetNavSplit { .. }
             | ContinuityCommand::SetAudioOutputReady { .. }
+            | ContinuityCommand::SetMediaMuted { .. }
             | ContinuityCommand::DisconnectSession { .. }
             | ContinuityCommand::ConnectSession { .. }
             | ContinuityCommand::SetPairingMode { .. }

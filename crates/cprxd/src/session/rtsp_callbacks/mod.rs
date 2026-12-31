@@ -401,9 +401,10 @@ impl RtspCallbacks for DaemonRtspCallbacks {
             .audio_mixer()
             .map(|m| m.on_duck_audio(volume_db, duration_ms))
             .unwrap_or(false);
+        let media_muted = self.state.media.media_muted();
         cprx_life!(
             "CARPLAY_AUDIO_DUCK",
-            "volume_db={volume_db:.1} duration_ms={duration_ms:.0} hw_split_bypass={hw_split_bypass}"
+            "volume_db={volume_db:.1} duration_ms={duration_ms:.0} hw_split_bypass={hw_split_bypass} media_muted={media_muted}"
         );
     }
 

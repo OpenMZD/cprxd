@@ -463,6 +463,13 @@ pub(super) fn handle_continuity_command(state: &Arc<SharedRuntimeState>, cmd: Co
             cprx_life!("SET_NAV_SPLIT", "enabled={enabled} hold={hold}");
         }
         ContinuityCommand::SetAudioOutputReady { ready } => state.set_audio_output_ready(ready),
+        ContinuityCommand::SetMediaMuted { muted } => {
+            state.media.set_media_muted(muted);
+            if let Some(m) = state.audio_mixer() {
+                m.set_media_muted(muted);
+            }
+            cprx_life!("SET_MEDIA_MUTED", "muted={muted}");
+        }
         ContinuityCommand::DisconnectSession {
             clear_bt_last,
             bt_mac,

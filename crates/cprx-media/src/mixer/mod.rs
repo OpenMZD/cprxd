@@ -13,7 +13,7 @@ mod worker;
 mod tests;
 
 pub use core::MixerCore;
-pub use duck_split::{DuckActivity, PreSplitPhase};
+pub use duck_split::{DuckActivity, MediaMutePhase, PreSplitPhase};
 pub use engine::{AudioMixerHandle, MixerCallbacks};
 pub use ring::MediaDeclickFade;
 
@@ -78,6 +78,13 @@ pub const NAV_PRE_SPLIT_ALPHA_THRESHOLD: f32 = 0.99;
 /// Safety ceiling (`<= 30 ms`) for completing pre-split before emitting `AltAudioState(true)` if
 /// Media stops draining mid-ramp.
 pub const NAV_PRE_SPLIT_TIMEOUT_MS: u64 = 30;
+/// Cap (`60 ms @ 48 kHz`, matching a nominal 6-period ALSA playback DMA ring) on the pre-split
+/// DMA FIFO drain wait after `split_alpha >= 0.99` so oversized fallback rings never stall
+/// `AltAudioState(true)`.
+pub const MAX_PRE_SPLIT_DMA_DRAIN_FRAMES: usize = 2_880;
+/// Total safety ceiling (`<= 100 ms`) across pre-split ramp plus ALSA DMA drain before emitting
+/// `AltAudioState(true)` if mixing stalls.
+pub const NAV_PRE_SPLIT_DMA_TIMEOUT_MS: u64 = 100;
 pub const NAV_SILENCE_HOLD_MS: u64 = 180;
 pub const NON_SILENT_PEAK_THRESHOLD: i16 = 64;
 /// Click-free linear fade-out ramp (`2 ms` = `96` frames @ 48 kHz) applied when a freshly

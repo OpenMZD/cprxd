@@ -93,6 +93,12 @@ pub(super) struct MixerWorker<S: StereoPlaybackSink> {
 impl<S: StereoPlaybackSink> MixerWorker<S> {
     pub(super) fn new(shared: Arc<MixerShared>, stop: Arc<AtomicBool>, sink: S) -> Self {
         let was_open = sink.is_open();
+        if was_open
+            && let Some(info) = sink.stream_info()
+            && let Ok(mut c) = shared.core.lock()
+        {
+            c.set_alsa_dma_buffer_frames(info.buffer_frames);
+        }
         Self {
             shared,
             stop,
@@ -112,12 +118,27 @@ impl<S: StereoPlaybackSink> MixerWorker<S> {
         self.dma_filled_frames = 0;
     }
 
+    fn notify_core_dma_cleared(&self, closed: bool) {
+        let edges = self
+            .shared
+            .core
+            .lock()
+            .ok()
+            .map(|mut c| c.on_alsa_dma_cleared(closed, mono_ms()));
+        if let Some(edges) = edges {
+            dispatch_edges(&*self.shared.cb, edges);
+        }
+    }
+
     fn check_alsa_opened(&mut self) {
         let is_open_now = self.sink.is_open();
         if !self.was_open
             && is_open_now
             && let Some(info) = self.sink.stream_info()
         {
+            if let Ok(mut c) = self.shared.core.lock() {
+                c.set_alsa_dma_buffer_frames(info.buffer_frames);
+            }
             self.shared.cb.on_alsa_opened(info);
         }
         self.was_open = is_open_now;
@@ -134,6 +155,7 @@ impl<S: StereoPlaybackSink> MixerWorker<S> {
         let _ = self.drain_xruns();
         self.was_open = false;
         self.reset_dma_fill();
+        self.notify_core_dma_cleared(true);
         self.backoff_on_write_error();
     }
 
@@ -199,6 +221,7 @@ impl<S: StereoPlaybackSink> MixerWorker<S> {
             // single period, so reflect the actual post-recovery fill level (`written` frames).
             self.dma_primed = false;
             self.dma_filled_frames = written;
+            self.notify_core_dma_cleared(false);
         } else {
             self.dma_filled_frames = self.dma_filled_frames.saturating_add(written);
         }
@@ -266,6 +289,7 @@ impl<S: StereoPlaybackSink> MixerWorker<S> {
             self.was_open = false;
             self.open_err_logged = false;
             self.reset_dma_fill();
+            self.notify_core_dma_cleared(true);
             return true;
         }
         let _ = self.write_frames_checked(period_buf, !had_audio);
@@ -292,6 +316,7 @@ impl<S: StereoPlaybackSink> MixerWorker<S> {
                     if can_drop {
                         self.sink.drop_and_prepare();
                         self.reset_dma_fill();
+                        self.notify_core_dma_cleared(false);
                     }
                 }
 
@@ -304,6 +329,7 @@ impl<S: StereoPlaybackSink> MixerWorker<S> {
                     drop(c);
                     self.sink.drop_and_prepare();
                     self.reset_dma_fill();
+                    self.notify_core_dma_cleared(false);
                     continue;
                 }
                 let mut skip_write = false;

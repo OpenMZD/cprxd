@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Pure deterministic 48 kHz stereo audio mixer core (`MixerCore`).
 
-use super::duck_split::{DuckController, NavSplitController};
+use super::duck_split::{DuckController, MediaMutePhase, NavSplitController};
 use super::lanes::{AltPromptState, MediaTrackState, build_ring_stats_snapshot};
 use super::ring::LaneRing;
 use super::{
@@ -24,6 +24,7 @@ pub struct MixerCore {
     alt_state: AltPromptState,
     open_voice_streams: u32,
     pub(super) nav_gain_linear: f32,
+    media_mute: MediaMutePhase,
     duck: DuckController,
     nav_split: NavSplitController,
     modes_siri_or_call: bool,
@@ -43,6 +44,7 @@ impl MixerCore {
             alt_state: AltPromptState::new(),
             open_voice_streams: 0,
             nav_gain_linear: 1.0,
+            media_mute: MediaMutePhase::Unmuted,
             duck: DuckController::new(),
             nav_split: NavSplitController::new(bose_nav_split),
             modes_siri_or_call: false,
@@ -58,9 +60,12 @@ impl MixerCore {
     }
 
     fn on_preemption_engaged(&mut self, now_ms: u64) {
-        let fade_start = self
-            .nav_split
-            .split_media_sample(self.media_state.last_sample());
+        let fade_start = if self.media_mute.is_settled_silent() {
+            (0, 0)
+        } else {
+            self.nav_split
+                .split_media_sample(self.media_state.last_sample())
+        };
         let had_recent_media = self
             .media_state
             .had_recent_output(now_ms, MEDIA_ALSA_DMA_WINDOW_MS);
@@ -104,6 +109,40 @@ impl MixerCore {
     #[cfg(test)]
     pub(super) fn pre_split_phase(&self) -> PreSplitPhase {
         self.nav_split.pre_split_phase()
+    }
+
+    #[cfg(test)]
+    pub(super) fn media_mute_phase(&self) -> MediaMutePhase {
+        self.media_mute
+    }
+
+    #[cfg(test)]
+    pub(super) fn dirty_ch0_frames(&self) -> usize {
+        self.nav_split.dirty_ch0_frames()
+    }
+
+    pub fn set_media_muted(&mut self, muted: bool, now_ms: u64) -> MixerEdgeEvents {
+        let media_draining = self.media_state.has_draining_or_fade(&self.media);
+        self.media_mute.set_muted(muted, media_draining);
+        self.recompute_edges(now_ms)
+    }
+
+    pub fn media_muted(&self) -> bool {
+        self.media_mute.is_muted()
+    }
+
+    /// Records the active ALSA playback DMA FIFO size (`buffer_frames`) so external-amp pre-split
+    /// can drain pre-split Ch 0 Left `Media` frames out of hardware DMA before raising
+    /// `AltAudioState(true)`.
+    pub fn set_alsa_dma_buffer_frames(&mut self, buffer_frames: usize) {
+        self.nav_split.set_alsa_dma_buffer_frames(buffer_frames);
+    }
+
+    /// Clears tracked dirty Ch 0 Left DMA frames whenever ALSA closes, drops/prepares, or
+    /// recovers from an idle XRUN; when `closed` is true, also resets the active DMA buffer size.
+    pub fn on_alsa_dma_cleared(&mut self, closed: bool, now_ms: u64) -> MixerEdgeEvents {
+        self.nav_split.clear_alsa_dma_dirty(closed);
+        self.recompute_edges(now_ms)
     }
 
     #[cfg(test)]
@@ -279,6 +318,7 @@ impl MixerCore {
         self.modes_siri_or_call = false;
         self.preempt_drop_pending = false;
         self.duck.reset_session();
+        self.media_mute.sync_idle(false);
         self.nav_split.reset_session();
         self.last_audio_ms = None;
         self.recompute_edges(now_ms)
@@ -452,8 +492,10 @@ impl MixerCore {
 
         let (siri_or_call, effective_alt_raw, want_split) = self.compute_split_state(now_ms);
         let media_draining = self.media_state.has_draining_or_fade(&self.media);
+        self.media_mute.sync_idle(media_draining);
+        let media_audible_draining = media_draining && !self.media_mute.is_settled_silent();
         self.nav_split
-            .sync_idle_alpha(want_split, media_draining, self.alt.is_empty());
+            .sync_idle_alpha(want_split, media_audible_draining, self.alt.is_empty());
 
         let next_alt =
             self.nav_split
@@ -486,13 +528,20 @@ impl MixerCore {
             self.nav_split
                 .is_hw_split_bypass_active(siri_or_call, want_split, &self.duck);
         let effective_duck_target = self.duck.prepare_period(hw_split_bypass);
+        let hold_alt_pop = self.nav_split.is_ramping();
+        let mut wrote_media_on_ch0 = false;
 
         for i in 0..frames {
             let duck_gain = self.duck.advance_frame(effective_duck_target);
+            let mute_gain = self.media_mute.advance_frame();
             let (ml_raw, mr_raw) =
                 self.media_state
                     .pop_frame(&mut self.media, media_ratio, now_ms, &mut had_audio);
-            let a = self.alt.pop_frame();
+            let a = if hold_alt_pop {
+                None
+            } else {
+                self.alt.pop_frame()
+            };
             let v = self.voice.pop_frame();
             if a.is_some() || v.is_some() {
                 had_audio = true;
@@ -502,7 +551,14 @@ impl MixerCore {
 
             self.nav_split.advance_frame(want_split);
 
-            let media = (f32::from(ml_raw) * duck_gain, f32::from(mr_raw) * duck_gain);
+            let media_gain = duck_gain * mute_gain;
+            let media = (
+                f32::from(ml_raw) * media_gain,
+                f32::from(mr_raw) * media_gain,
+            );
+            if self.nav_split.ch0_media_amplitude(siri_or_call, media.0) >= 0.5 {
+                wrote_media_on_ch0 = true;
+            }
             let nav = (
                 f32::from(al_raw) * self.nav_gain_linear,
                 f32::from(ar_raw) * self.nav_gain_linear,
@@ -513,6 +569,9 @@ impl MixerCore {
             out_lr[i * 2] = out_l.round().clamp(-32768.0, 32767.0) as i16;
             out_lr[i * 2 + 1] = out_r.round().clamp(-32768.0, 32767.0) as i16;
         }
+
+        self.nav_split
+            .note_period_ch0_media(wrote_media_on_ch0, frames);
 
         self.media_state
             .note_post_period(&self.media, media_was_primed);

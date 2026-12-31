@@ -3,8 +3,9 @@
 //! (`PreSplitPhase`, `NavSplitController`) state machines.
 
 use super::{
-    DUCK_WATCHDOG_MS, HARDWARE_SPLIT_MUTE_DUCK_THRESHOLD, MIXER_RATE_HZ,
-    NAV_PRE_SPLIT_ALPHA_THRESHOLD, NAV_PRE_SPLIT_TIMEOUT_MS, NAV_SPLIT_RAMP_FRAMES,
+    DUCK_WATCHDOG_MS, HARDWARE_SPLIT_MUTE_DUCK_THRESHOLD, MAX_PRE_SPLIT_DMA_DRAIN_FRAMES,
+    MIXER_RATE_HZ, NAV_PRE_SPLIT_ALPHA_THRESHOLD, NAV_PRE_SPLIT_DMA_TIMEOUT_MS,
+    NAV_PRE_SPLIT_TIMEOUT_MS, NAV_SPLIT_RAMP_FRAMES,
 };
 
 /// Typed AirPlay media-ducking activity state, coupling the active flag with its watchdog
@@ -153,14 +154,143 @@ impl DuckController {
     }
 }
 
-/// Typed pre-split ramp coordination phase while clearing Ch 0 Left of draining Media audio
-/// before emitting `AltAudioState(true)`.
+const MEDIA_MUTE_RAMP_FRAMES: u16 = NAV_SPLIT_RAMP_FRAMES as u16;
+
+/// Typed smooth 20 ms (`NAV_SPLIT_RAMP_FRAMES`) host-driven `Media` lane mute state machine.
+/// Scales only the `Media` lane (`1.0 -> 0.0` on mute, `0.0 -> 1.0` on unmute) using an exact
+/// integer frame counter (`0..=960`) with zero floating-point drift, leaving `AltPrompt` and
+/// `Voice` untouched.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum MediaMutePhase {
+    #[default]
+    Unmuted,
+    Muting {
+        step: u16,
+    },
+    Muted,
+    Unmuting {
+        step: u16,
+    },
+}
+
+impl MediaMutePhase {
+    #[inline]
+    pub fn is_muted(&self) -> bool {
+        matches!(self, Self::Muting { .. } | Self::Muted)
+    }
+
+    #[inline]
+    pub fn is_settled_silent(&self) -> bool {
+        matches!(self, Self::Muted)
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub fn gain(&self) -> f32 {
+        match *self {
+            Self::Unmuted => 1.0,
+            Self::Muted => 0.0,
+            Self::Muting { step } | Self::Unmuting { step } => {
+                f32::from(step) / f32::from(MEDIA_MUTE_RAMP_FRAMES)
+            }
+        }
+    }
+
+    pub(super) fn set_muted(&mut self, muted: bool, media_draining: bool) {
+        if muted {
+            match *self {
+                Self::Muting { .. } | Self::Muted => {}
+                Self::Unmuted => {
+                    *self = if media_draining {
+                        Self::Muting {
+                            step: MEDIA_MUTE_RAMP_FRAMES,
+                        }
+                    } else {
+                        Self::Muted
+                    };
+                }
+                Self::Unmuting { step } => {
+                    *self = if media_draining {
+                        Self::Muting { step }
+                    } else {
+                        Self::Muted
+                    };
+                }
+            }
+        } else {
+            match *self {
+                Self::Unmuting { .. } | Self::Unmuted => {}
+                Self::Muted => {
+                    *self = if media_draining {
+                        Self::Unmuting { step: 0 }
+                    } else {
+                        Self::Unmuted
+                    };
+                }
+                Self::Muting { step } => {
+                    *self = if media_draining {
+                        Self::Unmuting { step }
+                    } else {
+                        Self::Unmuted
+                    };
+                }
+            }
+        }
+    }
+
+    /// Settles an in-progress mute/unmute ramp immediately when `Media` is no longer draining so
+    /// resuming playback later never plays a stale 20 ms pre-mute burst.
+    pub(super) fn sync_idle(&mut self, media_draining: bool) {
+        if !media_draining {
+            match *self {
+                Self::Muting { .. } => *self = Self::Muted,
+                Self::Unmuting { .. } => *self = Self::Unmuted,
+                Self::Unmuted | Self::Muted => {}
+            }
+        }
+    }
+
+    #[inline]
+    pub(super) fn advance_frame(&mut self) -> f32 {
+        match *self {
+            Self::Unmuted => 1.0,
+            Self::Muted => 0.0,
+            Self::Muting { step } => {
+                let next = step.saturating_sub(1);
+                if next == 0 {
+                    *self = Self::Muted;
+                    0.0
+                } else {
+                    *self = Self::Muting { step: next };
+                    f32::from(next) / f32::from(MEDIA_MUTE_RAMP_FRAMES)
+                }
+            }
+            Self::Unmuting { step } => {
+                let next = step.saturating_add(1);
+                if next >= MEDIA_MUTE_RAMP_FRAMES {
+                    *self = Self::Unmuted;
+                    1.0
+                } else {
+                    *self = Self::Unmuting { step: next };
+                    f32::from(next) / f32::from(MEDIA_MUTE_RAMP_FRAMES)
+                }
+            }
+        }
+    }
+}
+
+/// Typed pre-split ramp and ALSA DMA drain coordination phase while clearing Ch 0 Left of
+/// unsplit audible `Media` audio before emitting `AltAudioState(true)`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum PreSplitPhase {
     #[default]
     Idle,
     Ramping {
         started_ms: u64,
+    },
+    DrainingDma {
+        started_ms: u64,
+        remaining_frames: usize,
     },
 }
 
@@ -171,6 +301,8 @@ pub(super) struct NavSplitController {
     pre_split: PreSplitPhase,
     alpha: f32,
     active: bool,
+    alsa_dma_buffer_frames: usize,
+    dirty_ch0_frames: usize,
 }
 
 impl NavSplitController {
@@ -181,7 +313,39 @@ impl NavSplitController {
             pre_split: PreSplitPhase::Idle,
             alpha: 0.0,
             active: false,
+            alsa_dma_buffer_frames: 0,
+            dirty_ch0_frames: 0,
         }
+    }
+
+    pub(super) fn set_alsa_dma_buffer_frames(&mut self, buffer_frames: usize) {
+        self.alsa_dma_buffer_frames = buffer_frames;
+        let cap = buffer_frames.min(MAX_PRE_SPLIT_DMA_DRAIN_FRAMES);
+        self.dirty_ch0_frames = self.dirty_ch0_frames.min(cap);
+    }
+
+    pub(super) fn clear_alsa_dma_dirty(&mut self, closed: bool) {
+        self.dirty_ch0_frames = 0;
+        if closed {
+            self.alsa_dma_buffer_frames = 0;
+        }
+    }
+
+    pub(super) fn note_period_ch0_media(&mut self, wrote_media_on_ch0: bool, frames: usize) {
+        let dma_cap = self
+            .alsa_dma_buffer_frames
+            .min(MAX_PRE_SPLIT_DMA_DRAIN_FRAMES);
+        if wrote_media_on_ch0 {
+            self.dirty_ch0_frames = dma_cap;
+        } else {
+            self.dirty_ch0_frames = self.dirty_ch0_frames.saturating_sub(frames);
+        }
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(super) fn dirty_ch0_frames(&self) -> usize {
+        self.dirty_ch0_frames
     }
 
     pub(super) fn set_config(&mut self, enabled: bool, hold: bool) {
@@ -228,12 +392,29 @@ impl NavSplitController {
         self.enabled && !siri_or_call && (want_split || self.alpha > 0.0) && duck.is_polite_duck()
     }
 
+    #[inline]
+    pub(super) fn is_ramping(&self) -> bool {
+        matches!(self.pre_split, PreSplitPhase::Ramping { .. })
+    }
+
+    #[inline]
+    pub(super) fn ch0_media_amplitude(&self, siri_or_call: bool, media_l: f32) -> f32 {
+        if (self.enabled || self.alpha > 0.0) && !siri_or_call {
+            (media_l * (1.0 - self.alpha)).abs()
+        } else {
+            media_l.abs()
+        }
+    }
+
     pub(super) fn pre_split_deadline_ms(&self) -> Option<u64> {
         match self.pre_split {
+            PreSplitPhase::Idle => None,
             PreSplitPhase::Ramping { started_ms } => {
                 Some(started_ms.saturating_add(NAV_PRE_SPLIT_TIMEOUT_MS))
             }
-            PreSplitPhase::Idle => None,
+            PreSplitPhase::DrainingDma { started_ms, .. } => {
+                Some(started_ms.saturating_add(NAV_PRE_SPLIT_DMA_TIMEOUT_MS))
+            }
         }
     }
 
@@ -252,8 +433,9 @@ impl NavSplitController {
         }
     }
 
-    /// Gates `AltAudioState(true)` until `split_alpha >= 0.99` (or the 30 ms safety ceiling) when
-    /// Media is actively draining under hardware L/R split.
+    /// Gates `AltAudioState(true)` until `split_alpha >= 0.99` (or the 30 ms ramp ceiling) AND
+    /// any previously written unsplit audible `Media` on Ch 0 Left has drained past the ALSA DMA
+    /// FIFO (`dirty_ch0_frames == 0`, bounded by the 100 ms total safety ceiling).
     pub(super) fn resolve_effective_alt(
         &mut self,
         effective_alt_raw: bool,
@@ -262,28 +444,39 @@ impl NavSplitController {
     ) -> bool {
         if !effective_alt_raw {
             self.pre_split = PreSplitPhase::Idle;
-            false
-        } else if !self.enabled
-            || current_effective_alt
-            || self.alpha >= NAV_PRE_SPLIT_ALPHA_THRESHOLD
+            return false;
+        }
+        if !self.enabled || current_effective_alt {
+            self.pre_split = PreSplitPhase::Idle;
+            return true;
+        }
+
+        let started_ms = match self.pre_split {
+            PreSplitPhase::Ramping { started_ms }
+            | PreSplitPhase::DrainingDma { started_ms, .. } => started_ms,
+            PreSplitPhase::Idle => now_ms,
+        };
+
+        if self.alpha < NAV_PRE_SPLIT_ALPHA_THRESHOLD {
+            if now_ms.saturating_sub(started_ms) >= NAV_PRE_SPLIT_TIMEOUT_MS {
+                self.alpha = 1.0;
+            } else {
+                self.pre_split = PreSplitPhase::Ramping { started_ms };
+                return false;
+            }
+        }
+
+        if self.dirty_ch0_frames == 0
+            || now_ms.saturating_sub(started_ms) >= NAV_PRE_SPLIT_DMA_TIMEOUT_MS
         {
             self.pre_split = PreSplitPhase::Idle;
             true
         } else {
-            let started = match self.pre_split {
-                PreSplitPhase::Ramping { started_ms } => started_ms,
-                PreSplitPhase::Idle => {
-                    self.pre_split = PreSplitPhase::Ramping { started_ms: now_ms };
-                    now_ms
-                }
+            self.pre_split = PreSplitPhase::DrainingDma {
+                started_ms,
+                remaining_frames: self.dirty_ch0_frames,
             };
-            if now_ms.saturating_sub(started) >= NAV_PRE_SPLIT_TIMEOUT_MS {
-                self.alpha = 1.0;
-                self.pre_split = PreSplitPhase::Idle;
-                true
-            } else {
-                false
-            }
+            false
         }
     }
 

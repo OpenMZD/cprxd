@@ -194,6 +194,23 @@ impl AudioMixerHandle {
         }
     }
 
+    pub fn set_media_muted(&self, muted: bool) {
+        if let Ok(mut c) = self.shared.core.lock() {
+            let edges = c.set_media_muted(muted, mono_ms());
+            self.shared.wake.notify_one();
+            drop(c);
+            dispatch_edges(&*self.shared.cb, edges);
+        }
+    }
+
+    pub fn media_muted(&self) -> bool {
+        self.shared
+            .core
+            .lock()
+            .map(|c| c.media_muted())
+            .unwrap_or(false)
+    }
+
     pub fn set_nav_split(&self, enabled: bool, hold: bool) {
         if let Ok(mut c) = self.shared.core.lock() {
             let edges = c.set_nav_split(enabled, hold, mono_ms());

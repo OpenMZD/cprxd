@@ -82,10 +82,16 @@ pub enum ContinuityCommand {
         hold: bool,
     },
     /// Informs `cprxd` whether vehicle speakers / audio output are currently powered and ready
-    /// (`ready = true` by default for backward compatibility; `ready = false` defers CarPlay
+    /// (`ready = true` by default; `ready = false` withholds MainAudio and defers CarPlay
     /// handoff while an active Bluetooth phone call is detected via iAP2 `0x4154`/`0x4155`).
     SetAudioOutputReady {
         ready: bool,
+    },
+    /// Informs `cprxd` whether host entertainment/media output is currently muted (`muted = true`
+    /// applies a smooth 20 ms software mute ramp on the `Media` lane while keeping `AltPrompt`
+    /// and `Voice` untouched).
+    SetMediaMuted {
+        muted: bool,
     },
     DisconnectSession {
         #[serde(default)]
@@ -378,6 +384,7 @@ fn validate_command(cmd: &ContinuityCommand) -> io::Result<()> {
         | ContinuityCommand::SendHid { .. }
         | ContinuityCommand::SetNavSplit { .. }
         | ContinuityCommand::SetAudioOutputReady { .. }
+        | ContinuityCommand::SetMediaMuted { .. }
         | ContinuityCommand::SetPairingMode { .. }
         | ContinuityCommand::ClearPairings
         | ContinuityCommand::DumpDiag => Ok(()),

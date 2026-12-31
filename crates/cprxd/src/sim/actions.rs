@@ -52,6 +52,9 @@ impl SimState {
             ContinuityCommand::SetOemIcons { .. }
             | ContinuityCommand::SetNavGain { .. }
             | ContinuityCommand::SetNavSplit { .. } => {}
+            ContinuityCommand::SetMediaMuted { muted } => {
+                cprx_life!("SET_MEDIA_MUTED", "sim=true muted={muted}");
+            }
             ContinuityCommand::SetAudioOutputReady { ready } => {
                 let changed = self.audio_output_ready != ready;
                 self.audio_output_ready = ready;

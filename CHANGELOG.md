@@ -2,6 +2,20 @@
 
 All notable changes to `cprxd` are documented in this file.
 
+## [0.4.9] - 2026-12-31
+
+### Added
+- **Monotonic `session_id` on `ContinuityEvent::SessionState` & provenance-typed peer identity (`cprxd`, `cprx-rtsp`, `docs/IPC_V1.md`):** Require monotonic `session_id: u64` (`0` for idle pre-session attach replay, monotonic `>= 1` per live/ended session) and tighten `controller_id <-> bt_mac` provenance and multi-phone switching.
+- **Lockstep entertainment mute sync (`ContinuityCommand::SetMediaMuted { muted: bool }`, `#14`, PR #17):** Smooth 20 ms software mute ramp strictly on the `Media` lane while keeping `AltPrompt`/`Voice` untouched, plus concise `SET_MEDIA_MUTED` and `CARPLAY_AUDIO_DUCK` / `CARPLAY_AUDIO_UNDUCK` lifecycle logging.
+- **Reverse `POST /command` reply decoding (`cprx-rtsp`, `#15`, PR #18):** Decode and log HTTP status, CSeq match, and bplist `status`/`params` on reverse Event TCP commands (`REVERSE_CMD_REPLY` / `REVERSE_CMD_ERR`) instead of silently discarding replies.
+- **Pure-Rust `xtask` build & layer packaging (`crates/xtask`, PR #10):** Replaced all shell scripts with lean compiler-checked Rust `cargo xtask build-armhf` and `thiserror` error types (PR #11).
+
+### Fixed
+- **`MainAudio` stuck on Accessory after `audio_output_ready: false -> true` & Reverse Camera `screen=borrow:acc` HTTP 400 (`cprx-rtsp`, `#15`, PR #18):** Fixed per-`transferType` `changeModes` encoding (`unborrowConstraint` on `Borrow`, bare `Untake`/`Unborrow`), switched unready `MainAudio` holding to refcount-safe `Borrow`/`Unborrow` (tracking `borrow_depth` from atomic `GET /info` snapshots and restoring clamped host `Take` constraints on ready), and verified 5/5 on live hardware.
+- **Pre-Nav ~60-100 ms music bleed (`cprx-media`, `cprxd`, `#14`, PR #17):** Added unified `DmaTailTracker` inside `NavSplitController` gating rising `AltAudioState(true)` behind pre-split ramp and ALSA DMA drain while keeping short 20-60 ms `AltPrompt` chimes intact, and unified audio control/mixer locking under `Mutex<AudioControlState>`.
+- **Cold-ALSA `AltPrompt` underruns (`cprx-media`, `#8`, PR #12):** Pre-prime cold ALSA DMA ring with silence before starting `AltPrompt` playback.
+- **iAP2 route guidance unknown-state & empty-clear guards (`cprx-iap2`, PR #13):** Guard unknown `raw_state >= 7` transitions without emitting spurious `NotSet`, preserve explicit empty `0x000D` clears, and log transition wire telemetry (`ROUTE_GUIDANCE_RX`).
+
 ## [0.4.8] - 2026-12-30
 
 ### Added

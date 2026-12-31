@@ -89,8 +89,14 @@ pub fn package(bin: &Path, out: &Path, extras: &[ExtraSpec], skip_abi: bool) -> 
     for (dest, mode, src) in files {
         for anc in Path::new(dest).ancestors().skip(1) {
             if let Some(dir) = anc.to_str().filter(|s| !s.is_empty()) {
+                if entries.get(dir).is_some_and(|(_, data)| data.is_some()) {
+                    bail!("path collision: '{dir}' is both a file and a parent directory");
+                }
                 entries.entry(dir.to_string()).or_insert((0o755, None));
             }
+        }
+        if entries.contains_key(dest) {
+            bail!("path collision: '{dest}' collides with an existing file or directory");
         }
         entries.insert(dest.to_string(), (mode, Some(fs::read(src)?)));
     }
@@ -158,6 +164,22 @@ mod tests {
             package(&bin, &b, &specs, true)?
         );
         assert_eq!(fs::read(&a)?, fs::read(&b)?);
+
+        // File/directory collisions must fail closed in every insertion order.
+        let s = extra.display();
+        for colliding in [
+            vec![format!("usr/bin:0644={s}")],
+            vec![format!("usr/bin/cprxd/sub:0644={s}")],
+            vec![format!("etc/foo:0644={s}"), format!("etc/foo/bar:0644={s}")],
+            vec![format!("etc/foo/bar:0644={s}"), format!("etc/foo:0644={s}")],
+        ] {
+            let ex = parse_extras(&colliding)?;
+            assert!(
+                package(&bin, &dir.join("bad.tar.zst"), &ex, true).is_err(),
+                "expected collision failure for {colliding:?}"
+            );
+        }
+
         fs::remove_dir_all(&dir)?;
         Ok(())
     }

@@ -16,7 +16,11 @@ const FEATURES: &str = "bluez-dbus,arm-neon";
 #[derive(Args)]
 pub struct CacheArgs {
     /// Pass --offline to Cargo inside the build container.
-    #[arg(long, env = "CPRXD_OFFLINE")]
+    #[arg(
+        long,
+        env = "CPRXD_OFFLINE",
+        value_parser = clap::builder::BoolishValueParser::new()
+    )]
     pub offline: bool,
     /// Optional host directory holding registry/, git/, and target/ caches.
     #[arg(long)]
@@ -260,6 +264,7 @@ fn build_pass(
     let flags = format!(
         "-C target-cpu=cortex-a9 -C force-unwind-tables=no \
          --remap-path-prefix={src_dir}=/cprxd \
+         --remap-path-prefix={tgt_dir}=/target \
          --remap-path-prefix=/usr/local/cargo=/cargo \
          --remap-path-prefix=/usr/local/rustup=/rustup"
     );
@@ -303,4 +308,39 @@ fn build_pass(
     #[cfg(unix)]
     fs::set_permissions(out_bin, fs::Permissions::from_mode(0o755))?;
     abi::verify_armhf_abi(out_bin)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::{CommandFactory, Parser};
+
+    #[derive(Parser)]
+    struct TestCli {
+        #[command(flatten)]
+        args: BuildArmhfArgs,
+    }
+
+    #[test]
+    fn offline_flag_and_boolish_env_values_parse_cleanly() -> Result<()> {
+        let cli_flag = TestCli::try_parse_from(["test", "--offline"])?;
+        assert!(cli_flag.args.cache.offline);
+        let cli_default = TestCli::try_parse_from(["test"])?;
+        assert!(!cli_default.args.cache.offline);
+
+        // Exercise the exact value_parser wired onto `CacheArgs.offline` with 1/0/true/false.
+        let cmd =
+            TestCli::command().mut_arg("offline", |a| a.action(clap::ArgAction::Set).num_args(1));
+        for (raw, expected) in [("1", true), ("0", false), ("true", true), ("false", false)] {
+            let matches = cmd
+                .clone()
+                .try_get_matches_from(["test", "--offline", raw])?;
+            assert_eq!(matches.get_one::<bool>("offline"), Some(&expected));
+        }
+        assert!(
+            cmd.try_get_matches_from(["test", "--offline", "maybe"])
+                .is_err()
+        );
+        Ok(())
+    }
 }

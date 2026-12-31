@@ -3,9 +3,9 @@
 
 use super::ring::{LaneRing, MediaDeclickFade, MediaDriftResampler};
 use super::{
-    ALT_AUTO_UNDUCK_GRACE_MS, ALT_SHORT_CHIME_FLUSH_MS, ALT_STALL_WATCHDOG_MS, AudioRingStats,
-    MEDIA_DEPTH_EMA_ALPHA, MEDIA_DRIFT_FULL_SCALE_FRAMES, MEDIA_DRIFT_MAX_PPM, MediaLaneProfile,
-    frames_to_ms,
+    ALT_AUTO_UNDUCK_GRACE_MS, ALT_PREFILL_FRAMES, ALT_SHORT_CHIME_FLUSH_MS, ALT_STALL_WATCHDOG_MS,
+    AudioRingStats, MEDIA_DEPTH_EMA_ALPHA, MEDIA_DRIFT_FULL_SCALE_FRAMES, MEDIA_DRIFT_MAX_PPM,
+    MediaLaneProfile, frames_to_ms,
 };
 
 pub(super) struct MediaTrackState {
@@ -251,11 +251,22 @@ impl MediaTrackState {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AltFlushGuard {
+    Inactive,
+    /// Intentional short-chime auto-flush or draining prior closed tail; tracks cumulative frames
+    /// pushed so a steady multi-packet prompt crossing `ALT_PREFILL_FRAMES` re-arms normal
+    /// underrun detection even when draining 1:1 below instantaneous prefill depth.
+    Active {
+        pushed_frames: usize,
+    },
+}
+
 pub(super) struct AltPromptState {
     open_streams: u32,
     underruns: u32,
     win_max_frames: usize,
-    forced_flush: bool,
+    flush_guard: AltFlushGuard,
     last_pkt_ms: Option<u64>,
     closed_at_ms: Option<u64>,
 }
@@ -266,7 +277,7 @@ impl AltPromptState {
             open_streams: 0,
             underruns: 0,
             win_max_frames: 0,
-            forced_flush: false,
+            flush_guard: AltFlushGuard::Inactive,
             last_pkt_ms: None,
             closed_at_ms: None,
         }
@@ -285,7 +296,7 @@ impl AltPromptState {
     }
 
     pub(super) fn clear_forced_flush(&mut self) {
-        self.forced_flush = false;
+        self.flush_guard = AltFlushGuard::Inactive;
     }
 
     pub(super) fn reset_window_bounds(&mut self) {
@@ -295,7 +306,7 @@ impl AltPromptState {
     pub(super) fn reset_session(&mut self) {
         self.win_max_frames = 0;
         self.open_streams = 0;
-        self.forced_flush = false;
+        self.flush_guard = AltFlushGuard::Inactive;
         self.last_pkt_ms = None;
         self.closed_at_ms = None;
     }
@@ -333,10 +344,20 @@ impl AltPromptState {
         }
     }
 
-    pub(super) fn on_opened(&mut self) {
+    pub(super) fn on_opened(&mut self, ring: &LaneRing) {
         self.open_streams += 1;
         self.closed_at_ms = None;
-        self.forced_flush = false;
+        // Preserve any active short-chime flush guard on concurrent 1 -> 2 opens. On a fresh
+        // 0 -> 1 reopen while a prior closed prompt's tail is still draining, guard the old tail
+        // with 0 accumulated new frames so finishing it before new packets arrive does not log a
+        // spurious alt_underrun.
+        if self.open_streams == 1 {
+            self.flush_guard = if ring.primed {
+                AltFlushGuard::Active { pushed_frames: 0 }
+            } else {
+                AltFlushGuard::Inactive
+            };
+        }
     }
 
     pub(super) fn on_closed(&mut self, ring: &mut LaneRing, now_ms: u64) {
@@ -352,25 +373,40 @@ impl AltPromptState {
         }
     }
 
-    pub(super) fn on_pushed(&mut self, ring: &LaneRing, now_ms: u64) {
-        self.win_max_frames = self.win_max_frames.max(ring.len_frames());
-        self.forced_flush = false;
+    pub(super) fn on_pushed(&mut self, ring: &LaneRing, pushed_frames: usize, now_ms: u64) {
+        let len_frames = ring.len_frames();
+        self.win_max_frames = self.win_max_frames.max(len_frames);
+        // Clear an active flush guard once either instantaneous ring depth OR cumulative frames
+        // pushed during the guard reaches ALT_PREFILL_FRAMES so a steady multi-packet prompt
+        // draining 1:1 re-arms normal mid-stream underrun tracking while a single late packet
+        // below ALT_PREFILL_FRAMES finishes cleanly without a false underrun.
+        if let AltFlushGuard::Active { pushed_frames: acc } = &mut self.flush_guard {
+            *acc = acc.saturating_add(pushed_frames);
+            if len_frames >= ALT_PREFILL_FRAMES || *acc >= ALT_PREFILL_FRAMES {
+                self.flush_guard = AltFlushGuard::Inactive;
+            }
+        }
         self.last_pkt_ms = Some(now_ms);
         self.closed_at_ms = None;
+    }
+
+    pub(super) fn is_short_chime_flush_due(&self, ring: &LaneRing, now_ms: u64) -> bool {
+        !ring.primed
+            && !ring.is_empty()
+            && self
+                .last_pkt_ms
+                .is_some_and(|t| now_ms.saturating_sub(t) >= ALT_SHORT_CHIME_FLUSH_MS)
     }
 
     /// Force-primes a short `< 80 ms` `AltPrompt` alert chime if no follow-up packet has arrived
     /// within `ALT_SHORT_CHIME_FLUSH_MS` so short chimes play out completely even when the stream
     /// stays open.
     pub(super) fn maybe_flush_short_chime(&mut self, ring: &mut LaneRing, now_ms: u64) {
-        if !ring.primed
-            && !ring.is_empty()
-            && self
-                .last_pkt_ms
-                .is_some_and(|t| now_ms.saturating_sub(t) >= ALT_SHORT_CHIME_FLUSH_MS)
-        {
+        if self.is_short_chime_flush_due(ring, now_ms) {
             ring.force_prime_if_nonempty();
-            self.forced_flush = true;
+            self.flush_guard = AltFlushGuard::Active {
+                pushed_frames: ring.len_frames(),
+            };
         }
     }
 
@@ -393,10 +429,10 @@ impl AltPromptState {
         // Count one AltPrompt underrun episode whenever an open, primed AltPrompt stream starves
         // mid-prompt (ignoring intentional short-chime 80 ms flushes and clean close drains).
         if was_primed && !ring.primed {
-            if self.open_streams > 0 && !self.forced_flush {
+            if self.open_streams > 0 && self.flush_guard == AltFlushGuard::Inactive {
                 self.underruns = self.underruns.saturating_add(1);
             }
-            self.forced_flush = false;
+            self.flush_guard = AltFlushGuard::Inactive;
         }
 
         // Once a closed AltPrompt finishes draining its final buffered syllable, mark close time

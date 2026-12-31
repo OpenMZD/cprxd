@@ -14,30 +14,32 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
-struct AudioRoutingState {
+/// Single-lock audio routing and live mixer state, preventing startup TOCTOU races between
+/// `set_audio_mixer` and concurrent `control.sock` `SetNavGain`/`SetNavSplit`/`SetMediaMuted`.
+struct AudioControlState {
     nav_gain_db: f32,
     nav_split: (bool, bool),
     media_muted: bool,
+    mixer: Option<AudioMixerHandle>,
 }
 
 /// Owns live screen receiver, audio mixer, active RTP audio streams, and nav routing settings.
 pub(super) struct MediaRuntimeState {
-    routing: Mutex<AudioRoutingState>,
+    audio: Mutex<AudioControlState>,
     screen_handle: Mutex<Option<ScreenStreamHandle>>,
-    audio_mixer: Mutex<Option<AudioMixerHandle>>,
     audio_streams: Mutex<Vec<RtpAudioStreamHandle>>,
 }
 
 impl MediaRuntimeState {
     pub(super) fn new(init_nav_split: bool) -> Self {
         Self {
-            routing: Mutex::new(AudioRoutingState {
+            audio: Mutex::new(AudioControlState {
                 nav_gain_db: 0.0,
                 nav_split: (init_nav_split, false),
                 media_muted: false,
+                mixer: None,
             }),
             screen_handle: Mutex::new(None),
-            audio_mixer: Mutex::new(None),
             audio_streams: Mutex::new(Vec::new()),
         }
     }
@@ -83,23 +85,35 @@ impl MediaRuntimeState {
         removed
     }
 
-    pub(super) fn set_nav_gain_db(&self, gain_db: f32) {
-        if let Ok(mut r) = self.routing.lock() {
-            r.nav_gain_db = gain_db;
+    /// Atomically caches `nav_gain_db` and forwards it to the live mixer if attached.
+    pub(super) fn apply_nav_gain_db(&self, gain_db: f32) {
+        if let Ok(mut a) = self.audio.lock() {
+            a.nav_gain_db = gain_db;
+            if let Some(ref m) = a.mixer {
+                m.set_nav_gain_db(gain_db);
+            }
         }
     }
 
-    pub(super) fn set_nav_split(&self, enabled: bool, hold: bool) {
-        if let Ok(mut r) = self.routing.lock() {
-            r.nav_split = (enabled, enabled && hold);
+    /// Atomically caches `nav_split` and forwards it to the live mixer if attached.
+    pub(super) fn apply_nav_split(&self, enabled: bool, hold: bool) {
+        if let Ok(mut a) = self.audio.lock() {
+            a.nav_split = (enabled, enabled && hold);
+            if let Some(ref m) = a.mixer {
+                m.set_nav_split(enabled, hold);
+            }
         }
     }
 
-    /// Updates cached head-unit entertainment mute state and returns `true` iff the state changed.
-    pub(super) fn set_media_muted(&self, muted: bool) -> bool {
-        if let Ok(mut r) = self.routing.lock() {
-            let changed = r.media_muted != muted;
-            r.media_muted = muted;
+    /// Atomically updates head-unit entertainment mute state, forwards it to the live mixer if
+    /// attached, and returns `true` iff the state changed.
+    pub(super) fn apply_media_muted(&self, muted: bool) -> bool {
+        if let Ok(mut a) = self.audio.lock() {
+            let changed = a.media_muted != muted;
+            a.media_muted = muted;
+            if let Some(ref m) = a.mixer {
+                m.set_media_muted(muted);
+            }
             changed
         } else {
             false
@@ -107,20 +121,23 @@ impl MediaRuntimeState {
     }
 
     pub(super) fn is_media_muted(&self) -> bool {
-        self.routing.lock().map(|r| r.media_muted).unwrap_or(false)
+        self.audio.lock().map(|a| a.media_muted).unwrap_or(false)
     }
 
-    pub(super) fn clear_nav_split_hold(&self) {
-        if let Ok(mut r) = self.routing.lock() {
-            r.nav_split.1 = false;
+    pub(super) fn reset_audio_session(&self) {
+        if let Ok(mut a) = self.audio.lock() {
+            a.nav_split.1 = false;
+            if let Some(ref m) = a.mixer {
+                m.reset_session();
+            }
         }
     }
 
     #[cfg(test)]
     pub(super) fn nav_split_state(&self) -> (bool, bool) {
-        self.routing
+        self.audio
             .lock()
-            .map(|r| r.nav_split)
+            .map(|a| a.nav_split)
             .unwrap_or((false, false))
     }
 }
@@ -271,22 +288,20 @@ impl SharedRuntimeState {
     }
 
     pub fn set_audio_mixer(&self, mixer: AudioMixerHandle) {
-        if let Ok(r) = self.media.routing.lock() {
-            if r.nav_gain_db != 0.0 {
-                mixer.set_nav_gain_db(r.nav_gain_db);
+        if let Ok(mut a) = self.media.audio.lock() {
+            if a.nav_gain_db != 0.0 {
+                mixer.set_nav_gain_db(a.nav_gain_db);
             }
-            mixer.set_nav_split(r.nav_split.0, r.nav_split.1);
-            if r.media_muted {
+            mixer.set_nav_split(a.nav_split.0, a.nav_split.1);
+            if a.media_muted {
                 mixer.set_media_muted(true);
             }
-        }
-        if let Ok(mut g) = self.media.audio_mixer.lock() {
-            *g = Some(mixer);
+            a.mixer = Some(mixer);
         }
     }
 
     pub fn audio_mixer(&self) -> Option<AudioMixerHandle> {
-        self.media.audio_mixer.lock().ok().and_then(|g| g.clone())
+        self.media.audio.lock().ok().and_then(|a| a.mixer.clone())
     }
 
     pub fn mark_screen_expect_teardown(&self) {

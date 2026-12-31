@@ -2,6 +2,7 @@
 //! Background `cprx-alsa-mix` real-time worker loop, XRUN rate-limiting, and ring stats polling.
 
 use super::core::MixerCore;
+use super::duck_split::{DmaCommit, DmaPeriodFlags};
 use super::engine::{MixerCallbacks, MixerShared};
 use super::{
     AudioRingStats, MAX_COLD_DMA_PRIME_FRAMES, MAX_NAV_PRE_SPLIT_DMA_DRAIN_MS, MixerEdgeEvents,
@@ -82,7 +83,7 @@ enum PrimeOutcome {
 enum DmaWriteFeedback {
     None,
     Cleared,
-    CommittedNavPathMedia { at_ms: u64, dma_ms: u64 },
+    Committed(DmaCommit),
 }
 
 pub(super) struct MixerWorker<S: StereoPlaybackSink> {
@@ -291,7 +292,7 @@ impl<S: StereoPlaybackSink> MixerWorker<S> {
         period_buf: &[i16],
         should_close: bool,
         had_audio: bool,
-        wrote_nav_path_media: bool,
+        dma_flags: DmaPeriodFlags,
     ) -> bool {
         if should_close {
             self.sink.close();
@@ -302,13 +303,15 @@ impl<S: StereoPlaybackSink> MixerWorker<S> {
             return true;
         }
         if let Some((_, xrun_delta)) = self.write_frames_checked(period_buf, !had_audio) {
-            if wrote_nav_path_media {
-                self.dma_feedback = DmaWriteFeedback::CommittedNavPathMedia {
+            if dma_flags.nav_path_media || dma_flags.alt_prompt {
+                self.dma_feedback = DmaWriteFeedback::Committed(DmaCommit {
                     at_ms: mono_ms(),
                     dma_ms: self.current_dma_delay_ms(),
-                };
+                    flags: dma_flags,
+                    cleared_prior: xrun_delta > 0,
+                });
             } else if xrun_delta > 0 {
-                // XRUN recovery called `PREPARE`, purging any pre-split Media from ALSA DMA.
+                // XRUN recovery called `PREPARE`, purging any prior Media/AltPrompt from ALSA DMA.
                 self.dma_feedback = DmaWriteFeedback::Cleared;
             }
         }
@@ -320,82 +323,80 @@ impl<S: StereoPlaybackSink> MixerWorker<S> {
         let mut period_buf = [0i16; PERIOD_FRAMES * 2];
 
         while !self.stop.load(Ordering::Acquire) {
-            let Some((had_audio, wrote_nav_path_media, should_close, skip_write, edges, ring_emit)) =
-                (loop {
-                    if self.stop.load(Ordering::Acquire) {
-                        break None;
-                    }
-                    let now = mono_ms();
-                    if self.shared.flush_pending.swap(false, Ordering::AcqRel) {
-                        let can_drop = self
-                            .shared
-                            .core
-                            .lock()
-                            .map(|mut c| c.flush_media())
-                            .unwrap_or(false);
-                        if can_drop {
-                            self.sink.drop_and_prepare();
-                            self.reset_dma_fill();
-                        }
-                    }
-
-                    let Ok(mut c) = self.shared.core.lock() else {
-                        self.sink.close();
-                        let _ = self.drain_xruns();
-                        return;
-                    };
-                    apply_pending_dma_feedback(
-                        &mut self.observed_buf_ms,
-                        &mut self.dma_feedback,
-                        &mut c,
-                    );
-                    if c.take_preempt_alsa_drop(self.sink.is_open()) {
-                        drop(c);
+            let Some((had_audio, dma_flags, should_close, skip_write, edges, ring_emit)) = (loop {
+                if self.stop.load(Ordering::Acquire) {
+                    break None;
+                }
+                let now = mono_ms();
+                if self.shared.flush_pending.swap(false, Ordering::AcqRel) {
+                    let can_drop = self
+                        .shared
+                        .core
+                        .lock()
+                        .map(|mut c| c.flush_media())
+                        .unwrap_or(false);
+                    if can_drop {
                         self.sink.drop_and_prepare();
                         self.reset_dma_fill();
-                        continue;
                     }
-                    let mut skip_write = false;
-                    if !self.dma_primed && c.should_prime_cold_dma(now) {
-                        drop(c);
-                        match self.prime_cold_dma_with_silence() {
-                            PrimeOutcome::Primed | PrimeOutcome::Interrupted => continue,
-                            PrimeOutcome::SinkError => {
-                                if self.stop.load(Ordering::Acquire) {
-                                    break None;
-                                }
-                                // Sink is already closed and backoff elapsed; still run `mix_period()`
-                                // (skipping `write_period_or_close()`) so rings, watchdogs, and
-                                // `AltAudioState` edges always progress fail-soft.
-                                skip_write = true;
-                                let Ok(mut next_c) = self.shared.core.lock() else {
-                                    self.sink.close();
-                                    let _ = self.drain_xruns();
-                                    return;
-                                };
-                                apply_pending_dma_feedback(
-                                    &mut self.observed_buf_ms,
-                                    &mut self.dma_feedback,
-                                    &mut next_c,
-                                );
-                                c = next_c;
+                }
+
+                let Ok(mut c) = self.shared.core.lock() else {
+                    self.sink.close();
+                    let _ = self.drain_xruns();
+                    return;
+                };
+                apply_pending_dma_feedback(
+                    &mut self.observed_buf_ms,
+                    &mut self.dma_feedback,
+                    &mut c,
+                );
+                if c.take_preempt_alsa_drop(self.sink.is_open()) {
+                    drop(c);
+                    self.sink.drop_and_prepare();
+                    self.reset_dma_fill();
+                    continue;
+                }
+                let mut skip_write = false;
+                if !self.dma_primed && c.should_prime_cold_dma(now) {
+                    drop(c);
+                    match self.prime_cold_dma_with_silence() {
+                        PrimeOutcome::Primed | PrimeOutcome::Interrupted => continue,
+                        PrimeOutcome::SinkError => {
+                            if self.stop.load(Ordering::Acquire) {
+                                break None;
                             }
+                            // Sink is already closed and backoff elapsed; still run `mix_period()`
+                            // (skipping `write_period_or_close()`) so rings, watchdogs, and
+                            // `AltAudioState` edges always progress fail-soft.
+                            skip_write = true;
+                            let Ok(mut next_c) = self.shared.core.lock() else {
+                                self.sink.close();
+                                let _ = self.drain_xruns();
+                                return;
+                            };
+                            apply_pending_dma_feedback(
+                                &mut self.observed_buf_ms,
+                                &mut self.dma_feedback,
+                                &mut next_c,
+                            );
+                            c = next_c;
                         }
                     }
-                    let now_mix = if skip_write { mono_ms() } else { now };
-                    let mix = c.mix_period_for_worker(&mut period_buf, now_mix);
-                    let idle = c.should_close_idle(now_mix);
-                    let emit = self.ring_stats.poll(&mut c, Instant::now());
-                    break Some((
-                        mix.had_audio,
-                        mix.wrote_nav_path_media,
-                        idle,
-                        skip_write,
-                        mix.edges,
-                        emit,
-                    ));
-                })
-            else {
+                }
+                let now_mix = if skip_write { mono_ms() } else { now };
+                let mix = c.mix_period_for_worker(&mut period_buf, now_mix);
+                let idle = c.should_close_idle(now_mix);
+                let emit = self.ring_stats.poll(&mut c, Instant::now());
+                break Some((
+                    mix.had_audio,
+                    mix.dma_flags,
+                    idle,
+                    skip_write,
+                    mix.edges,
+                    emit,
+                ));
+            }) else {
                 continue;
             };
             dispatch_edges(&*self.shared.cb, edges);
@@ -407,12 +408,7 @@ impl<S: StereoPlaybackSink> MixerWorker<S> {
                 self.dma_feedback = DmaWriteFeedback::Cleared;
                 !had_audio && !self.sink.is_open()
             } else if had_audio || self.sink.is_open() {
-                self.write_period_or_close(
-                    &period_buf,
-                    should_close,
-                    had_audio,
-                    wrote_nav_path_media,
-                )
+                self.write_period_or_close(&period_buf, should_close, had_audio, dma_flags)
             } else {
                 true
             };
@@ -444,10 +440,8 @@ fn apply_pending_dma_feedback(
     }
     match std::mem::replace(dma_feedback, DmaWriteFeedback::None) {
         DmaWriteFeedback::None => {}
-        DmaWriteFeedback::Cleared => c.clear_dma_media_history(),
-        DmaWriteFeedback::CommittedNavPathMedia { at_ms, dma_ms } => {
-            c.note_nav_path_media_committed(at_ms, dma_ms);
-        }
+        DmaWriteFeedback::Cleared => c.clear_dma_history(),
+        DmaWriteFeedback::Committed(commit) => c.note_dma_committed(commit),
     }
 }
 
@@ -478,7 +472,7 @@ pub(super) fn dispatch_edges(cb: &dyn MixerCallbacks, edges: MixerEdgeEvents) {
         cb.on_auto_unduck(reason);
     }
     if let Some(a) = edges.alt_audio_state {
-        cb.on_alt_audio_state_with_wait(a, edges.alt_audio_wait_ms);
+        cb.on_alt_audio_state(a, edges.alt_audio_wait_ms);
     }
     if let Some(s) = edges.nav_split_state {
         cb.on_nav_split_state(s);

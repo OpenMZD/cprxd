@@ -10,6 +10,7 @@ use super::{
 };
 
 const NAV_SPLIT_RAMP_STEPS: u16 = 960; // 20 ms @ 48 kHz
+const PERIOD_MS: u64 = 10; // PERIOD_FRAMES (480) @ 48 kHz
 
 /// Typed AirPlay media-ducking activity state, coupling the active flag with its watchdog
 /// start timestamp so an inactive duck can never retain a stale start time.
@@ -263,6 +264,120 @@ pub enum PreSplitPhase {
     DrainingDma { ready_at_ms: u64 },
 }
 
+/// Flags identifying which lanes placed audio into a mixed period entering ALSA's DMA ring.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(super) struct DmaPeriodFlags {
+    pub(super) nav_path_media: bool,
+    pub(super) alt_prompt: bool,
+}
+
+/// Ground-truth commit feedback reported by `MixerWorker` right after `write_frames` succeeds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct DmaCommit {
+    pub(super) at_ms: u64,
+    pub(super) dma_ms: u64,
+    pub(super) flags: DmaPeriodFlags,
+    pub(super) cleared_prior: bool,
+}
+
+/// Unified monotonic expiration tracker for audio frames currently draining through ALSA's
+/// kernel DMA FIFO (`Media` on the Nav-unmuted DAC path and `AltPrompt` voice/chime tails).
+#[derive(Debug, Clone, Copy)]
+struct DmaTailTracker {
+    dma_drain_ms: u64,
+    nav_path_media_clear_at_ms: Option<u64>,
+    alt_prompt_clear_at_ms: Option<u64>,
+}
+
+impl DmaTailTracker {
+    fn new() -> Self {
+        Self {
+            dma_drain_ms: NAV_PRE_SPLIT_DMA_DRAIN_MS,
+            nav_path_media_clear_at_ms: None,
+            alt_prompt_clear_at_ms: None,
+        }
+    }
+
+    fn set_dma_drain_ms(&mut self, dma_ms: u64) {
+        self.dma_drain_ms = dma_ms.clamp(1, MAX_NAV_PRE_SPLIT_DMA_DRAIN_MS);
+    }
+
+    fn note_mixed(&mut self, now_ms: u64, flags: DmaPeriodFlags) {
+        let clear_at = now_ms.saturating_add(self.dma_drain_ms);
+        if flags.nav_path_media {
+            self.nav_path_media_clear_at_ms = Some(
+                self.nav_path_media_clear_at_ms
+                    .map_or(clear_at, |prev| prev.max(clear_at)),
+            );
+        }
+        if flags.alt_prompt {
+            let alt_clear = if !flags.nav_path_media {
+                self.nav_path_media_clear_at_ms
+                    .map_or(clear_at, |m| clear_at.max(m.saturating_add(PERIOD_MS)))
+            } else {
+                clear_at
+            };
+            self.alt_prompt_clear_at_ms = Some(
+                self.alt_prompt_clear_at_ms
+                    .map_or(alt_clear, |prev| prev.max(alt_clear)),
+            );
+        }
+    }
+
+    fn note_committed(&mut self, commit: DmaCommit) {
+        if commit.cleared_prior {
+            self.clear();
+        }
+        let clamped = commit.dma_ms.clamp(1, MAX_NAV_PRE_SPLIT_DMA_DRAIN_MS);
+        let clear_at = commit.at_ms.saturating_add(clamped);
+        if commit.flags.nav_path_media {
+            self.nav_path_media_clear_at_ms = Some(clear_at);
+        }
+        if commit.flags.alt_prompt {
+            let alt_clear = if !commit.flags.nav_path_media {
+                self.nav_path_media_clear_at_ms
+                    .map_or(clear_at, |m| clear_at.max(m.saturating_add(PERIOD_MS)))
+            } else {
+                clear_at
+            };
+            self.alt_prompt_clear_at_ms = Some(alt_clear);
+        }
+    }
+
+    fn clear(&mut self) {
+        self.nav_path_media_clear_at_ms = None;
+        self.alt_prompt_clear_at_ms = None;
+    }
+
+    fn clear_alt_prompt(&mut self) {
+        self.alt_prompt_clear_at_ms = None;
+    }
+
+    fn prune_expired(&mut self, now_ms: u64) {
+        if self.nav_path_media_clear_at_ms.is_some_and(|t| now_ms >= t) {
+            self.nav_path_media_clear_at_ms = None;
+        }
+        if self.alt_prompt_clear_at_ms.is_some_and(|t| now_ms >= t) {
+            self.alt_prompt_clear_at_ms = None;
+        }
+    }
+
+    #[inline]
+    fn has_alt_prompt(&self, now_ms: u64) -> bool {
+        self.alt_prompt_clear_at_ms.is_some_and(|t| now_ms < t)
+    }
+
+    #[inline]
+    fn alt_prompt_deadline_ms(&self) -> Option<u64> {
+        self.alt_prompt_clear_at_ms
+    }
+
+    #[inline]
+    fn nav_path_media_clear_at_ms(&self) -> Option<u64> {
+        self.nav_path_media_clear_at_ms
+    }
+}
+
 /// External-amp L/R navigation channel split and ALSA DMA drain state machine (`WIRE_SPEC.md §11.3`).
 pub(super) struct NavSplitController {
     enabled: bool,
@@ -271,8 +386,7 @@ pub(super) struct NavSplitController {
     gate_started_ms: Option<u64>,
     alpha_step: u16,
     active: bool,
-    dma_drain_ms: u64,
-    nav_path_media_clear_at_ms: Option<u64>,
+    dma: DmaTailTracker,
 }
 
 impl NavSplitController {
@@ -284,8 +398,7 @@ impl NavSplitController {
             gate_started_ms: None,
             alpha_step: 0,
             active: false,
-            dma_drain_ms: NAV_PRE_SPLIT_DMA_DRAIN_MS,
-            nav_path_media_clear_at_ms: None,
+            dma: DmaTailTracker::new(),
         }
     }
 
@@ -321,32 +434,50 @@ impl NavSplitController {
     }
 
     pub(super) fn set_dma_drain_ms(&mut self, dma_ms: u64) {
-        self.dma_drain_ms = dma_ms.clamp(1, MAX_NAV_PRE_SPLIT_DMA_DRAIN_MS);
+        self.dma.set_dma_drain_ms(dma_ms);
     }
 
-    /// Records that a mixed period placed non-zero `Media` signal onto the Nav-unmuted DAC path.
-    pub(super) fn note_nav_path_media_mixed(&mut self, now_ms: u64) {
-        let clear_at = now_ms.saturating_add(self.dma_drain_ms);
-        self.nav_path_media_clear_at_ms = Some(
-            self.nav_path_media_clear_at_ms
-                .map_or(clear_at, |prev| prev.max(clear_at)),
-        );
+    /// Records which lanes placed audio into the mixed period entering ALSA's DMA ring.
+    pub(super) fn note_dma_mixed(&mut self, now_ms: u64, flags: DmaPeriodFlags) {
+        self.dma.note_mixed(now_ms, flags);
     }
 
-    /// Refines the DMA drain deadline right after `MixerWorker` commits a period containing
-    /// Nav-path `Media` into ALSA's kernel DMA ring with ground-truth `dma_ms` delay.
-    pub(super) fn note_nav_path_media_committed(&mut self, committed_at_ms: u64, dma_ms: u64) {
-        let clamped = dma_ms.clamp(1, MAX_NAV_PRE_SPLIT_DMA_DRAIN_MS);
-        let clear_at = committed_at_ms.saturating_add(clamped);
-        self.nav_path_media_clear_at_ms = Some(clear_at);
+    /// Refines DMA drain deadlines right after `MixerWorker` commits a period into ALSA's
+    /// kernel DMA ring with ground-truth `dma_ms` delay.
+    pub(super) fn note_dma_committed(&mut self, commit: DmaCommit) {
+        self.dma.note_committed(commit);
         if let PreSplitPhase::DrainingDma { ready_at_ms } = &mut self.pre_split {
-            *ready_at_ms = clear_at;
+            match self.dma.nav_path_media_clear_at_ms() {
+                Some(t) => *ready_at_ms = t,
+                None => self.pre_split = PreSplitPhase::Idle,
+            }
         }
     }
 
     /// Clears DMA drain tracking after ALSA `DROP`/`close` or session reset empties the DMA ring.
-    pub(super) fn clear_dma_media_history(&mut self) {
-        self.nav_path_media_clear_at_ms = None;
+    pub(super) fn clear_dma_history(&mut self) {
+        self.dma.clear();
+        if matches!(self.pre_split, PreSplitPhase::DrainingDma { .. }) {
+            self.pre_split = PreSplitPhase::Idle;
+        }
+    }
+
+    pub(super) fn clear_alt_prompt_dma(&mut self) {
+        self.dma.clear_alt_prompt();
+    }
+
+    pub(super) fn prune_expired_dma(&mut self, now_ms: u64) {
+        self.dma.prune_expired(now_ms);
+    }
+
+    #[inline]
+    pub(super) fn has_alt_prompt_in_dma(&self, now_ms: u64) -> bool {
+        self.dma.has_alt_prompt(now_ms)
+    }
+
+    #[inline]
+    pub(super) fn alt_dma_deadline_ms(&self) -> Option<u64> {
+        self.dma.alt_prompt_deadline_ms()
     }
 
     #[inline]
@@ -433,10 +564,18 @@ impl NavSplitController {
             self.gate_started_ms = None;
             return (false, 0);
         }
-        if current_effective_alt || (!self.enabled && !media_mute.is_muted()) {
+        if current_effective_alt {
             self.pre_split = PreSplitPhase::Idle;
             self.gate_started_ms = None;
             return (true, 0);
+        }
+        if !self.enabled && !media_mute.is_muted() {
+            let wait_ms = self
+                .gate_started_ms
+                .take()
+                .map_or(0, |t0| now_ms.saturating_sub(t0));
+            self.pre_split = PreSplitPhase::Idle;
+            return (true, wait_ms);
         }
 
         if !self.is_ramp_done(media_mute) {
@@ -464,15 +603,14 @@ impl NavSplitController {
             self.alpha_step = NAV_SPLIT_RAMP_STEPS;
         }
 
-        if let Some(clear_at_ms) = self.nav_path_media_clear_at_ms {
-            if now_ms < clear_at_ms {
-                self.gate_started_ms.get_or_insert(now_ms);
-                self.pre_split = PreSplitPhase::DrainingDma {
-                    ready_at_ms: clear_at_ms,
-                };
-                return (false, 0);
-            }
-            self.nav_path_media_clear_at_ms = None;
+        if let Some(clear_at_ms) = self.dma.nav_path_media_clear_at_ms()
+            && now_ms < clear_at_ms
+        {
+            self.gate_started_ms.get_or_insert(now_ms);
+            self.pre_split = PreSplitPhase::DrainingDma {
+                ready_at_ms: clear_at_ms,
+            };
+            return (false, 0);
         }
 
         let wait_ms = self
@@ -554,6 +692,6 @@ impl NavSplitController {
         self.pre_split = PreSplitPhase::Idle;
         self.gate_started_ms = None;
         self.alpha_step = 0;
-        self.nav_path_media_clear_at_ms = None;
+        self.dma.clear();
     }
 }

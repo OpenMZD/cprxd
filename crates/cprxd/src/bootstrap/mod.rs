@@ -355,9 +355,10 @@ pub(crate) fn run_daemon(
     #[cfg(all(target_os = "linux", feature = "bluez-dbus"))]
     bluez::spawn_bluez_subsystem(&cfg, wifi_bssid, &store, mfi.as_ref(), &state, &stop);
 
-    // 2. Start Control NDJSON IPC server, ALSA mixer, HID bridge, RTSP server, and mDNS responder.
-    let control_handle = spawn_continuity_loop(Arc::clone(&state), Arc::clone(&stop));
+    // 2. Start ALSA mixer before Control NDJSON IPC server (defense-in-depth alongside atomic
+    //    `MediaRuntimeState` routing+mixer locking), then HID bridge, RTSP server, and mDNS.
     spawn_audio_mixer(&cfg, &state, &stop);
+    let control_handle = spawn_continuity_loop(Arc::clone(&state), Arc::clone(&stop));
     let hid_handle = spawn_hid_subsystem(&cfg, &state, &stop);
 
     let iface_index = read_iface_index_sysfs(&cfg.iface);

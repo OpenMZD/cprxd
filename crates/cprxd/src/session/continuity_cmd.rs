@@ -449,25 +449,15 @@ pub(super) fn handle_continuity_command(state: &Arc<SharedRuntimeState>, cmd: Co
             state.forward_nmea_sentences("ipc", &nmea_sentences);
         }
         ContinuityCommand::SetNavGain { gain_db } => {
-            state.media.set_nav_gain_db(gain_db);
-            if let Some(m) = state.audio_mixer() {
-                m.set_nav_gain_db(gain_db);
-            }
+            state.media.apply_nav_gain_db(gain_db);
             cprx_info!("SetNavGain gain_db={gain_db:.1}");
         }
         ContinuityCommand::SetNavSplit { enabled, hold } => {
-            state.media.set_nav_split(enabled, hold);
-            if let Some(m) = state.audio_mixer() {
-                m.set_nav_split(enabled, hold);
-            }
+            state.media.apply_nav_split(enabled, hold);
             cprx_life!("SET_NAV_SPLIT", "enabled={enabled} hold={hold}");
         }
         ContinuityCommand::SetMediaMuted { muted } => {
-            let changed = state.media.set_media_muted(muted);
-            if let Some(m) = state.audio_mixer() {
-                m.set_media_muted(muted);
-            }
-            if changed {
+            if state.media.apply_media_muted(muted) {
                 cprx_life!("SET_MEDIA_MUTED", "muted={muted}");
             }
         }

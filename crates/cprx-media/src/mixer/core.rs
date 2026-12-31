@@ -2,7 +2,8 @@
 //! Pure deterministic 48 kHz stereo audio mixer core (`MixerCore`).
 
 use super::duck_split::{
-    AutoUnduckReason, DuckController, MediaMuteController, NavSplitController,
+    AutoUnduckReason, DmaCommit, DmaPeriodFlags, DuckController, MediaMuteController,
+    NavSplitController,
 };
 use super::lanes::{AltPromptState, MediaTrackState, build_ring_stats_snapshot};
 use super::ring::LaneRing;
@@ -20,7 +21,7 @@ use super::ring::MediaDeclickFade;
 /// Per-period output metadata returned by `MixerCore::mix_period_for_worker`.
 pub(super) struct WorkerMixOutcome {
     pub(super) had_audio: bool,
-    pub(super) wrote_nav_path_media: bool,
+    pub(super) dma_flags: DmaPeriodFlags,
     pub(super) edges: MixerEdgeEvents,
 }
 
@@ -85,6 +86,9 @@ impl MixerCore {
         if (was_draining || had_recent_media) && self.voice.is_empty() {
             self.preempt_drop_pending = true;
         }
+        if self.alt.is_empty() {
+            self.nav_split.clear_alt_prompt_dma();
+        }
     }
 
     /// Consumes a pending preemption ALSA drop request for `MixerWorker`.
@@ -98,12 +102,12 @@ impl MixerCore {
         self.preempt_drop_pending = false;
         if sink_is_open && self.alt.is_empty() {
             self.media_state.cancel_declick_fade();
-            self.nav_split.clear_dma_media_history();
+            self.nav_split.clear_dma_history();
             true
         } else {
             if !sink_is_open {
                 self.media_state.cancel_declick_fade();
-                self.nav_split.clear_dma_media_history();
+                self.nav_split.clear_dma_history();
             }
             false
         }
@@ -165,13 +169,12 @@ impl MixerCore {
         self.nav_split.set_dma_drain_ms(dma_ms);
     }
 
-    pub(super) fn note_nav_path_media_committed(&mut self, committed_at_ms: u64, dma_ms: u64) {
-        self.nav_split
-            .note_nav_path_media_committed(committed_at_ms, dma_ms);
+    pub(super) fn note_dma_committed(&mut self, commit: DmaCommit) {
+        self.nav_split.note_dma_committed(commit);
     }
 
-    pub(super) fn clear_dma_media_history(&mut self) {
-        self.nav_split.clear_dma_media_history();
+    pub(super) fn clear_dma_history(&mut self) {
+        self.nav_split.clear_dma_history();
     }
 
     pub fn nav_split_config(&self) -> (bool, bool) {
@@ -293,7 +296,7 @@ impl MixerCore {
         self.alt.clear();
         self.alt_state.clear_forced_flush();
         self.voice.clear();
-        self.nav_split.clear_dma_media_history();
+        self.nav_split.clear_dma_history();
     }
 
     /// Lane-isolated flush for RTSP `FLUSH` / `flushAudio` / `FLUSHBUFFERED`:
@@ -466,12 +469,16 @@ impl MixerCore {
         if let Some(deadline) = self.nav_split.pre_split_deadline_ms() {
             consider(deadline);
         }
+        if let Some(deadline) = self.nav_split.alt_dma_deadline_ms() {
+            consider(deadline);
+        }
         min_ms.map(|ms| Duration::from_millis(ms.min(250)))
     }
 
     /// Computes `(siri_or_call, effective_alt_raw, want_split)` from current stream/duck/hold state.
     fn compute_split_state(&self, now_ms: u64) -> (bool, bool, bool) {
-        let live_alt_stream = self.alt_state.is_live(&self.alt, now_ms);
+        let live_alt_stream = self.alt_state.is_live(&self.alt, now_ms)
+            || self.nav_split.has_alt_prompt_in_dma(now_ms);
         let siri_or_call = self.is_siri_or_call();
         let effective_alt_raw = !siri_or_call && (live_alt_stream || self.duck.is_active());
         let want_split = self.nav_split.want_split(siri_or_call, effective_alt_raw);
@@ -480,6 +487,7 @@ impl MixerCore {
 
     pub fn recompute_edges(&mut self, now_ms: u64) -> MixerEdgeEvents {
         let mut events = MixerEdgeEvents::default();
+        self.nav_split.prune_expired_dma(now_ms);
         self.alt_state
             .maybe_flush_short_chime(&mut self.alt, now_ms);
 
@@ -538,8 +546,9 @@ impl MixerCore {
         self.preempt_drop_pending = false;
         let frames = out_lr.len() / 2;
         let mut had_audio = false;
-        let mut wrote_nav_path_media = false;
+        let mut dma_flags = DmaPeriodFlags::default();
 
+        self.nav_split.prune_expired_dma(now_ms);
         self.alt_state
             .maybe_flush_short_chime(&mut self.alt, now_ms);
         self.alt_state.observe_depth(&self.alt);
@@ -577,7 +586,10 @@ impl MixerCore {
                 self.alt.pop_frame()
             };
             let v = self.voice.pop_frame();
-            if a.is_some() || v.is_some() {
+            if a.is_some() {
+                dma_flags.alt_prompt = true;
+                had_audio = true;
+            } else if v.is_some() {
                 had_audio = true;
             }
             let (al_raw, ar_raw) = a.unwrap_or((0, 0));
@@ -597,7 +609,7 @@ impl MixerCore {
             if (media.0 * nav_path_ch0_scale).abs() >= 0.5
                 || (!self.nav_split.enabled() && media.1.abs() >= 0.5)
             {
-                wrote_nav_path_media = true;
+                dma_flags.nav_path_media = true;
             }
 
             let nav = (
@@ -611,8 +623,8 @@ impl MixerCore {
             out_lr[i * 2 + 1] = out_r.round().clamp(-32768.0, 32767.0) as i16;
         }
 
-        if wrote_nav_path_media {
-            self.nav_split.note_nav_path_media_mixed(now_ms);
+        if dma_flags.nav_path_media || dma_flags.alt_prompt {
+            self.nav_split.note_dma_mixed(now_ms, dma_flags);
         }
         self.media_state
             .note_post_period(&self.media, media_was_primed);
@@ -624,7 +636,7 @@ impl MixerCore {
         let edges = self.recompute_edges(now_ms);
         WorkerMixOutcome {
             had_audio,
-            wrote_nav_path_media,
+            dma_flags,
             edges,
         }
     }

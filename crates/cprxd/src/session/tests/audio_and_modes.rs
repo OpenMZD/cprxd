@@ -43,7 +43,7 @@ impl StereoPlaybackSink for NullSink {
 
 struct NullMixerCb;
 impl MixerCallbacks for NullMixerCb {
-    fn on_alt_audio_state(&self, _active: bool) {}
+    fn on_alt_audio_state(&self, _active: bool, _wait_ms: u64) {}
     fn on_nav_split_state(&self, _active: bool) {}
     fn on_audio_error(&self, _msg: &str) {}
 }
@@ -466,7 +466,7 @@ fn modes_transition_and_audio_diagnostics_log_loudly_without_spam() {
     let mixer_cb = DaemonMixerCallbacks {
         state: Arc::clone(&st),
     };
-    mixer_cb.on_alt_audio_state_with_wait(true, 82);
+    mixer_cb.on_alt_audio_state(true, 82);
     mixer_cb.on_auto_unduck(AutoUnduckReason::AltGrace);
     mixer_cb.on_auto_unduck(AutoUnduckReason::Watchdog);
     mixer_cb.on_audio_ring_stats(AudioRingStats {
@@ -530,4 +530,49 @@ fn set_media_muted_before_mixer_attach_seeds_mixer_and_survives_session_end() {
 
     stop.store(true, Ordering::SeqCst);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn concurrent_set_audio_mixer_and_routing_commands_never_diverge() {
+    for round in 0..12u32 {
+        let (dir, st, stop) = make_test_state_with(&format!("race-{round}"), |_, cfg, _| {
+            cfg.iap2.wifi_iap2 = false;
+        });
+        let barrier = Arc::new(std::sync::Barrier::new(2));
+        let st_cmd = Arc::clone(&st);
+        let b_cmd = Arc::clone(&barrier);
+        let cmd_thread = std::thread::spawn(move || {
+            b_cmd.wait();
+            for step in 0..32u32 {
+                let muted = (step + round) % 2 == 0;
+                let enabled = (step + round) % 3 != 0;
+                let hold = enabled && (step % 4 == 0);
+                st_cmd.handle_continuity_command(ContinuityCommand::SetMediaMuted { muted });
+                st_cmd.handle_continuity_command(ContinuityCommand::SetNavSplit { enabled, hold });
+                st_cmd.handle_continuity_command(ContinuityCommand::SetNavGain {
+                    gain_db: if muted { -6.0 } else { 0.0 },
+                });
+            }
+        });
+
+        let mixer =
+            AudioMixerHandle::spawn(false, NullSink, Arc::new(NullMixerCb), Arc::clone(&stop));
+        barrier.wait();
+        st.set_audio_mixer(mixer);
+        cmd_thread.join().unwrap();
+
+        let installed = st.audio_mixer().expect("mixer installed");
+        assert_eq!(
+            installed.is_media_muted(),
+            st.media.is_media_muted(),
+            "round {round}: mixer and MediaRuntimeState media_muted diverged"
+        );
+        assert_eq!(
+            installed.nav_split_config(),
+            st.media.nav_split_state(),
+            "round {round}: mixer and MediaRuntimeState nav_split diverged"
+        );
+        stop.store(true, Ordering::SeqCst);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

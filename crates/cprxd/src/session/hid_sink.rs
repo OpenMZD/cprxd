@@ -177,11 +177,7 @@ pub struct DaemonMixerCallbacks {
 }
 
 impl MixerCallbacks for DaemonMixerCallbacks {
-    fn on_alt_audio_state(&self, active: bool) {
-        self.on_alt_audio_state_with_wait(active, 0);
-    }
-
-    fn on_alt_audio_state_with_wait(&self, active: bool, wait_ms: u64) {
+    fn on_alt_audio_state(&self, active: bool, wait_ms: u64) {
         if active {
             cprx_life!("CARPLAY_ALT_AUDIO_STATE", "active=true wait_ms={wait_ms}");
         } else {

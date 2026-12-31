@@ -179,16 +179,19 @@ fn nav_split_pre_splits_media_before_alt_audio_state_and_supports_dynamic_hold()
     let _ = m.set_nav_split(true, true, 195);
     let _ = m.on_stream_closed(MixerLane::AltPrompt, 195);
     let _ = m.on_unduck_audio(0.0, 10.0, 195);
-    let mut saw_alt_false = false;
-    for step in 0..9u64 {
-        let (_, ed) = m.mix_period(&mut out, 200 + step * 10);
+    // Remaining 7 AltPrompt periods drain at t=200..260, plus 60 ms ALSA DMA tail (260..320).
+    let mut alt_false_at = None;
+    for step in 0..14u64 {
+        let t = 200 + step * 10;
+        let (_, ed) = m.mix_period(&mut out, t);
         if ed.alt_audio_state == Some(false) {
-            saw_alt_false = true;
+            alt_false_at = Some(t);
         }
     }
-    assert!(
-        saw_alt_false,
-        "AltAudioState must drop to false once AltPrompt tail drains"
+    assert_eq!(
+        alt_false_at,
+        Some(260 + NAV_PRE_SPLIT_DMA_DRAIN_MS),
+        "AltAudioState must stay active until final AltPrompt syllable exits ALSA DMA"
     );
     assert!(!m.effective_alt());
     assert_eq!(m.alt_underrun_count(), 0);
@@ -200,11 +203,11 @@ fn nav_split_pre_splits_media_before_alt_audio_state_and_supports_dynamic_hold()
     assert!((out[(PERIOD_FRAMES - 1) * 2 + 1] - 6000).abs() <= 10);
 
     // Host releases `hold=false` -> split_alpha smoothly ramps 1.0 -> 0.0 over 20 ms!
-    let e_rel = m.set_nav_split(true, false, 290);
+    let e_rel = m.set_nav_split(true, false, 350);
     assert_eq!(e_rel.nav_split_state, Some(false));
-    let _ = m.mix_period(&mut out, 300);
+    let _ = m.mix_period(&mut out, 360);
     assert!((m.split_alpha() - 0.5).abs() < 0.02);
-    let _ = m.mix_period(&mut out, 310);
+    let _ = m.mix_period(&mut out, 370);
     assert!(m.split_alpha() <= 0.001);
     assert!((out[(PERIOD_FRAMES - 1) * 2] - 10_000).abs() <= 10);
     assert!((out[(PERIOD_FRAMES - 1) * 2 + 1] - 2_000).abs() <= 10);

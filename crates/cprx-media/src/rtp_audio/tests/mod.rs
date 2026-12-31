@@ -33,7 +33,7 @@ impl StereoPlaybackSink for DummySink {
 
 struct DummyCb;
 impl MixerCallbacks for DummyCb {
-    fn on_alt_audio_state(&self, _active: bool) {}
+    fn on_alt_audio_state(&self, _active: bool, _wait_ms: u64) {}
     fn on_nav_split_state(&self, _active: bool) {}
     fn on_audio_error(&self, _msg: &str) {}
 }

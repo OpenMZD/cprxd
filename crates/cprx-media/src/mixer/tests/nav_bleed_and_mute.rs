@@ -218,6 +218,34 @@ fn bose_and_non_bose_muted_nav_zero_bleed_and_clean_mid_prompt_unmute() {
     );
     let e_nb_unmute = nb_race.set_media_muted(false, 140);
     assert_eq!(e_nb_unmute.alt_audio_state, Some(true));
+    assert_eq!(
+        e_nb_unmute.alt_audio_wait_ms, 10,
+        "mid-drain unmute must preserve elapsed gating wait_ms"
+    );
+}
+
+fn assert_alt_dma_tail_drains_then_returns_to_stereo(
+    m: &mut MixerCore,
+    out: &mut [i16; PERIOD_FRAMES * 2],
+    tail_start_ms: u64,
+) {
+    for step in 1..=6u64 {
+        let t = tail_start_ms + step * 10;
+        let (_, ed) = m.mix_period(out, t);
+        if step < 6 {
+            assert_eq!(ed.alt_audio_state, None);
+            assert!(m.effective_alt());
+            assert!(out.as_chunks::<2>().0.iter().all(|lr| lr[0] == 0));
+        } else {
+            assert_eq!(ed.alt_audio_state, Some(false));
+            assert!(!m.effective_alt());
+        }
+    }
+    let _ = m.mix_period(out, tail_start_ms + 70);
+    let _ = m.mix_period(out, tail_start_ms + 80);
+    assert!(m.split_alpha() <= 0.001);
+    assert!((out[(PERIOD_FRAMES - 1) * 2] - 10_000).abs() <= 10);
+    assert!((out[(PERIOD_FRAMES - 1) * 2 + 1] - 2_000).abs() <= 10);
 }
 
 #[test]
@@ -256,6 +284,7 @@ fn presplit_holds_simultaneous_alt_prompt_behind_ramp_with_zero_voice_clipping()
     // cleanly on pure Ch 0 Left with unity mono Media (6000) on Ch 1 Right!
     let mut emitted_nav_l = Vec::new();
     let mut alt_fired_at = None;
+    let mut alt_cleared_at = None;
     m.on_stream_closed(MixerLane::AltPrompt, 135);
     for step in 1..=8u64 {
         let t = 130 + step * 10;
@@ -263,12 +292,19 @@ fn presplit_holds_simultaneous_alt_prompt_behind_ramp_with_zero_voice_clipping()
         if ed.alt_audio_state == Some(true) {
             alt_fired_at = Some(t);
         }
+        if ed.alt_audio_state == Some(false) {
+            alt_cleared_at = Some(t);
+        }
         for lr in out.as_chunks::<2>().0 {
             emitted_nav_l.push(lr[0]);
             assert!((lr[1] - 6_000).abs() <= 10);
         }
     }
     assert_eq!(alt_fired_at, Some(130 + NAV_PRE_SPLIT_DMA_DRAIN_MS));
+    assert_eq!(
+        alt_cleared_at, None,
+        "AltAudioState must stay active while final AltPrompt frames drain out of ALSA DMA"
+    );
     assert_eq!(
         emitted_nav_l.len(),
         nav_frames,
@@ -280,12 +316,132 @@ fn presplit_holds_simultaneous_alt_prompt_behind_ramp_with_zero_voice_clipping()
         3_000 + (nav_frames as i16) - 1
     );
     assert_eq!(m.alt_underrun_count(), 0);
-    // After AltPrompt finishes draining, split smoothly returns to pure stereo (10_000, 2_000).
-    let _ = m.mix_period(&mut out, 220);
-    let _ = m.mix_period(&mut out, 230);
-    assert!(m.split_alpha() <= 0.001);
-    assert!((out[(PERIOD_FRAMES - 1) * 2] - 10_000).abs() <= 10);
-    assert!((out[(PERIOD_FRAMES - 1) * 2 + 1] - 2_000).abs() <= 10);
+    assert_alt_dma_tail_drains_then_returns_to_stereo(&mut m, &mut out, 210);
+}
+
+fn verify_short_chime_without_duck_survives_dma_drain(chime_ms: u64, dma_drain_ms: u64) {
+    let mut m = MixerCore::new(true);
+    m.set_dma_drain_ms(dma_drain_ms);
+    let mut out = [0i16; PERIOD_FRAMES * 2];
+
+    // Active unmuted stereo Media draining into ALSA DMA.
+    m.on_stream_opened(MixerLane::Media, 100);
+    let media = stereo_tone(PREFILL_FRAMES + PERIOD_FRAMES * 40, 10_000, 2_000);
+    m.push_pcm(MixerLane::Media, &media, 100);
+    let _ = m.mix_period(&mut out, 110);
+
+    // Short AltPrompt chime opens, pushes `chime_ms`, and closes immediately (NO duckAudio!).
+    let chime_periods = (chime_ms / 10) as usize;
+    let chime = stereo_tone(chime_periods * PERIOD_FRAMES, 6_500, 6_500);
+    m.on_stream_opened(MixerLane::AltPrompt, 115);
+    let e_push = m.push_pcm(MixerLane::AltPrompt, &chime, 115);
+    let e_close = m.on_stream_closed(MixerLane::AltPrompt, 115);
+    assert_eq!(e_push.alt_audio_state, None);
+    assert_eq!(e_close.alt_audio_state, None);
+    assert!(m.nav_split_active());
+
+    // Periods 1 & 2 (t=120, 130): 20 ms pre-split ramp holds chime safely in self.alt.
+    let _ = m.mix_period(&mut out, 120);
+    let (_, e_ramp) = m.mix_period(&mut out, 130);
+    assert_eq!(e_ramp.alt_audio_state, None);
+    assert_eq!(m.alt.len_frames(), chime_periods * PERIOD_FRAMES);
+    assert_eq!(
+        m.pre_split_phase(),
+        PreSplitPhase::DrainingDma {
+            ready_at_ms: 130 + dma_drain_ms,
+        }
+    );
+
+    // Advance until chime pops into DMA, pre-split Media finishes draining (t = 130 + dma_drain_ms),
+    // and chime finishes draining out of DMA (t = 130 + chime_ms + dma_drain_ms).
+    let expected_on = 130 + dma_drain_ms;
+    let expected_off = 130 + chime_ms + dma_drain_ms;
+    let mut alt_on_at = None;
+    let mut alt_off_at = None;
+    let mut emitted_chime_frames = 0usize;
+    let total_steps = ((chime_ms + dma_drain_ms) / 10) + 2;
+    for step in 1..=total_steps {
+        let t = 130 + step * 10;
+        let (_, ed) = m.mix_period(&mut out, t);
+        if ed.alt_audio_state == Some(true) {
+            assert_eq!(alt_on_at, None, "duplicate AltAudioState(true)");
+            alt_on_at = Some(t);
+        }
+        if ed.alt_audio_state == Some(false) {
+            assert_eq!(alt_off_at, None, "duplicate AltAudioState(false)");
+            alt_off_at = Some(t);
+        }
+        if t <= 130 + chime_ms {
+            emitted_chime_frames += out
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .filter(|lr| lr[0] == 6_500)
+                .count();
+        } else if t < expected_off {
+            assert!(
+                out.as_chunks::<2>().0.iter().all(|lr| lr[0] == 0),
+                "Ch 0 Left must stay silent while chime drains out of DMA at t={t}"
+            );
+        }
+        if t < expected_off {
+            assert!(
+                (m.split_alpha() - 1.0).abs() < 0.001,
+                "split_alpha dropped prematurely at t={t} before chime exited DMA at {expected_off}"
+            );
+        }
+    }
+
+    assert_eq!(
+        alt_on_at,
+        Some(expected_on),
+        "chime_ms={chime_ms} dma={dma_drain_ms}: AltAudioState(true) must fire right when pre-split Media exits DMA"
+    );
+    assert_eq!(
+        alt_off_at,
+        Some(expected_off),
+        "chime_ms={chime_ms} dma={dma_drain_ms}: AltAudioState(false) must wait until final chime frame exits DMA"
+    );
+    assert_eq!(
+        expected_off - expected_on,
+        chime_ms,
+        "AltAudioState(true) window must match exact chime duration"
+    );
+    assert_eq!(emitted_chime_frames, chime_periods * PERIOD_FRAMES);
+    assert_eq!(m.alt_underrun_count(), 0);
+}
+
+#[test]
+fn short_alt_prompt_chimes_without_duck_audio_never_abort_draining_dma() {
+    // 20 ms and 60 ms chimes on nominal 60 ms DMA (chime <= dma_drain_ms),
+    // plus 80 ms full-prefill prompt on oversized 100 ms fallback DMA!
+    verify_short_chime_without_duck_survives_dma_drain(20, NAV_PRE_SPLIT_DMA_DRAIN_MS);
+    verify_short_chime_without_duck_survives_dma_drain(60, NAV_PRE_SPLIT_DMA_DRAIN_MS);
+    verify_short_chime_without_duck_survives_dma_drain(80, MAX_NAV_PRE_SPLIT_DMA_DRAIN_MS);
+
+    // Preemption and explicit DMA clear drop an active AltPrompt DMA tail immediately.
+    let mut m = MixerCore::new(true);
+    let mut out = [0i16; PERIOD_FRAMES * 2];
+    m.on_stream_opened(MixerLane::AltPrompt, 100);
+    m.push_pcm(
+        MixerLane::AltPrompt,
+        &stereo_tone(PERIOD_FRAMES * 2, 5_000, 5_000),
+        100,
+    );
+    m.on_stream_closed(MixerLane::AltPrompt, 105);
+    let _ = m.mix_period(&mut out, 110);
+    let _ = m.mix_period(&mut out, 120); // software ring now empty, DMA tail active until 180
+    assert!(m.effective_alt());
+    assert_eq!(
+        m.next_idle_wait(130),
+        Some(Duration::from_millis(NAV_PRE_SPLIT_DMA_DRAIN_MS - 10))
+    );
+    let e_preempt = m.set_modes_preemption(true, 130);
+    assert_eq!(e_preempt.alt_audio_state, Some(false));
+    // Clearing preemption 10 ms later must NOT resurrect the preempted empty-ring chime tail!
+    let e_unpreempt = m.set_modes_preemption(false, 140);
+    assert_eq!(e_unpreempt.alt_audio_state, None);
+    assert!(!m.effective_alt());
 }
 
 #[derive(Default)]
@@ -317,11 +473,7 @@ impl BleedProbe {
 }
 
 impl MixerCallbacks for BleedProbe {
-    fn on_alt_audio_state(&self, active: bool) {
-        self.on_alt_audio_state_with_wait(active, 0);
-    }
-
-    fn on_alt_audio_state_with_wait(&self, active: bool, wait_ms: u64) {
+    fn on_alt_audio_state(&self, active: bool, wait_ms: u64) {
         let drained = self.current_drained_frames();
         self.lock().alt_edges.push((active, wait_ms, drained));
     }
@@ -549,8 +701,10 @@ fn mixer_worker_real_60ms_dma_waits_for_presplit_media_to_exit_dac_and_fastpaths
     });
     mixer.flush();
     wait_until(300, || probe.lock().drops >= 1);
-    // Let worker loop consume DmaWriteFeedback::Cleared once before ducking.
-    thread::sleep(Duration::from_millis(25));
+    // Wait deterministically for the worker loop to consume `DmaWriteFeedback::Cleared` and emit
+    // at least one post-drop silence period before sending the next duckAudio.
+    let periods_at_drop = probe.lock().periods.len();
+    wait_until(300, || probe.lock().periods.len() > periods_at_drop);
     let edges_post_flush = probe.lock().alt_edges.len();
     let _ = mixer.on_duck_audio(-14.0, 500.0);
     wait_until(300, || probe.lock().alt_edges.len() > edges_post_flush);

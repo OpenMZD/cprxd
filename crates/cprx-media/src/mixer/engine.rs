@@ -13,11 +13,8 @@ use std::thread;
 
 /// Callbacks emitted by the audio mixer on state edges and diagnostics.
 pub trait MixerCallbacks: Send + Sync + 'static {
-    fn on_alt_audio_state(&self, active: bool);
     /// Fired on `AltAudioState` transitions with the elapsed pre-split + DMA drain wait (`ms`).
-    fn on_alt_audio_state_with_wait(&self, active: bool, _wait_ms: u64) {
-        self.on_alt_audio_state(active);
-    }
+    fn on_alt_audio_state(&self, active: bool, wait_ms: u64);
     fn on_nav_split_state(&self, active: bool);
     /// Fired when the mixer automatically clears a duck via post-`AltPrompt` grace or 25 s watchdog.
     fn on_auto_unduck(&self, _reason: AutoUnduckReason) {}

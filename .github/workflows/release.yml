@@ -247,12 +247,12 @@ jobs:
           sim-assets/cprxd-sim-macos-arm64 --sim --run-dir "$SMOKE_DIR/run" --sim-script "$SMOKE_DIR/smoke.sim"
           (
             cd sim-assets
-            LC_ALL=C shasum -a 256 cprxd-sim-macos-arm64 > cprxd-sim-macos-arm64.sha256
-            chmod 0644 cprxd-sim-macos-arm64.sha256
-            shasum -a 256 -c cprxd-sim-macos-arm64.sha256
+            LC_ALL=C shasum -a 256 cprxd-sim-macos-arm64 > SHA256SUMS.sim-macos
+            chmod 0644 SHA256SUMS.sim-macos
+            shasum -a 256 -c SHA256SUMS.sim-macos
           )
           ls -lh sim-assets/
-          cat sim-assets/cprxd-sim-macos-arm64.sha256
+          cat sim-assets/SHA256SUMS.sim-macos
 
       - name: Upload macOS Host Simulator Asset
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -307,13 +307,13 @@ jobs:
             echo "ERROR: cprxd-sim-macos-arm64 missing or symlink" >&2
             exit 1
           fi
-          if [ ! -f cprxd-sim-macos-arm64.sha256 ] || [ -L cprxd-sim-macos-arm64.sha256 ]; then
-            echo "ERROR: cprxd-sim-macos-arm64.sha256 missing or symlink" >&2
+          if [ ! -f SHA256SUMS.sim-macos ] || [ -L SHA256SUMS.sim-macos ]; then
+            echo "ERROR: SHA256SUMS.sim-macos missing or symlink" >&2
             exit 1
           fi
-          test "$(wc -l < cprxd-sim-macos-arm64.sha256 | tr -d '[:space:]')" -eq 1
-          grep -Eq '^[0-9a-f]{64}  cprxd-sim-macos-arm64$' cprxd-sim-macos-arm64.sha256
-          sha256sum -c cprxd-sim-macos-arm64.sha256
+          test "$(wc -l < SHA256SUMS.sim-macos | tr -d '[:space:]')" -eq 1
+          grep -Eq '^[0-9a-f]{64}  cprxd-sim-macos-arm64$' SHA256SUMS.sim-macos
+          sha256sum -c SHA256SUMS.sim-macos
 
           LAYER_NAME="cprxd-layer-${RELEASE_VERSION}.tar.zst"
           LC_ALL=C sha256sum \
@@ -340,7 +340,7 @@ jobs:
           - \`cprxd-armhf\` (${BIN_BYTES} bytes, \`< 3.0 MiB\`, ARMv7-A hard-float Cortex-A9 + NEON, \`GLIBC <= 2.34\`, \`0 libatomic\`, zero OpenSSL/X11)
           - \`${LAYER_NAME}\` (${LAYER_BYTES} bytes, deterministic USTAR + single-threaded \`zstd\` level 19 sidecar layer archive containing \`usr/bin/cprxd\`)
           - \`cprxd-sim-linux-x86_64\` (${SIM_LINUX_BYTES} bytes, stripped Linux x86_64 host binary with \`--sim\` standalone simulator)
-          - \`cprxd-sim-macos-arm64\` (${SIM_MACOS_BYTES} bytes, stripped Apple Silicon macOS host binary with \`--sim\` standalone simulator; companion standalone checksum in \`cprxd-sim-macos-arm64.sha256\`)
+          - \`cprxd-sim-macos-arm64\` (${SIM_MACOS_BYTES} bytes, stripped Apple Silicon macOS host binary with \`--sim\` standalone simulator)
           - \`SHA256SUMS\` (immutable SHA-256 manifest covering all 4 release binaries/archives above)
 
           ### Reproducibility Attestation
@@ -368,5 +368,4 @@ jobs:
             "$LAYER_NAME" \
             cprxd-sim-linux-x86_64 \
             cprxd-sim-macos-arm64 \
-            cprxd-sim-macos-arm64.sha256 \
             SHA256SUMS
